@@ -1,7 +1,7 @@
-# 两行组件：
-# - llm-antigravity-acp：官方 ACP 宿主（默认模式），不写入任何 agent-default-model row；
-# - antigravity-proxy-router：代理模式路由（默认关闭，proxyMode 开启后注册
-#   antigravity-proxy 并由宿主行注销 antigravity-acp，两者互斥）。
+# Два компонента:
+# - llm-antigravity-acp: официальный ACP-хост (режим по умолчанию), не записывает ни одной строки agent-default-model;
+# - antigravity-proxy-router: маршрут режима прокси (по умолчанию выключен, при включении proxyMode регистрирует
+#   antigravity-proxy, а хостовая строка снимает с регистрации antigravity-acp; оба компонента взаимно исключающие).
 - insert:
     - id: llm-antigravity-acp
       name: dsh-bundle-antigravity-host

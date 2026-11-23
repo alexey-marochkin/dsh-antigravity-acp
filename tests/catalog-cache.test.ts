@@ -14,7 +14,7 @@ const MODELS = [
 ]
 
 describe('catalog cache', () => {
-  it('首次缓存目录尚不存在时自动创建父目录并完整落盘', async () => {
+  it('Если каталога кэша ещё нет, родительский каталог создаётся и всё полностью записывается', async () => {
     const root = await tempDir()
     const dir = join(root, 'new', 'catalog')
     try {
@@ -24,7 +24,7 @@ describe('catalog cache', () => {
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 
-  it('多worker并写时读者始终看到完整快照，写完不留下临时文件', async () => {
+  it('При параллельной записи нескольких worker читатель всегда видит полный снимок, после записи временные файлы не остаются', async () => {
     const dir = await tempDir()
     const snapshots = Array.from({ length: 16 }, (_, index) => [{
       id: `model-${index}`, name: `Model ${index}`, description: `${index}:`.repeat(1000 + index * 1500),
@@ -41,9 +41,9 @@ describe('catalog cache', () => {
           }
         })(),
       ])
-      // Windows can reject replacement while readFile holds the target open. Such
-      // failures preserve the old valid cache; without readers, parallel writers
-      // must still produce one complete new snapshot.
+      // Windows может отклонить замену, пока readFile держит цель открытой. Такие
+      // сбои сохраняют прежний валидный кэш; без читателей параллельные писатели
+      // всё равно должны дать один полный новый снимок.
       await Promise.all(snapshots.map((models) => writeCachedCatalog({ cacheDir: dir, acpVersion: '1.4.0', models })))
       const final = await readCachedCatalog({ cacheDir: dir, acpVersion: '1.4.0' })
       expect(snapshots.map((models) => JSON.stringify(models))).toContain(JSON.stringify(final))
@@ -51,7 +51,7 @@ describe('catalog cache', () => {
     } finally { await rm(dir, { recursive: true, force: true }) }
   })
 
-  it('rename失败不影响请求，只清理本次拥有的临时文件', async () => {
+  it('Сбой rename не влияет на запрос: очищаются только временные файлы, принадлежащие текущей операции', async () => {
     const dir = await tempDir()
     try {
       await mkdir(join(dir, 'catalog.json'))
@@ -63,7 +63,7 @@ describe('catalog cache', () => {
     } finally { await rm(dir, { recursive: true, force: true }) }
   })
 
-  it('写入后可读回同形状目录', async () => {
+  it('После записи каталог читается в той же форме', async () => {
     const dir = await tempDir()
     try {
       await writeCachedCatalog({ cacheDir: dir, acpVersion: '1.4.0', models: MODELS })
@@ -73,7 +73,7 @@ describe('catalog cache', () => {
     }
   })
 
-  it('ACP 版本变化即失效（官方换版后不展示旧档位）', async () => {
+  it('Смена версии ACP аннулирует кэш (после смены версии официальной стороны старые уровни не показываются)', async () => {
     const dir = await tempDir()
     try {
       await writeCachedCatalog({ cacheDir: dir, acpVersion: '1.4.0', models: MODELS })
@@ -83,7 +83,7 @@ describe('catalog cache', () => {
     }
   })
 
-  it('空目录不写盘（避免把空缓存当成有效目录）', async () => {
+  it('Пустой каталог не пишется на диск (пустой кэш не должен считаться валидным каталогом)', async () => {
     const dir = await tempDir()
     try {
       await writeCachedCatalog({ cacheDir: dir, acpVersion: '1.4.0', models: [] })
@@ -93,7 +93,7 @@ describe('catalog cache', () => {
     }
   })
 
-  it('缺失 / 损坏 / 格式不符的文件一律静默降级为无缓存', async () => {
+  it('Отсутствующий, повреждённый или неверный по формату файл молча деградирует до отсутствия кэша', async () => {
     const dir = await tempDir()
     try {
       await expect(readCachedCatalog({ cacheDir: dir, acpVersion: '1.4.0' })).resolves.toBeUndefined()
@@ -108,7 +108,7 @@ describe('catalog cache', () => {
     }
   })
 
-  it('落盘内容只有模型元数据，不含凭据字段', async () => {
+  it('На диск попадают только метаданные моделей, без полей учётных данных', async () => {
     const dir = await tempDir()
     try {
       await writeCachedCatalog({ cacheDir: dir, acpVersion: '1.4.0', models: MODELS })

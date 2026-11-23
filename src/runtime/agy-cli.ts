@@ -1,15 +1,15 @@
 /**
- * 官方 `agy` CLI 的**只读取数**通道：套餐额度（`-p /usage`）与模型清单
- * （`models`）；AI Credits（`-p /credits`）复用本模块 CliRun，见 credits.ts。
+ * **Только для чтения** канал данных официального CLI `agy`: квота тарифа (`-p /usage`) и список моделей
+ * (`models`); AI Credits (`-p /credits`) использует CliRun этого модуля, см. credits.ts.
  *
- * 授权边界（2026-10-16 用户明确批准）：放宽「不 wrap agy CLI」，**仅限只读取数
- * 用途**。本模块只做两件事：
- * - `-p /usage --output-format json`：slash 命令由 CLI 本地处理（实测
- *   `num_turns: 0`、`total_tokens: 0`，无任何模型回合）；
- * - `models`：列出官方模型 id/名称。
+ * Границы разрешения (явно одобрено пользователем 2026-10-16): послабление «не оборачивать agy CLI» **только для чтения
+ * данных**. Модуль делает только две вещи:
+ * - `-p /usage --output-format json`: slash-команду CLI обрабатывает локально (замерено:
+ *   `num_turns: 0`, `total_tokens: 0`, ни одного хода модели);
+ * - `models`: перечисляет официальные id и имена моделей.
  *
- * 绝不发对话、绝不写文件、绝不读写凭据。子进程一律经 DSH 的 subprocess 服务
- * （本模块通过 {@link CliRun} 注入，不碰 child_process），失败折叠为可读错误。
+ * Диалоги не отправляются, файлы не пишутся, учётные данные не читаются и не пишутся. Дочерние процессы идут только через службу subprocess
+ * DSH (инъекция через {@link CliRun}, без child_process), а сбои сводятся к читаемой ошибке.
  */
 import { homedir } from 'node:os'
 import { dirname, posix, win32 } from 'node:path'
@@ -19,7 +19,7 @@ import { ambientProxyEnv, buildProxyEnv } from './proxy-env.js'
 import type { ProxySettings } from './proxy-env.js'
 import type { QuotaBucket, QuotaGroup, QuotaSnapshot } from './quota.js'
 
-/** 单次 CLI 只读调用的返回面（由宿主经 ctx.subprocess 实现）。 */
+/** Результат одного вызова CLI только для чтения (реализуется хостом через ctx.subprocess). */
 export interface CliRunResult {
   exitCode: number | null
   stdout: string
@@ -33,10 +33,10 @@ export interface CliRunRequest {
 
 export type CliRun = (request: CliRunRequest) => Promise<CliRunResult>
 
-/** 默认超时：CLI 启动会做登录/配置刷新，冷启动可达数秒。 */
+/** Таймаут по умолчанию: CLI при старте обновляет вход и конфигурацию, холодный старт занимает секунды. */
 export const AGY_CLI_TIMEOUT_MS = 45_000
 
-/** CLI 候选优先级：显式配置、环境覆盖、PATH 绝对目录、各平台默认安装位置。 */
+/** Приоритет кандидатов CLI: явная настройка, переопределение окружением, абсолютные каталоги PATH, стандартные места установки платформ. */
 export function agyCliCandidates(
   env: Readonly<Record<string, string | undefined>> = process.env,
   home: string = homedir(),
@@ -48,7 +48,7 @@ export function agyCliCandidates(
   const paths = platform === 'win32' ? win32 : posix
   const executable = platform === 'win32' ? 'agy.exe' : 'agy'
   const searchPath = Object.entries(env).find(([key]) => platform === 'win32' ? key.toLowerCase() === 'path' : key === 'PATH')?.[1]
-  // 跳过空条目与相对目录，避免从当前工作区意外加载同名文件。
+  // Пустые записи и относительные каталоги пропускаются, чтобы не загрузить одноимённый файл из текущего рабочего каталога.
   const fromPath = (searchPath ?? '').split(paths.delimiter)
     .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
     .filter((entry) => paths.isAbsolute(entry))
@@ -60,7 +60,7 @@ export function agyCliCandidates(
   return [...new Set([...fromPath, ...defaults])]
 }
 
-/** CLI 取数失败（错误文本已脱敏，不含凭据）。 */
+/** Сбой получения данных CLI (текст ошибки обезличен, учётных данных нет). */
 export class AgyCliError extends Error {
   readonly code: 'cli-missing' | 'cli-failed' | 'cli-bad-output'
   constructor(code: 'cli-missing' | 'cli-failed' | 'cli-bad-output', message: string) {
@@ -71,8 +71,8 @@ export class AgyCliError extends Error {
 }
 
 /**
- * `agy models` 的输出解析：每行 `id<TAB>名称`。
- * 空行忽略；缺名称的行用 id 兜底，不编造名称。
+ * Разбор вывода `agy models`: в каждой строке `id<TAB>имя`.
+ * Пустые строки пропускаются; при отсутствии имени подставляется id, имя не выдумывается.
  */
 export function parseAgyModels(text: string): Array<{ id: string; name: string }> {
   const out: Array<{ id: string; name: string }> = []
@@ -90,64 +90,64 @@ export function parseAgyModels(text: string): Array<{ id: string; name: string }
   return out
 }
 
-/** 思考强度档位（官方模型 id 后缀），从弱到强。 */
+/** Уровни интенсивности рассуждений (суффикс официального id модели), от слабого к сильному. */
 export const AGY_REASONING_EFFORTS = ['low', 'medium', 'high'] as const
 export type AgyReasoningEffort = (typeof AGY_REASONING_EFFORTS)[number]
 
 /**
- * 目录里可能出现的档位后缀。`xhigh` 属于「可识别、但不路由」的一档：官方 1.5.x
- * 给 Gemini 4 Hydrogen 加了 `-xhigh`，客户端若只认三档，这个 id 会被当成独立家族
- * 出现在模型选择器里；但宿主侧的 reasoning 只接受 low/medium/high，暴露它会让
- * 选中后调用直接以 UNSUPPORTED_REASONING_EFFORT 失败。
+ * Суффиксы уровней, которые могут встретиться в каталоге. `xhigh` — уровень «распознаётся, но не маршрутизируется»: официальный 1.5.x
+ * добавил `-xhigh` для Gemini 4 Hydrogen; если клиент знает только три уровня, этот id попадёт в выбор моделей как
+ * отдельное семейство, но reasoning на стороне хоста принимает только low/medium/high, и его показ приведёт к
+ * отказу вызова с UNSUPPORTED_REASONING_EFFORT после выбора.
  *
- * 所以：识别它（折叠进家族、去掉显示名后缀），不把它放进 AGY_REASONING_EFFORTS
- * （不进思考强度菜单、不参与就近档位回退）。
+ * Поэтому: он распознаётся (сворачивается в семейство, суффикс убирается из имени), но не входит в AGY_REASONING_EFFORTS
+ * (нет в меню интенсивности рассуждений и не участвует в откате к ближайшему уровню).
  */
 export type AgyModelTier = AgyReasoningEffort | 'xhigh'
 
-/** 显示名映射（档位标签与思考强度菜单同名）。 */
+/** Отображаемые имена уровней (метки уровней совпадают с меню интенсивности рассуждений). */
 export const AGY_REASONING_EFFORT_NAMES: Record<AgyReasoningEffort, string> = {
-  low: '低',
-  medium: '中',
-  high: '高',
+  low: 'Низкий',
+  medium: 'Средний',
+  high: 'Высокий',
 }
 
 /**
- * 未选思考强度时的路由档位（官方 CLI 的默认模型是
- * `Gemini 3.8 Flash (Medium)`，与其中档一致）。
+ * Уровень маршрутизации, когда интенсивность рассуждений не выбрана (модель по умолчанию официального CLI —
+ * `Gemini 3.8 Flash (Medium)`, что соответствует среднему уровню).
  */
 export const DEFAULT_AGY_REASONING_EFFORT: AgyReasoningEffort = 'medium'
 
 /**
- * 用户明确排除的模型家族（2026-10-16 指示：gpt-oss-120b 临近下架，不进选择器）。
- * 按家族排除：`gpt-oss-120b` 与其全部档位变体一并不出现。
+ * Семейства моделей, явно исключённые пользователем (указание 2026-10-16: gpt-oss-120b скоро снимается с продажи, в выбор не входит).
+ * Исключение по семейству: `gpt-oss-120b` и все его уровневые варианты не появляются.
  */
 export const AGY_MODEL_EXCLUDED_FAMILIES: ReadonlySet<string> = new Set(['gpt-oss-120b'])
 
-/** 识别 id 的思考强度后缀；识别不出返回 undefined。 */
+/** Распознаёт суффикс интенсивности рассуждений в id; если не распознан — undefined. */
 export function tierForModelId(id: string): AgyModelTier | undefined {
   const match = /-(low|medium|high|xhigh)$/.exec(id)
   return match ? (match[1] as AgyModelTier) : undefined
 }
 
-/** 家族 id：去掉思考强度后缀；没有后缀时原样返回。 */
+/** id семейства: суффикс интенсивности рассуждений отбрасывается; без суффикса id возвращается как есть. */
 export function modelFamilyId(id: string): string {
   const tier = tierForModelId(id)
   return tier === undefined ? id : id.slice(0, -(tier.length + 1))
 }
 
-/** 显示名里的档位标签（如 `Claude Opus 5.5 (High)` → `Claude Opus 5.5`）。 */
+/** Метка уровня в отображаемом имени (например, `Claude Opus 5.5 (High)` → `Claude Opus 5.5`). */
 function stripTierLabel(name: string): string {
   return name.replace(/\s*\((low|medium|high|xhigh)\)\s*$/i, '').trim() || name
 }
 
 /**
- * 把档位化的模型 id 折叠成家族条目，并记录各家族支持的档位。
+ * Сворачивает уровневые id моделей в записи семейств и запоминает уровни, поддерживаемые каждым семейством.
  *
- * 模型选择只出**家族**（`claude-opus-5-5` 一行），思考强度由 DSH 的思考强度
- * 菜单选择后自动路由到对应档位模型（`claude-opus-5-5-high`）——2026-10-16
- * 用户指示「不要把思考强度单独放进模型，而是做一个路由」。
- * 被排除的家族（gpt-oss-120b）整组不出现。
+ * В выборе моделей участвуют только **семейства** (строка `claude-opus-5-5`), а интенсивность рассуждений выбирается
+ * в меню DSH и автоматически маршрутизируется на уровневую модель (`claude-opus-5-5-high`) — 2026-10-16
+ * пользователь указал «не выносить интенсивность рассуждений в отдельную модель, а сделать маршрутизацию».
+ * Исключённое семейство (gpt-oss-120b) не появляется целиком.
  */
 export function foldAgyModelFamilies(
   rows: readonly { id: string; name: string; description?: string }[],
@@ -181,12 +181,12 @@ export function foldAgyModelFamilies(
 }
 
 /**
- * 家族 + 思考强度 → 官方档位模型 id。
+ * Семейство и интенсивность рассуждений → официальный id уровнем модели.
  *
- * - 家族**有**档位变体：取请求档位；缺该档位时取最接近的已有档位
- *   （按 low→medium→high 顺序）；
- * - 家族**已知没有**档位变体（目录里的普通 id）：原样返回，不编造后缀；
- * - 家族未知（目录尚未观测到）：明确给了强度才拼后缀，否则原样返回。
+ * - у семейства **есть** уровневые варианты: берётся запрошенный уровень, при его отсутствии — ближайший существующий
+ *   (в порядке low→medium→high);
+ * - у семейства **известно нет** уровневых вариантов (обычный id в каталоге): возвращается как есть, суффикс не выдумывается;
+ * - семейство неизвестно (каталог ещё не наблюдён): суффикс добавляется только при явно заданной интенсивности, иначе id как есть.
  */
 export function routeTieredModelId(
   familyId: string,
@@ -214,8 +214,8 @@ export function routeTieredModelId(
 }
 
 /**
- * `-p /usage --output-format json` 的输出解析：命令结果在 `command.data.groups`。
- * 字段按官方形态（`window`/`remaining_fraction`/`reset_time`）映射到本包快照。
+ * Разбор вывода `-p /usage --output-format json`: результат команды в `command.data.groups`.
+ * Поля по официальной форме (`window`/`remaining_fraction`/`reset_time`) отображаются в снимок этого пакета.
  */
 export function parseAgyUsage(payload: unknown): QuotaGroup[] {
   if (typeof payload !== 'object' || payload === null) return []
@@ -239,7 +239,7 @@ export function parseAgyUsage(payload: unknown): QuotaGroup[] {
         ? bucket.remaining_fraction
         : undefined
       buckets.push({
-        name: firstString(bucket.name) ?? firstString(bucket.id) ?? '额度',
+        name: firstString(bucket.name) ?? firstString(bucket.id) ?? 'Квота',
         ...(firstString(bucket.description) === undefined ? {} : { description: firstString(bucket.description) }),
         ...(firstString(bucket.window) === undefined ? {} : { window: firstString(bucket.window) }),
         ...(fraction === undefined
@@ -250,7 +250,7 @@ export function parseAgyUsage(payload: unknown): QuotaGroup[] {
       })
     }
     out.push({
-      name: firstString(group.name) ?? '额度',
+      name: firstString(group.name) ?? 'Квота',
       ...(firstString(group.description) === undefined ? {} : { description: firstString(group.description) }),
       buckets,
     })
@@ -258,7 +258,7 @@ export function parseAgyUsage(payload: unknown): QuotaGroup[] {
   return out
 }
 
-/** 跑一次官方 CLI 的额度查询（slash 命令本地处理，无模型回合）。 */
+/** Выполняет один запрос квоты официального CLI (slash-команда обрабатывается локально, без хода модели). */
 export async function fetchAgyUsage(run: CliRun, cliPath: string): Promise<QuotaSnapshot> {
   const stamp = new Date().toISOString()
   let result: CliRunResult
@@ -268,24 +268,24 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string): Promise<Quota
     return usageFailure(stamp, error)
   }
   if (result.exitCode !== 0) {
-    return usageFailure(stamp, new AgyCliError('cli-failed', `agy /usage 退出码 ${result.exitCode}：${result.stderr.slice(-300)}`))
+    return usageFailure(stamp, new AgyCliError('cli-failed', `agy /usage код выхода ${result.exitCode}: ${result.stderr.slice(-300)}`))
   }
   let payload: unknown
   try {
     payload = JSON.parse(result.stdout)
   } catch {
-    return usageFailure(stamp, new AgyCliError('cli-bad-output', 'agy /usage 输出不是合法 JSON'))
+    return usageFailure(stamp, new AgyCliError('cli-bad-output', 'Вывод agy /usage не является допустимым JSON'))
   }
   const envelope = typeof payload === 'object' && payload !== null ? payload as Record<string, unknown> : {}
   const command = typeof envelope.command === 'object' && envelope.command !== null
     ? envelope.command as Record<string, unknown>
     : {}
   if (envelope.status !== 'SUCCESS' || command.name !== 'usage') {
-    return usageFailure(stamp, new AgyCliError('cli-bad-output', 'agy /usage 未返回成功的本地额度报告'))
+    return usageFailure(stamp, new AgyCliError('cli-bad-output', 'agy /usage не вернул успешный локальный отчёт о квоте'))
   }
   const groups = parseAgyUsage(payload)
   if (groups.length === 0) {
-    return usageFailure(stamp, new AgyCliError('cli-bad-output', 'agy /usage 输出里没有额度分组'))
+    return usageFailure(stamp, new AgyCliError('cli-bad-output', 'В выводе agy /usage нет групп квоты'))
   }
   const data = typeof command.data === 'object' && command.data !== null
     ? command.data as Record<string, unknown>
@@ -306,15 +306,15 @@ function usageFailure(updatedAt: string, error: unknown): QuotaSnapshot {
   return { status: 'error', updatedAt, groups: [], error: { code: 'request-failed', message } }
 }
 
-/** 跑一次官方 CLI 的模型清单（只读列表，无模型回合）。 */
+/** Выполняет один запрос списка моделей официального CLI (список только для чтения, без хода модели). */
 export async function fetchAgyModels(run: CliRun, cliPath: string): Promise<Array<{ id: string; name: string }>> {
   const result = await run({ argv: [cliPath, 'models'], timeoutMs: AGY_CLI_TIMEOUT_MS })
   if (result.exitCode !== 0) {
-    throw new AgyCliError('cli-failed', `agy models 退出码 ${result.exitCode}：${result.stderr.slice(-300)}`)
+    throw new AgyCliError('cli-failed', `agy models код выхода ${result.exitCode}: ${result.stderr.slice(-300)}`)
   }
   const models = parseAgyModels(result.stdout)
   if (models.length === 0) {
-    throw new AgyCliError('cli-bad-output', 'agy models 输出里没有模型')
+    throw new AgyCliError('cli-bad-output', 'В выводе agy models нет моделей')
   }
   return models
 }
@@ -324,9 +324,9 @@ function firstString(value: unknown): string | undefined {
 }
 
 /**
- * 用 DSH 的 subprocess 服务实现 {@link CliRun}（本模块不碰 child_process）。
- * 环境按最小可用集显式传入：Windows 系统键 + 用户目录键 + 出网代理键；
- * DSH_* 内部键一律不透传给官方二进制。
+ * Реализует {@link CliRun} через службу subprocess DSH (модуль не трогает child_process).
+ * Окружение передаётся явно минимальным набором: системные ключи Windows + ключи каталогов пользователя + ключи прокси;
+ * внутренние ключи DSH_* официальному бинарнику не передаются.
  */
 export function createSubprocessCliRun(
   subprocess: SubprocessRuntime,
@@ -338,8 +338,8 @@ export function createSubprocessCliRun(
     try {
       const handle = subprocess.spawn({
         argv,
-        // cwd 用 CLI 自身目录：与 ACP server 的启动约定一致，避免工作目录
-        // 影响官方二进制的相对资源解析。
+        // cwd — собственный каталог CLI: согласуется с запуском ACP server и не даёт рабочему каталогу
+        // влиять на разрешение относительных ресурсов официального бинарника.
         cwd: dirname(String(argv[0])),
         env: cliEnv(process.env, proxy),
         stdio: {
@@ -363,12 +363,12 @@ export function createSubprocessCliRun(
 }
 
 /**
- * 官方 CLI 的最小环境：系统键 + 用户目录键 + 代理，其余不透传。
+ * Минимальное окружение официального CLI: системные ключи + ключи каталогов пользователя + прокси, остальное не передаётся.
  *
- * **代理必须在这里补齐**：`agy` 每次启动都会做登录/配置刷新（实测无代理时
- * `-p /usage` 会一直挂在网络上、直到被杀），而 DSH 的 subprocess 会 scrub 父环境。
- * 宿主进程环境里未必有代理变量——插件配置的 `proxyUrl` 才是权威来源。规则与官方
- * ACP 进程保持一致：**插件配置优先，其次宿主环境自身导出的代理**。
+ * **Прокси обязан добавляться здесь**: `agy` при каждом запуске обновляет вход и конфигурацию (замерено: без прокси
+ * `-p /usage` висит в сети, пока его не завершат), а subprocess DSH очищает родительское окружение.
+ * В окружении хоста прокси-переменных может не быть — авторитетный источник — `proxyUrl` из настроек плагина. Правила совпадают с
+ * официальным ACP-процессом: **приоритет у настроек плагина, затем прокси, экспортированный окружением хоста**.
  */
 export function cliEnv(
   parent: Readonly<Record<string, string | undefined>> = process.env,
@@ -384,7 +384,7 @@ export function cliEnv(
     const value = parent[key]
     if (value !== undefined && value !== '') env[key] = value
   }
-  // 代理最后合并：配置的 proxyUrl 覆盖宿主环境里的同名键。
+  // Прокси объединяется последним: настроенный proxyUrl перекрывает одноимённые ключи окружения хоста.
   const proxyEnv = proxy ? buildProxyEnv(proxy) : ambientProxyEnv(parent)
   for (const [key, value] of Object.entries(proxyEnv ?? {})) {
     if (typeof value === 'string' && value !== '') env[key] = value

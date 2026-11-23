@@ -45,11 +45,11 @@ export class QuotaSnapshotStore {
     // Never store transient diagnostics or model-selection decorations.
     const saved = {
       status: quota.status, updatedAt: quota.updatedAt, plan: quota.plan, groups: quota.groups,
-      ...(quota.status === 'error' ? { error: { code: 'not-fetched', message: '暂无套餐额度快照' } } : {}),
-      ...(quota.stale ? { stale: true, staleReason: '上次刷新失败' } : {}),
+      ...(quota.status === 'error' ? { error: { code: 'not-fetched', message: 'Снимка квоты тарифа пока нет' } } : {}),
+      ...(quota.stale ? { stale: true, staleReason: 'Прошлое обновление не удалось' } : {}),
       ...(credits?.status === 'ok' ? { credits: { status: 'ok', updatedAt: credits.updatedAt,
         remainingCredits: credits.remainingCredits, planName: credits.planName,
-        ...(credits.stale ? { stale: true, staleReason: '上次刷新失败' } : {}) } } : {}),
+        ...(credits.stale ? { stale: true, staleReason: 'Прошлое обновление не удалось' } : {}) } } : {}),
     }
     const text = JSON.stringify({ version: 1, key, snapshot: saved })
     if (Buffer.byteLength(text) > MAX_SNAPSHOT_BYTES) return
@@ -67,8 +67,8 @@ export function markQuotaAge(snapshot: QuotaSnapshot, now: number): QuotaSnapsho
   const credits = snapshot.credits
   return {
     ...snapshot,
-    ...(stale ? { stale: true, staleReason: '已超过刷新周期' } : {}),
-    ...(credits?.status === 'ok' && aged(credits) ? { credits: { ...credits, stale: true, staleReason: '已超过刷新周期' } } : {}),
+    ...(stale ? { stale: true, staleReason: 'Период обновления превышен' } : {}),
+    ...(credits?.status === 'ok' && aged(credits) ? { credits: { ...credits, stale: true, staleReason: 'Период обновления превышен' } } : {}),
   }
 }
 

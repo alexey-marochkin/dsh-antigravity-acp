@@ -1,4 +1,4 @@
-/** ACP 会话的输入前缀、已交付输出与上下文去重。DSH 始终是历史权威。 */
+/** Префикс ввода сессии ACP, уже доставленный вывод и дедупликация контекста. Историей всегда распоряжается DSH. */
 import { createHash } from 'node:crypto'
 import type { ContentBlock, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { AdapterRequestOptions, AdapterRequestOwner } from './request-options.js'
@@ -19,12 +19,12 @@ export function messageSourceForm(message: RequestMessage): string | undefined {
   return source && typeof source.form === 'string' ? source.form : undefined
 }
 
-/** assistant 只有通过 outputMatches 验证后才可跳过；context form 本身不是丢弃依据。 */
+/** Ответ assistant можно пропустить только после проверки через outputMatches; сам по себе context form не основание для отбрасывания. */
 export function shouldSendIncrement(message: RequestMessage): boolean {
   return message.role !== 'assistant'
 }
 
-/** 只对上下文载体去重；真实用户输入、notice、relay 与未知类别每次都保留。 */
+/** Дедуплицируются только носители контекста; настоящий ввод пользователя, notice, relay и неизвестные категории сохраняются каждый раз. */
 function contextKey(message: RequestMessage): string | undefined {
   if (message.role !== 'user') return undefined
   const kind = messageSourceKind(message)
@@ -35,8 +35,11 @@ function contextKey(message: RequestMessage): string | undefined {
 }
 
 /**
- * 只省略确实已经发送的相同上下文。快照/目录跟踪最近版本，A→B→A 仍须发送 A；
- * 指令也可能撤回/恢复旧版本，未知文件身份时保守按最近版本判断；仅召回材料按完整内容去重。
+ * Опускает только тот же контекст, который действительно уже отправлен. Для снимков и каталога
+ * отслеживается последняя версия, поэтому A→B→A всё равно требует отправки A. Инструкции тоже
+ * могут отзывать и восстанавливать старые версии, поэтому при неизвестной идентичности файла
+ * осторожно опираемся на последнюю версию; материалы только с form recall дедуплицируются по
+ * полному содержимому.
  */
 export function incrementalMessages(messages: readonly RequestMessage[], sentCount: number): RequestMessage[] {
   const latest = new Map<string, string>()
@@ -54,7 +57,7 @@ export function incrementalMessages(messages: readonly RequestMessage[], sentCou
     }
     if (index >= sentCount && shouldSendIncrement(message) && !duplicate) result.push(message)
   }
-  // 当前用户请求最后强调；其余新增消息的相对顺序保持不变。
+  // Текущий запрос пользователя переносится в конец для акцента; относительный порядок остальных новых сообщений не меняется.
   const latestUser = result.findLastIndex(message => message.role === 'user'
     && (messageSourceKind(message) === undefined || messageSourceKind(message) === 'user'))
   if (latestUser >= 0 && latestUser < result.length - 1) result.push(...result.splice(latestUser, 1))
@@ -76,12 +79,12 @@ export function prefixMatches(messages: readonly RequestMessage[], sentCount: nu
     && prefixHash(messages, sentCount) === sentHash
 }
 
-/** 存储实际交付的 blocks 指纹，不落盘输出正文。 */
+/** Хранит отпечаток фактически доставленных blocks, не записывая тело вывода на диск. */
 export function outputHash(blocks: readonly ContentBlock[]): string {
   return createHash('sha256').update(stable(blocks)).digest('hex')
 }
 
-/** 新历史中的 assistant 必须正好是上一步交付的输出，且位于所有新输入之前。 */
+/** Ответ assistant в новой истории должен быть ровно тем выводом, что доставлен на прошлом шаге, и стоять перед всеми новыми входами. */
 export function outputMatches(fresh: readonly RequestMessage[], expected: string | undefined): boolean {
   if (expected === undefined) return false
   const blocks: ContentBlock[] = []
@@ -101,7 +104,7 @@ export function routeFingerprint(
 ): string {
   return createHash('sha256').update(stable({
     provider: options.provider, model: options.model, effort: options.reasoningEffort?.toString(),
-    // 公开模型 ID 不变时，设置页的官方映射或默认档位仍可能改变实际路由。
+    // При неизменном публичном ID модели официальное отображение или уровень по умолчанию со страницы настроек всё равно могут изменить фактический маршрут.
     override,
     system: options.system ?? '',
     tools: [...(options.tools ?? [])].sort((a, b) => a.name.localeCompare(b.name)),

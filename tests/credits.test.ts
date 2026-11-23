@@ -4,7 +4,7 @@ import { fetchAgyCredits, parseAgyCredits } from '../src/runtime/credits.js'
 import type { CliRun } from '../src/runtime/agy-cli.js'
 import { AgYQuotaService, AGY_QUOTA_SERVICE } from '../src/quota/quota-remote.js'
 
-// 字段形态来自实际只读探针；所有测试金额均为虚构，无用户账户信息。
+// Форма полей взята из фактического зонда только для чтения; все суммы в тестах вымышлены, данных аккаунта нет.
 const envelope = (remaining: unknown = 123) => ({ status: 'SUCCESS', num_turns: 0,
   usage: { total_tokens: 0 }, command: { name: 'credits', data: { remaining_credits: remaining } } })
 const success = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: '' })
@@ -19,32 +19,32 @@ async function service(run?: CliRun) {
   return ctx.get(AGY_QUOTA_SERVICE) as AgYQuotaService
 }
 
-describe('官方 AI Credits 契约', () => {
-  it('读取已核验的 command.data；真实零保留，忽略升级链接和未知字段', () => {
+describe('Контракт официального AI Credits', () => {
+  it('Читается проверенный command.data; реальный ноль сохраняется, ссылка на улучшение и неизвестные поля игнорируются', () => {
     expect(parseAgyCredits(envelope(0))).toEqual({ remainingCredits: 0 })
     const payload = envelope(123)
     Object.assign(payload.command.data, { plan_name: 'Example plan', upgrade_uri: 'javascript:bad', unrelated: 'ignored' })
     expect(parseAgyCredits(payload)).toEqual({ remainingCredits: 123, planName: 'Example plan' })
   })
 
-  it.each([undefined, null, -1, 1.25, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '42'])('拒绝缺失或非法金额 %s，不转成零', (value) => {
+  it.each([undefined, null, -1, 1.25, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '42'])('Отказ при отсутствующей или некорректной сумме %s без превращения в ноль', (value) => {
     const payload = envelope(1)
     payload.command.data.remaining_credits = value
     expect(() => parseAgyCredits(payload)).toThrow('remaining_credits')
   })
 
-  it('拒绝错误信封和其它命令', () => {
+  it('Отклоняются ошибочный конверт и другие команды', () => {
     expect(() => parseAgyCredits({ ...envelope(), status: 'ERROR' })).toThrow()
     expect(() => parseAgyCredits({ ...envelope(), command: { name: 'usage', data: { remaining_credits: 5 } } })).toThrow()
   })
 
-  it.each([undefined, 0, 1])('余额有效时不因无关回合计数 %s 拒绝报告', (turns) => {
+  it.each([undefined, 0, 1])('При валидном балансе отчёт не отклоняется из-за постороннего счётчика ходов %s', (turns) => {
     const { num_turns: _turns, ...payload } = envelope(123)
     expect(parseAgyCredits(turns === undefined ? payload : { ...payload, num_turns: turns }))
       .toEqual({ remainingCredits: 123 })
   })
 
-  it('只调用 /credits；读取有界，错误已脱敏', async () => {
+  it('Вызывается только /credits; чтение ограничено, ошибки обезличены', async () => {
     const run = vi.fn<CliRun>(async () => success(envelope()))
     expect(await fetchAgyCredits(run, '/fake/agy')).toMatchObject({ status: 'ok', remainingCredits: 123 })
     expect(run).toHaveBeenCalledWith({ argv: ['/fake/agy', '-p', '/credits', '--output-format', 'json'], timeoutMs: 45000 })
@@ -53,13 +53,13 @@ describe('官方 AI Credits 契约', () => {
     expect(JSON.stringify(failed)).not.toContain('fake-sensitive-value')
   })
 
-  it.each(['no credits info found', 'no credit information is available for this account', 'unsupported command /credits'])('缺失或旧 CLI 不冒充零余额：%s', async (stderr) => {
+  it.each(['no credits info found', 'no credit information is available for this account', 'unsupported command /credits'])('Отсутствующий или старый CLI не выдаёт нулевой баланс за реальный: %s', async (stderr) => {
     const snapshot = await fetchAgyCredits(async () => ({ exitCode: 1, stdout: '', stderr }), 'fake')
     expect(snapshot.status).toBe('unavailable')
     expect(snapshot.remainingCredits).toBeUndefined()
   })
 
-  it('JSON 损坏、字段缺失和超时均为失败，不能变为零', async () => {
+  it('Повреждённый JSON, отсутствующие поля и тайм-аут — это сбой, а не ноль', async () => {
     for (const run of [
       async () => ({ exitCode: 0, stdout: 'not JSON', stderr: '' }),
       async () => success({ status: 'SUCCESS', num_turns: 0, command: { name: 'credits', data: {} } }),
@@ -72,8 +72,8 @@ describe('官方 AI Credits 契约', () => {
   })
 })
 
-describe('套餐额度与余额独立状态/缓存', () => {
-  it('余额失败保留上次值和时间，读取不会重试', async () => {
+describe('Независимые состояние и кэш квоты тарифа и баланса', () => {
+  it('Сбой баланса сохраняет прошлое значение и время, чтение не повторяет запрос', async () => {
     let quotaCalls = 0, creditCalls = 0, failing = false
     const api = await service(async ({ argv }) => {
       if (argv.includes('/usage')) { quotaCalls++; return usage() }
@@ -93,7 +93,7 @@ describe('套餐额度与余额独立状态/缓存', () => {
     expect([quotaCalls, creditCalls]).toEqual([3, 3])
   })
 
-  it('额度失败不掩盖有效零余额；读取不重试', async () => {
+  it('Сбой квоты не скрывает валидный нулевой баланс; чтение не повторяет запрос', async () => {
     let quotaCalls = 0, creditCalls = 0
     const api = await service(async ({ argv }) => {
       if (argv.includes('/credits')) { creditCalls++; return success(envelope(0)) }
@@ -105,7 +105,7 @@ describe('套餐额度与余额独立状态/缓存', () => {
     expect([quotaCalls, creditCalls]).toEqual([1, 1])
   })
 
-  it('明确不再提供余额时撤下旧余额，不把其它账户信息标为新值', async () => {
+  it('Когда баланс явно больше не предоставляется, старый снимается, а данные другого аккаунта не выдаются за новое значение', async () => {
     let missing = false
     const api = await service(async ({ argv }) => argv.includes('/usage') ? usage() : missing
       ? { exitCode: 1, stdout: '', stderr: 'no credits info found' } : success(envelope(42)))
@@ -116,7 +116,7 @@ describe('套餐额度与余额独立状态/缓存', () => {
     expect(result.credits?.remainingCredits).toBeUndefined()
   })
 
-  it('读取可在下一次刷新期间返回上一次快照', async () => {
+  it('Чтение во время следующего обновления возвращает прошлый снимок', async () => {
     let quotaCalls = 0, creditCalls = 0
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -136,21 +136,21 @@ describe('套餐额度与余额独立状态/缓存', () => {
     expect([quotaCalls, creditCalls]).toEqual([3, 3])
   })
 
-  it('CLI 缺失时余额明确 unavailable，不从 HTTP 配额推算', async () => {
-    // 夹具未传 cliQuotaEnabled，开关默认关闭，产出 cli-disabled（客户端隐藏）。
+  it('Без CLI баланс явно unavailable и не выводится из HTTP-квоты', async () => {
+    // Фикстура не передаёт cliQuotaEnabled, переключатель по умолчанию выключен, получается cli-disabled (клиент скрывает).
     const result = await (await service()).refresh()
     expect(result.credits).toMatchObject({ status: 'unavailable', error: { code: 'cli-disabled' } })
     expect(result.credits?.remainingCredits).toBeUndefined()
   })
 
-  it('开关已开但 CLI 缺失时为 cli-unavailable，客户端可排查', async () => {
-    // 只声明开关、不注入 cli：开关开着但解析不到官方 agy，属可排查故障。
+  it('Переключатель включён, но CLI нет — cli-unavailable, клиент может разобраться', async () => {
+    // Объявлен только переключатель без внедрения cli: он включён, но официальный agy не находится — это диагностируемый сбой.
     const ctx = new Context()
     ctx.plugin(AgYQuotaService, { cliQuotaEnabled: () => true })
     await new Promise((resolve) => setTimeout(resolve, 0))
     const api = ctx.get(AGY_QUOTA_SERVICE) as AgYQuotaService
     const result = await api.refresh()
     expect(result.credits).toMatchObject({ status: 'unavailable', error: { code: 'cli-unavailable' } })
-    expect(result.credits?.error?.message).toContain('未找到官方 agy CLI')
+    expect(result.credits?.error?.message).toContain('Официальный agy CLI не найден')
   })
 })

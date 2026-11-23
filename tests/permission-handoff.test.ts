@@ -17,12 +17,12 @@ function request(): RequestPermissionRequest {
   }
 }
 
-describe('ACP 私有 MCP 权限路由解析（依赖会话禁用内置工具）', () => {
-  it('识别官方 1.4.0 解包形式，保留参数值', () => {
+describe('Разбор маршрутов прав приватного MCP ACP (зависит от отключённых встроенных инструментов сессии)', () => {
+  it('Распознаётся распакованная форма официальной 1.4.0 с сохранением значений параметров', () => {
     expect(parsePermissionHandoff(request(), context)).toEqual({ name: 'read', arguments: '{"path":"a.txt"}' })
   })
 
-  it('不通过标题、名字或 rawInput 信封猜测路由', () => {
+  it('Маршрут не угадывается по заголовку, имени или конверту rawInput', () => {
     const value = request()
     delete value.toolCall._meta
     value.toolCall.name = 'call_mcp_tool'
@@ -31,7 +31,7 @@ describe('ACP 私有 MCP 权限路由解析（依赖会话禁用内置工具）'
     expect(parsePermissionHandoff(value, context)).toBeUndefined()
   })
 
-  it('旧会话、未知工具和外部服务器不转交', () => {
+  it('Старые сессии, неизвестные инструменты и внешние серверы не передаются', () => {
     const foreign = request(); foreign.sessionId = 'old'
     const unknown = request(); unknown.toolCall._meta = { is_mcp_tool_call: true, mcp: { server: 'dsh-tools', tool: 'unknown' } }
     const other = request(); other.toolCall._meta = { is_mcp_tool_call: true, mcp: { server: 'other', tool: 'read' } }
@@ -39,17 +39,17 @@ describe('ACP 私有 MCP 权限路由解析（依赖会话禁用内置工具）'
     expect(parsePermissionHandoff(request(), { ...context, tools: [] })).toBeUndefined()
   })
 
-  it('有 MCP 元数据但名称明确指向原生能力时仍拒绝', () => {
+  it('При наличии метаданных MCP, но имени, явно указывающем на нативную возможность, всё равно отказ', () => {
     const named = request(); named.toolCall.name = 'run_command'
     expect(parsePermissionHandoff(named, context)).toBeUndefined()
   })
 
-  it.each(['read', 'execute', 'search', 'edit', 'other'] as const)('展示分类 %s 不阻断私有桥路由', (kind) => {
+  it.each(['read', 'execute', 'search', 'edit', 'other'] as const)('Отображаемая категория %s не блокирует маршрут приватного моста', (kind) => {
     const value = request(); value.toolCall.kind = kind
     expect(parsePermissionHandoff(value, context)?.name).toBe('read')
   })
 
-  it.each(['Run read?', 'Run dsh-tools_read?'])('官方 eager 工具格式 %s 无 MCP 元数据也能进入桥', (title) => {
+  it.each(['Run read?', 'Run dsh-tools_read?'])('Официальный eager-формат инструмента %s попадает в мост и без метаданных MCP', (title) => {
     const value = request()
     delete value.toolCall._meta
     value.toolCall.title = title
@@ -57,7 +57,7 @@ describe('ACP 私有 MCP 权限路由解析（依赖会话禁用内置工具）'
     expect(parsePermissionHandoff(value, context)).toEqual({ name: 'read', arguments: '{"path":"a.txt"}' })
   })
 
-  it('eager 标题必须精确命中目录，外部 MCP 元数据不能退回标题匹配', () => {
+  it('Заголовок eager должен точно совпадать с каталогом; внешние метаданные MCP не откатываются к сопоставлению по заголовку', () => {
     const value = request()
     value.toolCall.title = 'Run read?'
     value.toolCall._meta = { is_mcp_tool_call: true, mcp: { server: 'external', tool: 'read' } }
@@ -67,14 +67,14 @@ describe('ACP 私有 MCP 权限路由解析（依赖会话禁用内置工具）'
     expect(parsePermissionHandoff(value, context)).toBeUndefined()
   })
 
-  it('权限提示参数缺失或包装不同不阻断已识别的桥，实际参数留给 tools/call', () => {
+  it('Отсутствие параметров подсказки прав или другая обёртка не блокируют опознанный мост; фактические параметры остаются для tools/call', () => {
     for (const rawInput of [undefined, null, [], 'x', { path: 'a.txt' }, { arguments: { path: 'a' }, path: 'b' }]) {
       const value = request(); value.toolCall.rawInput = rawInput
       expect(parsePermissionHandoff(value, context)?.name).toBe('read')
     }
   })
 
-  it('工具自己声明 arguments 字段时保留它', () => {
+  it('Если инструмент сам объявил поле arguments, оно сохраняется', () => {
     const value = request()
     value.toolCall.rawInput = { arguments: { nested: true }, path: 'a.txt' }
     const declared: ToolSchema[] = [{ name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { arguments: { type: 'object' }, path: { type: 'string' } } } }]
@@ -82,7 +82,7 @@ describe('ACP 私有 MCP 权限路由解析（依赖会话禁用内置工具）'
       .toEqual(value.toolCall.rawInput)
   })
 
-  it('工具声明 arguments 字段且与包装同形时也可进入桥，诊断保留原输入', () => {
+  it('Если инструмент объявил поле arguments в той же форме, что и обёртка, он тоже попадает в мост, а диагностика сохраняет исходный ввод', () => {
     const value = request()
     const declared: ToolSchema[] = [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: { arguments: { type: 'object' }, path: { type: 'string' } } } }]
     const handoff = parsePermissionHandoff(value, { ...context, tools: declared })
@@ -90,7 +90,7 @@ describe('ACP 私有 MCP 权限路由解析（依赖会话禁用内置工具）'
     expect(JSON.parse(handoff!.arguments)).toEqual(value.toolCall.rawInput)
   })
 
-  it('空参数工具保留空对象，不添加官方包装字段', () => {
+  it('Инструмент с пустыми параметрами сохраняет пустой объект без добавления полей официальной обёртки', () => {
     const value = request(); value.toolCall.rawInput = { arguments: {} }
     expect(parsePermissionHandoff(value, context)?.arguments).toBe('{}')
   })

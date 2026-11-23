@@ -1,8 +1,8 @@
 /**
- * Antigravity ACP adapter 的协议级测试：进程内假 ACP agent（tests/helpers/
- * fake-acp-agent.ts）+ 真实 loopback MCP 桥，全程不起官方二进制、不触碰
- * child_process。断言覆盖模型目录、StreamChunk 序列、reasoning、不支持项、
- * abort、工具 park/续轮、权限拒绝、原生活动拒绝与 prompt 重建。
+ * Протокольные тесты Antigravity ACP adapter: внутрипроцессный фальшивый ACP agent (tests/helpers/
+ * fake-acp-agent.ts) + настоящий loopback-мост MCP; официальный бинарник не запускается,
+ * child_process не затрагивается. Проверки охватывают каталог моделей, последовательность StreamChunk, reasoning, неподдерживаемые элементы,
+ * abort, park/продолжение инструментов, отказ в правах, отказ в нативной активности и пересборку prompt.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -33,7 +33,7 @@ import { AGY_CLIENT_CAPABILITIES } from '../src/index.js'
 import { parsePromptTranscript } from '../src/adapter/prompt-transcript.js'
 import { FakeAcpAgent, NO_REPLY } from './helpers/fake-acp-agent.js'
 
-/** 假 agent 声明的会话配置：一个 boolean + 一个 model select。 */
+/** Конфигурация сессии, объявляемая фальшивым агентом: один boolean + один model select. */
 const MODEL_CONFIG_OPTIONS: SessionConfigOption[] = [
   { id: 'thought', type: 'boolean', name: 'Deep Thinking', currentValue: false },
   {
@@ -43,7 +43,7 @@ const MODEL_CONFIG_OPTIONS: SessionConfigOption[] = [
     category: 'model',
     currentValue: 'gemini-3-pro',
     options: [
-      { value: 'gemini-3-pro', name: 'Gemini 3 Pro', description: '质量优先' },
+      { value: 'gemini-3-pro', name: 'Gemini 3 Pro', description: 'Качество в приоритете' },
       { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
     ],
   },
@@ -55,7 +55,7 @@ const SESSION_2 = 'acp-session-2'
 const TOOLS: ToolSchema[] = [
   {
     name: 'read_file',
-    description: '读取宿主上的一个文件',
+    description: 'Прочитай один файл на хосте',
     parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   },
 ]
@@ -83,8 +83,8 @@ afterEach(async () => {
 })
 
 /**
- * 组装「假 agent + adapter」。initialize / authenticate / session/new /
- * session/set_config_option 由假 agent 自动应答，session/prompt 留给测试脚本。
+ * Собирает «фальшивый agent + adapter». initialize / authenticate / session/new /
+ * session/set_config_option отвечает фальшивый агент, а session/prompt остаётся тестовому сценарию.
  */
 function createHarness(
   options: {
@@ -95,7 +95,7 @@ function createHarness(
     configOptions?: SessionConfigOption[] | null
     promptTimeoutMs?: number
     recycleFailure?: Error
-    /** 只在第一次回收时失败：模拟「旧进程暂时没退干净，稍后退出」。 */
+    /** Сбой только при первом пересоздании: имитация «старый процесс ещё не завершился, выйдет позже». */
     recycleFailureOnce?: Error
     holdRecycle?: Promise<void>
     holdRecycleAttempts?: number[]
@@ -107,15 +107,15 @@ function createHarness(
     canReadImages?: () => boolean
     imageCapability?: boolean
     onGetLink?: (purpose?: 'warmup') => void
-    /** ACP 会话复用开关（默认沿用 adapter 默认值 true）。 */
+    /** Переключатель переиспользования ACP-сессии (по умолчанию берётся значение adapter true). */
     reuseSessions?: boolean
     resumeSessions?: boolean
     sessionStore?: SessionMapStore
     loadSessionMap?: () => Promise<Record<string, SessionMapEntry>>
     saveSessionMap?: (entries: Record<string, SessionMapEntry>) => Promise<void> | void
-    /** 假 agent 是否声明 loadSession 能力。 */
+    /** Объявляет ли фальшивый agent возможность loadSession. */
     loadSessionCapability?: boolean
-    /** 让第 n 次 getLink 直接失败：模拟启动失败，而不是会话恢复失败。 */
+    /** Заставляет n-й getLink сразу завершиться сбоем: имитация сбоя запуска, а не восстановления сессии. */
     failGetLinkOnce?: () => boolean
     keepProcessAfterCancel?: boolean
     cancelGraceMs?: number
@@ -164,9 +164,9 @@ function createHarness(
     readSettings: options.readSettings,
     getLink: async (handlers, _signal, purpose) => {
       options.onGetLink?.(purpose)
-      if (options.failGetLinkOnce?.()) throw new Error('ACP 启动失败')
+      if (options.failGetLinkOnce?.()) throw new Error('Не удалось запустить ACP')
       if (link) return link
-      // 与生产 ensureAcpRuntime 一样 single-flight，让并发测试覆盖 adapter 而非假连接抢锁。
+      // Как и в производственном ensureAcpRuntime, single-flight: параллельные тесты проверяют adapter, а не борьбу фальшивого соединения за блокировку.
       inflight ??= (async () => {
         const created = new AgentLink({ stream: agent.stream, handlers, requestTimeoutMs: 5_000 })
         created.start()
@@ -235,7 +235,7 @@ function baseOptions(overrides: Partial<AdapterRequestOptions> = {}): AdapterReq
   return {
     provider: AGY_PROVIDER_ID,
     model: 'gemini-3-pro',
-    messages: [createUserMessage({ content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } })],
+    messages: [createUserMessage({ content: [{ type: 'text', text: 'Привет' }], source: { kind: 'user' } })],
     ...overrides,
   }
 }
@@ -246,31 +246,31 @@ async function collect(stream: AsyncIterable<StreamChunk>): Promise<StreamChunk[
   return chunks
 }
 
-/** 等待假 agent 收到某方法的第 count 个请求。 */
+/** Ждёт, пока фальшивый агент получит count-й запрос метода. */
 async function waitForRequest(agent: FakeAcpAgent, method: string, count = 1): Promise<void> {
   await vi.waitFor(() => {
     expect(agent.requestsFor(method).length).toBeGreaterThanOrEqual(count)
   })
 }
 
-/** 取 MCP tool 结果的文本（callTool 的返回类型是联合体，测试里按需窄化）。 */
+/** Извлекает текст результата MCP tool (тип возврата callTool — объединение, в тестах сужается по месту). */
 function toolResultText(result: unknown): string {
   const content = (result as { content?: Array<{ text?: string }> }).content
   return content?.[0]?.text ?? ''
 }
 
-/** 取 tool-call block-end chunk 里的调用 id。 */
+/** Извлекает id вызова из chunk tool-call block-end. */
 function toolCallIdOf(chunk: StreamChunk | undefined): string {
   if (!chunk || chunk.type !== 'block-end' || chunk.block.type !== 'tool-call') {
-    throw new Error(`该 chunk 不是 tool-call block-end：${JSON.stringify(chunk)}`)
+    throw new Error(`Этот chunk не является tool-call block-end: ${JSON.stringify(chunk)}`)
   }
   return chunk.block.id
 }
 
-/** 构造「用户 → assistant(tool-call) → tool(result)」交替的完整历史。 */
+/** Строит полную историю в формате «пользователь → assistant(tool-call) → tool(result)». */
 function toolHistory(entries: ReadonlyArray<{ callId: string; path: string; result: string }>): RequestMessage[] {
   return [
-    createUserMessage({ content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }),
+    createUserMessage({ content: [{ type: 'text', text: 'Привет' }], source: { kind: 'user' } }),
     ...entries.flatMap((entry): RequestMessage[] => [
       createAssistantMessage({
         content: [{ type: 'tool-call', id: ToolCallId(entry.callId), name: 'read_file', arguments: JSON.stringify({ path: entry.path }) }],
@@ -281,7 +281,7 @@ function toolHistory(entries: ReadonlyArray<{ callId: string; path: string; resu
   ]
 }
 
-/** Preserve the actual emitted assistant blocks; a continuation cannot rewrite their arguments or text. */
+/** Сохраняет фактически выданные блоки assistant: продолжение не может переписать их аргументы или текст. */
 function emittedAssistant(chunks: readonly StreamChunk[]): RequestMessage {
   return createAssistantMessage({
     content: chunks.flatMap((chunk) => chunk.type === 'block-end' ? [chunk.block] : []),
@@ -289,16 +289,16 @@ function emittedAssistant(chunks: readonly StreamChunk[]): RequestMessage {
   })
 }
 
-/** 取出最近一次 session/new 向 agent 注册的 loopback MCP server。 */
+/** Достаёт loopback MCP server, зарегистрированный последним session/new для агента. */
 function registeredMcpServer(harness: Harness): McpRegistration {
   const params = harness.agent.requestsFor('session/new').at(-1)?.params
   const servers = (params?.mcpServers ?? []) as McpRegistration[]
   const server = servers.find((entry) => entry.type === 'http')
-  if (!server) throw new Error('本轮 session/new 未注册 http 型 MCP server')
+  if (!server) throw new Error('Текущий session/new не зарегистрировал MCP server типа http')
   return server
 }
 
-/** 假 agent 侧：以 ACP 注册的 url + header 连上本插件的 MCP 桥。 */
+/** Со стороны фальшивого агента: подключение к мосту MCP этого плагина по url + header из ACP. */
 async function connectAgentMcpClient(harness: Harness): Promise<Client> {
   const server = registeredMcpServer(harness)
   const client = new Client({ name: 'fake-antigravity-agent', version: '0.0.0' })
@@ -306,31 +306,31 @@ async function connectAgentMcpClient(harness: Harness): Promise<Client> {
     requestInit: { headers: Object.fromEntries(server.headers.map((header) => [header.name, header.value])) },
   }))
   teardowns.push(async () => {
-    // 桥可能已先关闭（某些用例刻意如此），此时客户端 close 会以
-    // "Connection closed" 失败——收尾不应反向让用例失败。
+    // Мост может быть уже закрыт (в некоторых случаях намеренно), тогда close клиента даёт
+    // сбой "Connection closed" — завершение не должно из-за этого проваливать тест.
     await client.close().catch(() => undefined)
   })
   return client
 }
 
-describe('模型目录来自 ACP 会话配置', () => {
-  it('即时配置的开关与显示名更新直接反映在目录，不需要重建 adapter', async () => {
+describe('Каталог моделей берётся из конфигурации ACP-сессии', () => {
+  it('Изменения переключателей и отображаемых имён из живой конфигурации сразу видны в каталоге, adapter пересоздавать не нужно', async () => {
     let modelOverrides: Record<string, ModelOverride> = { 'gemini-test': { enabled: false } }
     const harness = createHarness({
       readSettings: () => ({ modelOverrides }),
       loadCliCatalog: async () => [{ id: 'gemini-test', name: 'Gemini' }, { id: 'claude-test', name: 'Claude' }],
     })
     expect((await harness.adapter.listModels(AGY_PROVIDER_ID)).map(model => model.id)).toEqual(['claude-test'])
-    modelOverrides = { 'gemini-test': { name: '改名后' } }
+    modelOverrides = { 'gemini-test': { name: 'После переименования' } }
     const models = await harness.adapter.listModels(AGY_PROVIDER_ID)
     expect(models.map(model => model.id)).toEqual(['gemini-test', 'claude-test'])
-    expect(models[0]?.name).toBe('改名后')
+    expect(models[0]?.name).toBe('После переименования')
     modelOverrides = {}
     expect((await harness.adapter.listModels(AGY_PROVIDER_ID)).map(model => model.name)).toEqual(['Gemini', 'Claude'])
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(0)
   })
 
-  it('显式发现模型通过无工具 session/new，首次无 CLI 也能取得目录且不发 prompt', async () => {
+  it('Явное обнаружение моделей идёт через session/new без инструментов: даже без CLI при первом запуске каталог доступен и prompt не отправляется', async () => {
     const harness = createHarness()
     expect(await harness.adapter.listModels(AGY_PROVIDER_ID)).toEqual([])
     const models = await harness.adapter.discoverModels()
@@ -342,7 +342,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(harness.adapter.busy).toBe(false)
   })
 
-  it.each([true, false])('发现目录 interactive=%s 原样决定是否允许交互认证', async (interactive) => {
+  it.each([true, false])('При обнаружении каталога interactive=%s напрямую определяет, разрешена ли интерактивная аутентификация', async (interactive) => {
     const onGetLink = vi.fn()
     const harness = createHarness({ onGetLink })
     if (interactive) await harness.adapter.discoverModels()
@@ -351,7 +351,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(harness.agent.requestsFor('session/prompt')).toEqual([])
   })
 
-  it('发现目录期间取消会回收连接并释放调度位', async () => {
+  it('Отмена во время обнаружения каталога пересоздаёт соединение и освобождает слот планировщика', async () => {
     const harness = createHarness()
     harness.agent.on('session/new', () => NO_REPLY)
     const controller = new AbortController()
@@ -363,7 +363,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(harness.adapter.busy).toBe(false)
   })
 
-  it('准备首次图像请求前协商能力，实际发送原生图像并可广播元数据', async () => {
+  it('Перед первым запросом изображения согласуются возможности: нативное изображение реально отправляется, а метаданные можно широковещать', async () => {
     const data = Uint8Array.from([137, 80, 78, 71])
     const ref = { attachmentId: 'sha256:test', mediaType: 'image/png', bytes: data.length, width: 1, height: 1 } as ImageAttachmentRef
     const readImage = vi.fn(async () => ({ ref, data }))
@@ -376,7 +376,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     const result = collect(prepared.stream(baseOptions({ messages: [createUserMessage({ content: [{ type: 'image', attachment: ref }], source: { kind: 'user' } })] })))
     await waitForRequest(harness.agent, 'session/prompt')
     expect(harness.agent.requestsFor('session/prompt')[0]?.params.prompt).toContainEqual({ type: 'image', mimeType: 'image/png', data: Buffer.from(data).toString('base64') })
-    await replyWithText(harness, '已读图')
+    await replyWithText(harness, 'Изображение прочитано')
     await result
     const follower = createHarness({ readImage })
     follower.adapter.importMetadata(harness.adapter.exportMetadata())
@@ -384,7 +384,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(follower.agent.requests).toEqual([])
   })
 
-  it('工具图像结果在原 prompt 中以 MCP image 回填', async () => {
+  it('Результат инструмента с изображением возвращается в исходный prompt как MCP image', async () => {
     const data = Uint8Array.from([137, 80, 78, 71])
     const ref = { attachmentId: 'sha256:tool', mediaType: 'image/png', bytes: data.length, width: 1, height: 1 } as ImageAttachmentRef
     const harness = createHarness({ readImage: async () => ({ ref, data }), imageCapability: true })
@@ -399,19 +399,19 @@ describe('模型目录来自 ACP 会话配置', () => {
       createToolResultMessage({ callId: ToolCallId(callId), content: [{ type: 'image', attachment: ref }], isError: false }),
     ] })))
     expect(await pending).toMatchObject({ content: [{ type: 'image', mimeType: 'image/png', data: Buffer.from(data).toString('base64') }], isError: false })
-    await replyWithText(harness, '截图已读')
+    await replyWithText(harness, 'Скриншот прочитан')
     await next
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(1)
   })
 
-  it('未协商图像能力时直接请求不会把图片 JSON 冒充图像发送', async () => {
+  it('Без согласованной поддержки изображений прямой запрос не отправляет JSON картинки под видом изображения', async () => {
     const ref = { attachmentId: 'sha256:test', mediaType: 'image/png', bytes: 1, width: 1, height: 1 } as ImageAttachmentRef
     const harness = createHarness({ readImage: async () => ({ ref, data: Uint8Array.of(1) }) })
     await expect(collect(harness.adapter.stream(baseOptions({ messages: [createUserMessage({ content: [{ type: 'image', attachment: ref }], source: { kind: 'user' } })] })))).rejects.toMatchObject({ code: 'AGY_IMAGE_UNAVAILABLE' })
     expect(harness.agent.requestsFor('session/prompt')).toEqual([])
   })
 
-  it('尚未支持的非文本模型输出明确失败，不把base64作为回复文字显示', async () => {
+  it('Неподдерживаемый не текстовый вывод модели явно завершается ошибкой, а base64 не показывается как текст ответа', async () => {
     const harness = createHarness()
     const pending = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -423,7 +423,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(result.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'AGY_UNSUPPORTED_CONTENT' } } })
     expect(JSON.stringify(result)).not.toContain('PRIVATE_IMAGE_BYTES')
   })
-  it('预热保留同一连接与事件 handlers；聊天复用它且预热不发 prompt', async () => {
+  it('Прогрев сохраняет то же соединение и обработчики событий; чат его переиспользует, а прогрев не отправляет prompt', async () => {
     const harness = createHarness()
     await harness.adapter.warmup()
     const agent = harness.agent
@@ -432,12 +432,12 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(agent.requestsFor('session/prompt')).toHaveLength(0)
     const first = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(agent, 'session/prompt')
-    await replyWithText(harness, '预热后回复')
-    expect(visibleText(await first)).toBe('预热后回复')
+    await replyWithText(harness, 'Ответ после прогрева')
+    expect(visibleText(await first)).toBe('Ответ после прогрева')
     expect(agent.requestsFor('initialize')).toHaveLength(1)
     expect(harness.recycles()).toBe(0)
   })
-  it('用户停用的模型不列入选择器，也不新增自造条目', async () => {
+  it('Отключённые пользователем модели не попадают в селектор, и самодельные записи не добавляются', async () => {
     const harness = createHarness({
       modelOverrides: { 'gemini-test': { enabled: false } },
       loadCliCatalog: async () => [{ id: 'gemini-test', name: 'Gemini' }, { id: 'claude-test', name: 'Claude' }],
@@ -446,7 +446,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(harness.agent.requests).toHaveLength(0)
   })
 
-  it('目录外的映射目标不作为模型新增，目录条目保持官方清单', async () => {
+  it('Цель сопоставления вне каталога не добавляется как модель, записи каталога остаются официальным списком', async () => {
     const harness = createHarness({
       modelOverrides: { 'claude-test': { target: 'claude-test-high' } },
       loadCliCatalog: async () => [{ id: 'gemini-test', name: 'Gemini' }, { id: 'claude-test', name: 'Claude' }],
@@ -454,16 +454,16 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect((await harness.adapter.listModels(AGY_PROVIDER_ID)).map((row) => row.id)).toEqual(['gemini-test', 'claude-test'])
   })
 
-  it('显示名覆盖同时作用于目录与会话解析', async () => {
+  it('Переопределение отображаемого имени действует и на каталог, и на разбор сессии', async () => {
     const harness = createHarness({
-      modelOverrides: { 'gemini-test': { name: '自定义名称' } },
+      modelOverrides: { 'gemini-test': { name: 'Своё имя' } },
       loadCliCatalog: async () => [{ id: 'gemini-test', name: 'Gemini' }],
     })
-    expect((await harness.adapter.listModels(AGY_PROVIDER_ID))[0]?.name).toBe('自定义名称')
-    expect((await harness.adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-test')).name).toBe('自定义名称')
+    expect((await harness.adapter.listModels(AGY_PROVIDER_ID))[0]?.name).toBe('Своё имя')
+    expect((await harness.adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-test')).name).toBe('Своё имя')
   })
 
-  it('设置的默认档位成为该模型的 reasoning 缺省档位，未声明的档位退回官方默认', async () => {
+  it('Настроенный уровень по умолчанию становится уровнем reasoning по умолчанию для этой модели, а необъявленные уровни откатываются к официальному значению', async () => {
     const harness = createHarness({
       modelOverrides: { 'claude-test': { effort: 'high' }, 'gemini-test': { effort: 'low' } },
       loadCliCatalog: async () => [
@@ -474,11 +474,11 @@ describe('模型目录来自 ACP 会话配置', () => {
     })
     const reasoning = (await harness.adapter.resolveModel(AGY_PROVIDER_ID, 'claude-test')).reasoning
     expect(reasoning?.defaultEffort?.toString()).toBe('high')
-    // 官方只声明 medium 时，用户配置的 low 不能指向不存在的选项。
+    // Если официальная сторона объявляет только medium, настроенный пользователем low не может указывать на несуществующий вариант.
     expect((await harness.adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-test')).reasoning?.defaultEffort?.toString()).toBe('medium')
   })
 
-  it('session/new 的 model select 配置项被映射为 LlmModelInfo 目录', async () => {
+  it('Элемент конфигурации model select из session/new отображается в каталог LlmModelInfo', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -486,26 +486,26 @@ describe('模型目录来自 ACP 会话配置', () => {
     await streaming
 
     expect(harness.adapter.catalogObserved).toBe(true)
-    // 只展示真实目录；旧 server-default 会话仍可路由，但不再广告首次登录占位项。
+    // Показывается только реальный каталог; старая сессия server-default по-прежнему маршрутизируется, но заглушка первого входа больше не рекламируется.
     expect(await harness.adapter.listModels(AGY_PROVIDER_ID)).toEqual([
-      { provider: AGY_PROVIDER_ID, id: 'gemini-3-pro', name: 'Gemini 3 Pro', description: '质量优先', inputModalities: ['text'] },
+      { provider: AGY_PROVIDER_ID, id: 'gemini-3-pro', name: 'Gemini 3 Pro', description: 'Качество в приоритете', inputModalities: ['text'] },
       { provider: AGY_PROVIDER_ID, id: 'gemini-3-flash', name: 'Gemini 3 Flash', inputModalities: ['text'] },
     ])
   })
 
-  it('listModels 不为列目录启动运行时（未观测时为空，且零 ACP 交互）', async () => {
+  it('listModels не запускает рантайм ради перечисления каталога (без наблюдения — пусто и без единого взаимодействия ACP)', async () => {
     const harness = createHarness()
     expect(await harness.adapter.listModels(AGY_PROVIDER_ID)).toEqual([
     ])
     expect(harness.agent.requests).toHaveLength(0)
   })
 
-  it('未观测到真实目录时用磁盘缓存兜住模型选择器，且仍零 ACP 交互', async () => {
+  it('Без наблюдённого реального каталога селектор моделей держится на дисковом кэше, и взаимодействий ACP по-прежнему нет', async () => {
     const reads: number[] = []
     const harness = createHarness({
       loadCachedCatalog: async () => {
         reads.push(1)
-        return [{ id: 'gemini-3-flash-cached', name: 'Gemini 3 Flash (缓存)', description: '上次会话观测到' }]
+        return [{ id: 'gemini-3-flash-cached', name: 'Gemini 3 Flash (кэш)', description: 'Наблюдалось в прошлой сессии' }]
       },
     })
     const models = await harness.adapter.listModels(AGY_PROVIDER_ID)
@@ -513,18 +513,18 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(models[0]).toEqual({
       provider: AGY_PROVIDER_ID,
       id: 'gemini-3-flash-cached',
-      name: 'Gemini 3 Flash (缓存)',
-      description: '上次会话观测到',
+      name: 'Gemini 3 Flash (кэш)',
+      description: 'Наблюдалось в прошлой сессии',
       inputModalities: ['text'],
     })
-    // 缓存是纯本地读取，绝不因此启动运行时。
+    // Кэш читается чисто локально и никогда не запускает рантайм.
     expect(harness.agent.requests).toHaveLength(0)
-    // 只读一次，后续列目录不再碰文件系统。
+    // Читается один раз: последующее перечисление каталога не обращается к файловой системе.
     await harness.adapter.listModels(AGY_PROVIDER_ID)
     expect(reads).toHaveLength(1)
   })
 
-  it('缓存读取抛错时返回空目录，不编造占位模型', async () => {
+  it('При ошибке чтения кэша возвращается пустой каталог без выдуманных моделей-заглушек', async () => {
     const harness = createHarness({
       loadCachedCatalog: async () => {
         throw new Error('cache unreadable')
@@ -534,7 +534,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(models).toHaveLength(0)
   })
 
-  it.each([false, true])('观测目录后缓存写入失败不影响本轮（同步抛错=%s）', async (synchronous) => {
+  it.each([false, true])('Сбой записи кэша после наблюдения каталога не влияет на текущий ход (синхронная ошибка=%s)', async (synchronous) => {
     const saved: { id: string; name: string; description?: string }[][] = []
     const harness = createHarness({
       saveCatalog: (models) => {
@@ -553,28 +553,28 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(JSON.stringify(saved[0])).not.toMatch(/token|secret|oauth/i)
   })
 
-  it('未观测到 model 选择器时不写缓存', () => {
+  it('Без наблюдённого селектора model кэш не пишется', () => {
     const saved: unknown[] = []
     const harness = createHarness({
       saveCatalog: (models) => {
         saved.push(models)
       },
     })
-    // 只有 boolean 配置项 → findModelSelector 返回 undefined，不产生可缓存目录。
+    // Есть только boolean-элементы конфигурации → findModelSelector возвращает undefined, кэшируемый каталог не создаётся.
     harness.adapter.observeSessionConfigOptions([
       { id: 'thought', type: 'boolean', name: 'Deep Thinking', currentValue: false },
     ])
     expect(saved).toHaveLength(0)
   })
 
-  it('providerRetryPolicy 不声明任何可重试失败码（整步重放会重复 spawn/OAuth/工具调用）', () => {
+  it('providerRetryPolicy не объявляет ни одного повторяемого кода отказа (повтор шага заново запустит spawn/OAuth/вызовы инструментов)', () => {
     const harness = createHarness()
-    // 刻意 undefined：宿主默认词表不含任何 AGY_*，语义与显式空集一致，但更诚实。
+    // Намеренно undefined: словарь хоста по умолчанию не содержит ни одного AGY_*, семантика та же, что у явного пустого набора, но честнее.
     expect(harness.adapter.providerRetryPolicy(AGY_PROVIDER_ID)).toBeUndefined()
   })
 
-  it('我们抛出的失败码与宿主默认重试词表无交集（「返回 undefined 就不重试」的前提）', () => {
-    // 宿主在 providerRetryPolicy() ?? resolveRetryPolicy(undefined) 处装上的默认政策。
+  it('Наши коды отказа не пересекаются со словарём повторов хоста по умолчанию (условие «вернул undefined — не повторяем»)', () => {
+    // Политика по умолчанию, которую хост применяет в providerRetryPolicy() ?? resolveRetryPolicy(undefined).
     const defaults = resolveRetryPolicy(undefined, 'test.defaults')
     const hostCodes = defaults.mode === 'normal' ? [...defaults.retryableCodes] : []
     const agyCodes = [
@@ -590,7 +590,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     }
   })
 
-  it('占位 id 与官方目录同名时去重，选择器不出现重复条目', async () => {
+  it('При совпадении id заглушки с официальным каталогом дубликаты убираются, в селекторе нет повторяющихся записей', async () => {
     const harness = createHarness({
       configOptions: [
         {
@@ -619,7 +619,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(new Set(ids).size).toBe(ids.length)
   })
 
-  it('占位模型不调用 session/set_config_option，沿用会话默认', async () => {
+  it('Для модели-заглушки session/set_config_option не вызывается, используется значение сессии по умолчанию', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ model: AGY_PLACEHOLDER_MODEL_ID })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -628,7 +628,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     await streaming
   })
 
-  it('非默认模型经 session/set_config_option 写入会话', async () => {
+  it('Модель, отличная от заданной по умолчанию, записывается в сессию через session/set_config_option', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ model: 'gemini-3-flash' })))
     await waitForRequest(harness.agent, 'session/set_config_option')
@@ -641,7 +641,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     await streaming
   })
 
-  it('选模 RPC 成功但未回传配置时继续对话并保留目录', async () => {
+  it('Если RPC выбора модели прошёл, но конфигурация не вернулась, диалог продолжается, а каталог сохраняется', async () => {
     const harness = createHarness()
     harness.agent.on('session/set_config_option', () => NO_REPLY)
     const streaming = collect(harness.adapter.stream(baseOptions({ model: 'gemini-3-flash' })))
@@ -655,7 +655,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     await streaming
   })
 
-  it('选模 RPC 成功且服务端返回归一化 ID 时继续对话', async () => {
+  it('Если RPC выбора модели прошёл и сервер вернул нормализованный ID, диалог продолжается', async () => {
     const harness = createHarness()
     harness.agent.on('session/set_config_option', () => ({ configOptions: [{
       id: 'model', type: 'select', name: 'Model', category: 'model',
@@ -669,7 +669,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     await streaming
   })
 
-  it('config_option_update 也刷新模型目录', async () => {
+  it('config_option_update тоже обновляет каталог моделей', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -689,24 +689,24 @@ describe('模型目录来自 ACP 会话配置', () => {
     ])
   })
 
-  it('会话未声明 model 配置项时报 AGY_NO_MODEL_SELECTOR', async () => {
+  it('Если сессия не объявила элемент конфигурации model, выдаётся AGY_NO_MODEL_SELECTOR', async () => {
     const harness = createHarness({ configOptions: [{ id: 'thought', type: 'boolean', name: 'Deep Thinking', currentValue: false }] })
     await expect(collect(harness.adapter.stream(baseOptions()))).rejects.toMatchObject({
       code: AGY_ADAPTER_ERROR.NO_MODEL_SELECTOR,
     })
   })
 
-  it('resolveModel 对目录外 id 仍然接受（目录成员资格是建议性的）', async () => {
+  it('resolveModel по-прежнему принимает id вне каталога (членство в каталоге носит рекомендательный характер)', async () => {
     const harness = createHarness()
-    const resolved = await harness.adapter.resolveModel(AGY_PROVIDER_ID, '未登记的模型')
-    expect(resolved).toMatchObject({ id: '未登记的模型', name: '未登记的模型', inputModalities: ['text'] })
+    const resolved = await harness.adapter.resolveModel(AGY_PROVIDER_ID, 'Модель не зарегистрирована')
+    expect(resolved).toMatchObject({ id: 'Модель не зарегистрирована', name: 'Модель не зарегистрирована', inputModalities: ['text'] })
   })
 
-  it('listModels 折叠成家族（Opus 5.5 / Sonnet 5.5 / Argon），不把思考强度放进模型', async () => {
+  it('listModels сворачивает в семейства (Opus 5.5 / Sonnet 5.5 / Argon) и не выносит силу рассуждений в модель', async () => {
     const harness = createHarness({
       loadCachedCatalog: async () => [{ id: 'gemini-3-flash', name: 'Gemini 3 Flash' }],
       loadCliCatalog: async () => [
-        { id: 'gemini-3-flash', name: '重复条目以目录为准' },
+        { id: 'gemini-3-flash', name: 'При дубликатах приоритет у каталога' },
         { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
         { id: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
         { id: 'gemini-4-argon-medium', name: 'Gemini 4 Argon (Medium)' },
@@ -720,34 +720,34 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(ids).toContain('claude-opus-5-5')
     expect(ids).toContain('gemini-4-argon')
     expect(ids).toContain('claude-sonnet-5-5')
-    // 选择器里不出现档位化 id，也不出现临近下架的 gpt-oss-120b。
+    // В селекторе нет id с уровнем и нет gpt-oss-120b, близкого к снятию.
     expect(ids.some((id) => /-(low|medium|high)$/.test(id))).toBe(false)
     expect(ids.some((id) => id.includes('gpt-oss'))).toBe(false)
-    // 同 id 时保留目录侧的名称。
+    // При совпадении id сохраняется имя из каталога.
     expect(models.find((model) => model.id === 'gemini-3-flash')?.name).toBe('Gemini 3 Flash')
     expect(models.find((model) => model.id === 'claude-opus-5-5')?.name).toBe('Claude Opus 5.5')
   })
 
-  it('CLI 清单取数失败时目录主体不受影响', async () => {
+  it('При сбое получения списка CLI основная часть каталога не страдает', async () => {
     const harness = createHarness({
       loadCachedCatalog: async () => [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
       loadCliCatalog: async () => {
-        throw new Error('cli 不可用')
+        throw new Error('cli недоступен')
       },
     })
     const models = await harness.adapter.listModels(AGY_PROVIDER_ID)
     expect(models.map((model) => model.id)).toEqual(['gemini-3-pro'])
   })
 
-  it('resolveModel 声明思考强度菜单（低/中/高），默认档位 medium', async () => {
+  it('resolveModel объявляет меню силы рассуждений (низкая/средняя/высокая), уровень по умолчанию — medium', async () => {
     const harness = createHarness()
     const resolved = await harness.adapter.resolveModel(AGY_PROVIDER_ID, 'claude-opus-5-5')
     expect(resolved.reasoning?.efforts.map((effort) => String(effort.id))).toEqual(['low', 'medium', 'high'])
     expect(String(resolved.reasoning?.defaultEffort)).toBe('medium')
-    expect(resolved.reasoning?.efforts.map((effort) => effort.name)).toEqual(['低', '中', '高'])
+    expect(resolved.reasoning?.efforts.map((effort) => effort.name)).toEqual(['Низкий', 'Средний', 'Высокий'])
   })
 
-  it('思考强度路由：选 high 就落到 claude-opus-5-5-high', async () => {
+  it('Маршрутизация силы рассуждений: выбор high ведёт на claude-opus-5-5-high', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ model: 'claude-opus-5-5', reasoningEffort: 'high' as never })))
     await waitForRequest(harness.agent, 'session/set_config_option')
@@ -759,7 +759,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(requested).toContain('claude-opus-5-5-high')
   })
 
-  it('思考强度路由：未选强度且家族档位已知时走默认档位 medium', async () => {
+  it('Маршрутизация силы рассуждений: без выбранной силы и при известном уровне семейства используется medium по умолчанию', async () => {
     const harness = createHarness({
       loadCliCatalog: async () => [
         { id: 'gemini-4-argon-low', name: 'Gemini 4 Argon (Low)' },
@@ -777,7 +777,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(requested).toContain('gemini-4-argon-medium')
   })
 
-  it('映射到官方 ID 时原样写入，优先于家族 + 档位路由', async () => {
+  it('При сопоставлении с официальным ID он записывается как есть, с приоритетом над маршрутизацией семейство + уровень', async () => {
     const harness = createHarness({
       modelOverrides: { 'gemini-4-argon': { target: 'gemini-4-argon-preview-x' } },
       loadCliCatalog: async () => [
@@ -792,11 +792,11 @@ describe('模型目录来自 ACP 会话配置', () => {
     const requested = harness.agent.requests
       .filter((request) => request.method === 'session/set_config_option')
       .map((request) => (request.params as { value: string }).value)
-    // 映射目标优先：显式选了 high 也不改写用户明确配置的目标。
+    // Цель сопоставления приоритетна: даже при явном выборе high цель, заданная пользователем, не переписывается.
     expect(requested).toEqual(['gemini-4-argon-preview-x'])
   })
 
-  it('默认思考档位设置决定未选强度时的路由结果', async () => {
+  it('Настройка уровня рассуждений по умолчанию определяет маршрут, когда сила не выбрана', async () => {
     const harness = createHarness({
       modelOverrides: { 'gemini-4-argon': { effort: 'high' } },
       loadCliCatalog: async () => [
@@ -815,8 +815,8 @@ describe('模型目录来自 ACP 会话配置', () => {
     expect(requested).toEqual(['gemini-4-argon-high'])
   })
 
-  it('设置里映射的占位路由按映射写入，未映射时沿用会话默认', async () => {
-    // 会话当前 value 是 gemini-3-pro；映射到别的 ID 才会产生一次 RPC。
+  it('Маршрут заглушки из настроек записывается по сопоставлению, без сопоставления используется значение сессии по умолчанию', async () => {
+    // Текущее value сессии — gemini-3-pro; один RPC возникает только при сопоставлении с другим ID.
     const mapped = createHarness({
       modelOverrides: { [AGY_PLACEHOLDER_MODEL_ID]: { target: 'gemini-3-flash' } },
     })
@@ -833,7 +833,7 @@ describe('模型目录来自 ACP 会话配置', () => {
     await second
   })
 
-  it('配置显式钉住档位且未选强度时，尊重钉住的档位', async () => {
+  it('Если конфигурация явно закрепляет уровень, а сила не выбрана, соблюдается закреплённый уровень', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ model: 'gemini-3.8-flash-high' })))
     await waitForRequest(harness.agent, 'session/set_config_option')
@@ -846,12 +846,12 @@ describe('模型目录来自 ACP 会话配置', () => {
   })
 })
 
-describe('StreamChunk 序列映射', () => {
-  it('agent_message_chunk → text block，stop 后 usage + finish stop，且 finish 是最后一个 chunk', async () => {
+describe('Отображение последовательности StreamChunk', () => {
+  it('agent_message_chunk → text block, после stop — usage + finish stop, причём finish — последний chunk', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
-    for (const [messageId, text] of [['m1', '世界'], ['m1', '，你好'], ['m2', '！']] as const) {
+    for (const [messageId, text] of [['m1', 'Мир'], ['m1', ', привет'], ['m2', '!']] as const) {
       await harness.agent.notify('session/update', {
         sessionId: SESSION_1,
         update: { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } },
@@ -865,49 +865,49 @@ describe('StreamChunk 序列映射', () => {
     const chunks = await streaming
     expect(chunks).toEqual([
       { type: 'block-start', index: 0, blockType: 'text' },
-      { type: 'text-delta', index: 0, text: '世界' },
-      { type: 'text-delta', index: 0, text: '，你好' },
-      { type: 'block-end', index: 0, block: { type: 'text', text: '世界，你好' } },
+      { type: 'text-delta', index: 0, text: 'Мир' },
+      { type: 'text-delta', index: 0, text: ', привет' },
+      { type: 'block-end', index: 0, block: { type: 'text', text: 'Мир, привет' } },
       { type: 'block-start', index: 1, blockType: 'text' },
-      { type: 'text-delta', index: 1, text: '！' },
-      { type: 'block-end', index: 1, block: { type: 'text', text: '！' } },
+      { type: 'text-delta', index: 1, text: '!' },
+      { type: 'block-end', index: 1, block: { type: 'text', text: '!' } },
       { type: 'usage', usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17, reasoningTokens: 2 } },
       { type: 'finish', reason: { kind: 'stop' } },
     ])
     expect(chunks.at(-1)?.type).toBe('finish')
   })
 
-  it('agent_thought_chunk → reasoning block，与后续 text block 各自独立编号', async () => {
+  it('agent_thought_chunk → reasoning block, нумерация независима от последующего text block', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_thought_chunk', messageId: 't1', content: { type: 'text', text: '先想' } },
+      update: { sessionUpdate: 'agent_thought_chunk', messageId: 't1', content: { type: 'text', text: 'Сначала подумать' } },
     })
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_thought_chunk', messageId: 't1', content: { type: 'text', text: '一下' } },
+      update: { sessionUpdate: 'agent_thought_chunk', messageId: 't1', content: { type: 'text', text: ' немного' } },
     })
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '答案' } },
+      update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Ответ' } },
     })
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
 
     expect(await streaming).toEqual([
       { type: 'block-start', index: 0, blockType: 'reasoning' },
-      { type: 'reasoning-delta', index: 0, text: '先想' },
-      { type: 'reasoning-delta', index: 0, text: '一下' },
-      { type: 'block-end', index: 0, block: { type: 'reasoning', text: '先想一下' } },
+      { type: 'reasoning-delta', index: 0, text: 'Сначала подумать' },
+      { type: 'reasoning-delta', index: 0, text: ' немного' },
+      { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'Сначала подумать немного' } },
       { type: 'block-start', index: 1, blockType: 'text' },
-      { type: 'text-delta', index: 1, text: '答案' },
-      { type: 'block-end', index: 1, block: { type: 'text', text: '答案' } },
+      { type: 'text-delta', index: 1, text: 'Ответ' },
+      { type: 'block-end', index: 1, block: { type: 'text', text: 'Ответ' } },
       { type: 'finish', reason: { kind: 'stop' } },
     ])
   })
 
-  it('max_tokens stopReason 映射为 max-tokens finish', async () => {
+  it('max_tokens stopReason отображается в max-tokens finish', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -915,7 +915,7 @@ describe('StreamChunk 序列映射', () => {
     expect((await streaming).at(-1)).toEqual({ type: 'finish', reason: { kind: 'max-tokens' } })
   })
 
-  it('refusal stopReason 映射为 error finish', async () => {
+  it('refusal stopReason отображается в error finish', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -926,7 +926,7 @@ describe('StreamChunk 序列映射', () => {
     })
   })
 
-  it('refusal 是已应答的干净失败：不回收链接，下一轮直接复用同一连接', async () => {
+  it('refusal — чистый отказ с ответом: соединение не пересоздаётся, следующий ход переиспользует то же соединение', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -936,27 +936,27 @@ describe('StreamChunk 序列映射', () => {
       reason: { kind: 'error', failure: { code: AGY_TURN_ERROR.REFUSED } },
     })
 
-    // 第二轮：同一 agent（未发生回收换新）、同一链路上正常对话。
+    // Второй раунд: тот же agent (пересоздания не было), обычный диалог по тому же соединению.
     const second = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt', 2)
     await harness.agent.notify('session/update', {
       sessionId: SESSION_2,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '恢复后的回复' } },
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ответ после восстановления' } },
     })
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' }, 1)
     expect((await second).at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
-    // 留出时间让（不该发生的）回收落地，再确认没有为此重新 spawn 链路。
+    // Даём время (нежелательному) пересозданию проявиться и подтверждаем, что соединение не перезапускалось.
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(harness.recycles()).toBe(0)
   })
 
-  it('忽略进度类 session/update（plan / usage_update）而不误当内容', async () => {
+  it('Прогресс-обновления session/update (plan / usage_update) игнорируются и не принимаются за содержимое', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'plan', entries: [{ content: '规划', priority: 'high', status: 'pending' }] },
+      update: { sessionUpdate: 'plan', entries: [{ content: 'Планирование', priority: 'high', status: 'pending' }] },
     })
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
@@ -971,7 +971,7 @@ describe('StreamChunk 序列映射', () => {
     }])
   })
 
-  it('usage_update.size 记为实测上下文容量，出现在 resolveModel().context', async () => {
+  it('usage_update.size записывается как измеренная ёмкость контекста и попадает в resolveModel().context', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -985,14 +985,14 @@ describe('StreamChunk 序列映射', () => {
     expect(resolved.context).toEqual({ contextWindow: 1_048_576 })
   })
 
-  it('未实测容量的模型不声明 context（官方目录不报告，绝不填猜测值）', async () => {
+  it('Модели без измеренной ёмкости не объявляют context (официальный каталог не сообщает её, догадки не подставляются)', async () => {
     const harness = createHarness()
     const resolved = await harness.adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-3-pro')
     expect(resolved.context).toBeUndefined()
   })
 
-  it('家族折叠下实测容量按家族 id 落盘，且 resolveModel 用家族显示名', async () => {
-    // 目录条目是官方档位 id，而 DSH 路由键是折叠后的家族 id：两者不同名。
+  it('При свёртке в семейство измеренная ёмкость сохраняется по id семейства, а resolveModel использует отображаемое имя семейства', async () => {
+    // Запись каталога — официальный id уровня, а ключ маршрута DSH — свёрнутый id семейства: имена разные.
     const tiered: SessionConfigOption[] = [{
       id: 'model',
       type: 'select',
@@ -1021,7 +1021,7 @@ describe('StreamChunk 序列映射', () => {
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
     await streaming
 
-    // 修复前：key 是家族 id，落盘却按档位 id 查 → 缓存里永远没有 contextWindow。
+    // До исправления: ключ — id семейства, а на диске искали по id уровня → в кэше никогда не было contextWindow.
     const last = saved.at(-1) ?? []
     expect(last.map((row) => row.contextWindow)).toEqual([1_000_000, 1_000_000, 1_000_000])
 
@@ -1033,46 +1033,46 @@ describe('StreamChunk 序列映射', () => {
   })
 })
 
-describe('不支持的请求项', () => {
+describe('Неподдерживаемые элементы запроса', () => {
   const cases: Array<[string, Partial<AdapterRequestOptions>]> = [
     ['temperature', { temperature: 0.5 }],
     ['stop', { stop: ['END'] }],
   ]
   for (const [label, patch] of cases) {
-    it(`${label} 被忽略（只记警告），请求照常完成`, async () => {
+    it(`${label} игнорируется (только предупреждение), запрос выполняется как обычно`, async () => {
       const log = { info: vi.fn(), warn: vi.fn() }
       const harness = createHarness({ log })
       const streaming = collect(harness.adapter.stream(baseOptions(patch)))
       await waitForRequest(harness.agent, 'session/prompt')
-      await replyWithText(harness, '照常完成')
-      expect(visibleText(await streaming)).toBe('照常完成')
+      await replyWithText(harness, 'Завершено как обычно')
+      expect(visibleText(await streaming)).toBe('Завершено как обычно')
       expect(log.warn).toHaveBeenCalledWith(expect.stringContaining(label))
     })
   }
 
-  it('maxTokens 被静默忽略而不是整单拒绝（会话标题等宿主流程固定携带它）', async () => {
+  it('maxTokens молча игнорируется, а не отклоняет весь запрос (хостовые сценарии вроде заголовков сессий всегда его передают)', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ maxTokens: 256 })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '参数已接受')
+    await replyWithText(harness, 'Параметры приняты')
     const chunks = await streaming
-    expect(visibleText(chunks)).toBe('参数已接受')
+    expect(visibleText(chunks)).toBe('Параметры приняты')
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
   })
 
-  it('reasoningEffort 是路由键而不是不支持项（菜单选强度 → 路由到档位模型）', async () => {
+  it('reasoningEffort — ключ маршрутизации, а не неподдерживаемый элемент (выбор силы в меню → маршрут на модель уровня)', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ reasoningEffort: 'low' as never })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '参数已接受')
+    await replyWithText(harness, 'Параметры приняты')
     const chunks = await streaming
-    expect(visibleText(chunks)).toBe('参数已接受')
+    expect(visibleText(chunks)).toBe('Параметры приняты')
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
   })
 })
 
-describe('模型元数据一致性', () => {
-  it('仅导入目录、尚未列目录时也能解析家族名称与真实档位', async () => {
+describe('Согласованность метаданных моделей', () => {
+  it('При только импортированном каталоге без его перечисления всё равно разрешаются имена семейств и реальные уровни', async () => {
     const loadCliCatalog = async () => [
       { id: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
       { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
@@ -1090,7 +1090,7 @@ describe('模型元数据一致性', () => {
     expect(resolved.name).toBe('Claude Opus 5.5')
     expect(resolved.reasoning?.efforts.map(entry => entry.id.toString())).toEqual(['low', 'high'])
     expect(resolved.reasoning?.defaultEffort?.toString()).not.toBe('medium')
-    // CLI-only 的家族兜底不能覆盖另一个 worker 的完整 ACP 档位观测。
+    // Резерв семейства только из CLI не может перекрыть полное наблюдение уровней ACP другого worker.
     const observed = createHarness()
     await observed.adapter.discoverModels()
     const original = observed.adapter.exportMetadata()
@@ -1098,7 +1098,7 @@ describe('模型元数据一致性', () => {
     expect(observed.adapter.exportMetadata().catalog).toEqual(original.catalog)
   })
 
-  it('磁盘 ACP 原始档位优先于其它 worker 的 CLI 家族兜底', async () => {
+  it('Дисковый исходный уровень ACP приоритетнее резервного семейства CLI другого worker', async () => {
     const loadCachedCatalog = async () => [
       { id: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
       { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
@@ -1114,9 +1114,9 @@ describe('模型元数据一致性', () => {
   })
 })
 
-describe('abort 语义', () => {
-  it('回收失败时禁止新回合，不绕过回收屏障继续使用旧进程', async () => {
-    const failure = new Error('无法确认旧进程已退出')
+describe('Семантика abort', () => {
+  it('При сбое пересоздания новый ход запрещён, барьер не обходится ради старого процесса', async () => {
+    const failure = new Error('Не удалось подтвердить выход старого процесса')
     const harness = createHarness({ recycleFailure: failure })
     const controller = new AbortController()
     const first = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
@@ -1127,32 +1127,32 @@ describe('abort 语义', () => {
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
   })
 
-  it('回收暂时失败后屏障可重试：旧进程退出后下一轮自动恢复，不永久卡死', async () => {
-    const failure = new Error('无法确认旧进程已退出')
+  it('После временного сбоя пересоздания барьер повторяем: когда старый процесс завершится, следующий ход восстановится, без вечного зависания', async () => {
+    const failure = new Error('Не удалось подтвердить выход старого процесса')
     const harness = createHarness({ recycleFailureOnce: failure })
     const controller = new AbortController()
     const first = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
     await waitForRequest(harness.agent, 'session/prompt')
     controller.abort()
     await first
-    // 普通聊天不自动补试回收；上一次错误若已发生就原样交给调用方。
+    // Обычный чат не повторяет пересоздание автоматически; уже случившаяся ошибка передаётся вызывающей стороне как есть.
     await vi.waitFor(() => expect(harness.recycleAttempts()).toBe(1))
     await expect(collect(harness.adapter.stream(baseOptions()))).rejects.toBe(failure)
-    // 屏障必须可重试：回收成功后，下一轮应能正常对话，而不是永远重放同一个失败。
+    // Барьер должен быть повторяемым: после успешного пересоздания следующий раунд идёт нормально, а не повторяет тот же сбой.
     const third = collect(harness.adapter.stream(baseOptions()))
     await vi.waitFor(() => expect(harness.currentAgent().requestsFor('session/prompt').length).toBe(1))
-    await replyWithText(harness, '恢复后的回复')
+    await replyWithText(harness, 'Ответ после восстановления')
     expect((await third).at(-1)).toMatchObject({ reason: { kind: 'stop' } })
     expect(harness.recycles()).toBe(1)
   })
 
-  it('显式预热可从一次性旧回收故障中恢复，不跳过退出确认', async () => {
+  it('Явный прогрев восстанавливается после разового сбоя пересоздания и не пропускает подтверждение выхода', async () => {
     let releaseRecycle!: () => void
     const holdRecycle = new Promise<void>((resolve) => { releaseRecycle = resolve })
     let failedRecycle!: () => void
     const failed = new Promise<void>((resolve) => { failedRecycle = resolve })
     const harness = createHarness({
-      recycleFailureOnce: new Error('无法确认旧进程已退出'), holdRecycle, holdRecycleAttempts: [2],
+      recycleFailureOnce: new Error('Не удалось подтвердить выход старого процесса'), holdRecycle, holdRecycleAttempts: [2],
       onRecycleAttempt: (count) => { if (count === 2) failedRecycle() },
     })
     const controller = new AbortController()
@@ -1167,45 +1167,45 @@ describe('abort 语义', () => {
     expect(harness.recycleAttempts()).toBe(2)
     releaseRecycle()
     await warmup
-    // 第一次回收失败已发生，本次在同一预热操作内重试并成功恢复。
+    // Первый сбой пересоздания уже случился; здесь повтор внутри той же операции прогрева завершается успешным восстановлением.
     expect(harness.recycleAttempts()).toBe(2)
     expect(harness.recycles()).toBe(1)
     expect(previousAgent.requestsFor('session/prompt')).toHaveLength(1)
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(0)
     const next = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '预热恢复后的回复')
-    expect(visibleText(await next)).toBe('预热恢复后的回复')
+    await replyWithText(harness, 'Ответ после восстановления прогрева')
+    expect(visibleText(await next)).toBe('Ответ после восстановления прогрева')
   })
 
-  it('prompt 超时后回收连接，下一次对话不再卡在 AGY_BUSY', async () => {
+  it('По таймауту prompt соединение пересоздаётся, следующий диалог не застревает в AGY_BUSY', async () => {
     const harness = createHarness({ promptTimeoutMs: 150 })
     const first = await collect(harness.adapter.stream(baseOptions()))
     expect(first.at(-1)).toMatchObject({ reason: { kind: 'error', failure: { code: AGY_LINK_ERROR.REQUEST_TIMEOUT } } })
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     const second = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '恢复后的回复')
+    await replyWithText(harness, 'Ответ после восстановления')
     expect((await second).at(-1)).toMatchObject({ reason: { kind: 'stop' } })
   })
 
-  it('对端不支持取消时仍回收连接，下一次对话可用', async () => {
+  it('Если сторона не поддерживает отмену, соединение всё равно пересоздаётся и следующий диалог доступен', async () => {
     const harness = createHarness()
     const controller = new AbortController()
     const first = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
     const oldAgent = harness.agent
     await waitForRequest(oldAgent, 'session/prompt')
-    controller.abort('用户停止')
+    controller.abort('Остановка пользователем')
     expect((await first).at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'aborted' } })
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     expect(oldAgent.notificationsFor('session/cancel')).toHaveLength(1)
     const second = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '恢复后的回复')
+    await replyWithText(harness, 'Ответ после восстановления')
     expect((await second).at(-1)).toMatchObject({ reason: { kind: 'stop' } })
   })
 
-  it('等待工具结果期间取消仍生效，pending 清空且可以再次对话', async () => {
+  it('Отмена во время ожидания результата инструмента срабатывает: pending очищается и диалог снова возможен', async () => {
     const harness = createHarness()
     const controller = new AbortController()
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS, signal: controller.signal })))
@@ -1215,36 +1215,36 @@ describe('abort 语义', () => {
     const result = client.callTool({ name: 'read_file', arguments: { path: 'parked.txt' } })
     void result.catch(() => undefined)
     expect((await first).at(-1)).toMatchObject({ reason: { kind: 'tool-calls' } })
-    controller.abort('等待工具时取消')
+    controller.abort('Отмена в ожидании инструмента')
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
     expect(oldAgent.notificationsFor('session/cancel')).toHaveLength(1)
     expect((await result).isError).toBe(true)
     const second = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '恢复后的回复')
+    await replyWithText(harness, 'Ответ после восстановления')
     expect((await second).at(-1)).toMatchObject({ reason: { kind: 'stop' } })
   })
 
-  it('signal abort 后发出 session/cancel 并以 finish aborted 收尾', async () => {
+  it('После signal abort отправляется session/cancel и завершение идёт с finish aborted', async () => {
     const harness = createHarness()
     const controller = new AbortController()
     const streaming = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
     await waitForRequest(harness.agent, 'session/prompt')
-    controller.abort(new Error('用户取消'))
+    controller.abort(new Error('Отменено пользователем'))
     await harness.agent.reply('session/prompt', { stopReason: 'cancelled' })
 
     expect(await streaming).toEqual([
       {
         type: 'finish',
-        reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: expect.stringContaining('用户取消') } },
+        reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: expect.stringContaining('Отменено пользователем') } },
       },
     ])
     await vi.waitFor(() => expect(harness.agent.notificationsFor('session/cancel')).toHaveLength(1))
     expect(harness.agent.notificationsFor('session/cancel')[0]?.params).toEqual({ sessionId: SESSION_1 })
   })
 
-  it('已 abort 的 signal 立即以 aborted finish 结束，不发 prompt', async () => {
+  it('Уже прерванный signal сразу завершается aborted finish, без отправки prompt', async () => {
     const harness = createHarness()
     const controller = new AbortController()
     controller.abort(new Error('pre-abort'))
@@ -1254,8 +1254,8 @@ describe('abort 语义', () => {
   })
 })
 
-describe('MCP 工具桥：park 与续轮', () => {
-  it('工具 ID 仍匹配但系统提示改变时取消旧 prompt 并按新上下文重建', async () => {
+describe('Мост инструментов MCP: park и продолжение хода', () => {
+  it('Если ID инструментов совпадают, но системный промпт изменился, старый prompt отменяется и сессия пересоздаётся под новый контекст', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS, system: 'old system' })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1273,17 +1273,17 @@ describe('MCP 工具桥：park 与续轮', () => {
     const transcript = parsePromptTranscript(harness.agent.requestsFor('session/prompt')[0]!.params.prompt as ContentBlock[])
     expect(transcript.system).toBe('new system')
     expect(transcript.entries.at(-1)).toMatchObject({ role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'already executed' }] })
-    await replyWithText(harness, '使用新上下文继续')
-    expect(visibleText(await next)).toBe('使用新上下文继续')
+    await replyWithText(harness, 'Продолжение с новым контекстом')
+    expect(visibleText(await next)).toBe('Продолжение с новым контекстом')
   })
 
-  it('tools/call park → tool-call block → finish tool-calls → 续轮回喂 → 同一 prompt 内续流 → finish stop', async () => {
+  it('tools/call park → tool-call block → finish tool-calls → обратная передача на продолжении → продолжение потока внутри того же prompt → finish stop', async () => {
     const harness = createHarness({ parkSettleMs: 60 })
     let mcpResultText: string | undefined
     const mcpCalls: Array<{ name: string; args: unknown }> = []
 
-    // 假 agent 在收到 prompt 后连上本轮注册的 MCP server，列出工具并发一个
-    // tools/call；ACP prompt 保持未应答（agent 挂起等待工具输出）。
+    // Получив prompt, фальшивый агент подключается к MCP server этого хода, перечисляет инструменты и отправляет один
+    // tools/call; prompt ACP остаётся без ответа (агент ждёт вывод инструмента).
     harness.agent.on('session/prompt', async () => {
       const client = await connectAgentMcpClient(harness)
       const listed = await client.listTools()
@@ -1294,11 +1294,11 @@ describe('MCP 工具桥：park 与续轮', () => {
         mcpResultText = (result.content as Array<{ text: string }>)[0]?.text
       })
       await vi.waitFor(() => {
-        expect(mcpResultText).toBe('文件内容：hello')
+        expect(mcpResultText).toBe('Содержимое файла: hello')
       })
       await harness.agent.notify('session/update', {
         sessionId: SESSION_1,
-        update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '文件已读完' } },
+        update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Файл прочитан' } },
       })
       await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
       return NO_REPLY
@@ -1322,49 +1322,49 @@ describe('MCP 工具桥：park 与续轮', () => {
     const continuation = collect(harness.adapter.stream(baseOptions({
       tools: TOOLS,
       messages: [
-        createUserMessage({ content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }),
+        createUserMessage({ content: [{ type: 'text', text: 'Привет' }], source: { kind: 'user' } }),
         createAssistantMessage({
           content: [{ type: 'tool-call', id: ToolCallId(callId), name: 'read_file', arguments: '{"path":"a.txt"}' }],
           source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' },
         }),
-        createToolResultMessage({ callId: ToolCallId(callId), content: [{ type: 'text', text: '文件内容：hello' }], isError: false }),
+        createToolResultMessage({ callId: ToolCallId(callId), content: [{ type: 'text', text: 'Содержимое файла: hello' }], isError: false }),
       ],
     })))
 
     expect(await continuation).toEqual([
       { type: 'block-start', index: 1, blockType: 'text' },
-      { type: 'text-delta', index: 1, text: '文件已读完' },
-      { type: 'block-end', index: 1, block: { type: 'text', text: '文件已读完' } },
+      { type: 'text-delta', index: 1, text: 'Файл прочитан' },
+      { type: 'block-end', index: 1, block: { type: 'text', text: 'Файл прочитан' } },
       { type: 'finish', reason: { kind: 'stop' } },
     ])
-    // 续轮沿用同一个 ACP session 与同一次 prompt，不重建会话。
+    // Продолжение использует ту же ACP session и тот же prompt, сессия не пересоздаётся.
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(1)
     expect(mcpCalls).toEqual([{ name: 'read_file', args: { path: 'a.txt' } }])
   })
 
-  it('回喂后 agent 在同一 prompt 内再次 callTool → 续轮订阅仍在，第二批照样 park 并以 finish(tool-calls) 结束', async () => {
+  it('После обратной передачи агент снова вызывает callTool в том же prompt → подписка продолжения сохраняется, вторая партия тоже park и завершается finish(tool-calls)', async () => {
     const harness = createHarness({ parkSettleMs: 60, promptTimeoutMs: 10_000 })
     const mcpResults: string[] = []
 
     harness.agent.on('session/prompt', async () => {
       const client = await connectAgentMcpClient(harness)
-      // 第一批：park → 等 DSH 回喂 → resolve。
+      // Первая партия: park → ожидание обратной передачи от DSH → resolve.
       const first = await client.callTool({ name: 'read_file', arguments: { path: 'a.txt' } })
       mcpResults.push(toolResultText(first))
-      // **同一个 ACP prompt 内**的第二批：续轮若没有（重新）订阅桥的 onParked，
-      // 这次 tools/call 不会有人接管，本回合只能等到 prompt 超时。
+      // Вторая партия **внутри того же ACP prompt**: если продолжение не (пере)подписалось на onParked моста,
+      // этот tools/call никто не подхватит и ход будет ждать только тайм-аута prompt.
       const second = await client.callTool({ name: 'read_file', arguments: { path: 'b.txt' } })
       mcpResults.push(toolResultText(second))
       await harness.agent.notify('session/update', {
         sessionId: SESSION_1,
-        update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '两个文件都读完了' } },
+        update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Оба файла прочитаны' } },
       })
       await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
       return NO_REPLY
     })
 
-    // 第 1 轮：agent park 第一批 tools/call。
+    // Раунд 1: agent отправляет первую партию tools/call в park.
     const firstRound = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
     const firstChunks = await firstRound
@@ -1379,9 +1379,9 @@ describe('MCP 工具桥：park 与续轮', () => {
     ])
     const firstCallId = toolCallIdOf(firstChunks[1])
 
-    // 第 2 轮：回喂第一个结果 → agent 在同一 prompt 内发出第二批调用。
+    // Раунд 2: обратная передача первого результата → agent отправляет вторую партию вызовов в том же prompt.
     const history: Array<{ callId: string; path: string; result: string }> = [
-      { callId: firstCallId, path: 'a.txt', result: '文件内容：a' },
+      { callId: firstCallId, path: 'a.txt', result: 'Содержимое файла: a' },
     ]
     const secondRound = collect(harness.adapter.stream(baseOptions({ tools: TOOLS, messages: toolHistory(history) })))
     const secondChunks = await secondRound
@@ -1397,24 +1397,24 @@ describe('MCP 工具桥：park 与续轮', () => {
     const secondCallId = toolCallIdOf(secondChunks[1])
     expect(secondCallId).not.toBe(firstCallId)
 
-    // 第 3 轮：再次回喂 → 同一 prompt 内续流到 finish stop，不重建会话。
-    history.push({ callId: secondCallId, path: 'b.txt', result: '文件内容：b' })
+    // Раунд 3: повторная обратная передача → поток в том же prompt доходит до finish stop без пересоздания сессии.
+    history.push({ callId: secondCallId, path: 'b.txt', result: 'Содержимое файла: b' })
     const thirdRound = collect(harness.adapter.stream(baseOptions({ tools: TOOLS, messages: toolHistory(history) })))
     expect(await thirdRound).toEqual([
       { type: 'block-start', index: 2, blockType: 'text' },
-      { type: 'text-delta', index: 2, text: '两个文件都读完了' },
-      { type: 'block-end', index: 2, block: { type: 'text', text: '两个文件都读完了' } },
+      { type: 'text-delta', index: 2, text: 'Оба файла прочитаны' },
+      { type: 'block-end', index: 2, block: { type: 'text', text: 'Оба файла прочитаны' } },
       { type: 'finish', reason: { kind: 'stop' } },
     ])
 
-    // 两次回喂都真的到达了 agent 侧（第二批没有挂起）。
-    expect(mcpResults).toEqual(['文件内容：a', '文件内容：b'])
+    // Обе обратные передачи реально дошли до агента (вторая партия не зависла).
+    expect(mcpResults).toEqual(['Содержимое файла: a', 'Содержимое файла: b'])
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(1)
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
   })
 
-  it('首批封口后才到达的并发调用留给续轮，不丢失也不重建会话', async () => {
+  it('Параллельные вызовы, пришедшие после закрытия первой партии, остаются продолжению: не теряются и не пересоздают сессию', async () => {
     const harness = createHarness({ parkSettleMs: 15 })
     const firstRound = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1423,10 +1423,10 @@ describe('MCP 工具桥：park 与续轮', () => {
     void firstResult.catch(() => undefined)
     const firstChunks = await firstRound
     const firstId = toolCallIdOf(firstChunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call'))
-    // 此时首轮已返回 finish，文本与第二个并发请求才到达。
+    // К этому моменту первый раунд уже вернул finish, и только теперь приходят текст и второй параллельный запрос.
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '迟到的进度' } },
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Запоздалый прогресс' } },
     })
     const lateResult = client.callTool({ name: 'read_file', arguments: { path: 'late.txt' } })
     void lateResult.catch(() => undefined)
@@ -1435,7 +1435,7 @@ describe('MCP 工具桥：park 与续轮', () => {
       tools: TOOLS,
       messages: toolHistory([{ callId: firstId, path: 'first.txt', result: 'first' }]),
     })))
-    expect(secondChunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: '迟到的进度' }))
+    expect(secondChunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: 'Запоздалый прогресс' }))
     const lateBlock = secondChunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
     const lateId = toolCallIdOf(lateBlock)
     expect(lateBlock).toMatchObject({ block: { arguments: '{"path":"late.txt"}' } })
@@ -1455,7 +1455,7 @@ describe('MCP 工具桥：park 与续轮', () => {
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
   })
 
-  it('同一轮内并发 park 的多个调用一起进入同一个 tool-calls 轮次', async () => {
+  it('Несколько вызовов, параллельно ушедших в park в одном ходе, попадают в один раунд tool-calls', async () => {
     const harness = createHarness({ parkSettleMs: 150 })
     harness.agent.on('session/prompt', async () => {
       const client = await connectAgentMcpClient(harness)
@@ -1478,7 +1478,7 @@ describe('MCP 工具桥：park 与续轮', () => {
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
   })
 
-  it('MCP server 只监听 127.0.0.1，且缺少随机 token 时拒绝一切请求', async () => {
+  it('MCP server слушает только 127.0.0.1 и отклоняет любые запросы без случайного token', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1498,7 +1498,7 @@ describe('MCP 工具桥：park 与续轮', () => {
     await streaming
   })
 
-  it('resetPending 以错误结果作废未回喂的 park', async () => {
+  it('resetPending аннулирует не переданные обратно park ошибочным результатом', async () => {
     const harness = createHarness({ parkSettleMs: 5_000 })
     const streaming = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1506,25 +1506,25 @@ describe('MCP 工具桥：park 与续轮', () => {
     const settled = client.callTool({ name: 'read_file', arguments: { path: 'b.txt' } })
     await vi.waitFor(() => expect(harness.adapter.bridge.pendingCallIds()).toHaveLength(1))
 
-    harness.adapter.bridge.resetPending('本轮作废')
+    harness.adapter.bridge.resetPending('Ход аннулирован')
     const result = await settled
     expect(result.isError).toBe(true)
-    expect(JSON.stringify(result.content)).toContain('本轮作废')
+    expect(JSON.stringify(result.content)).toContain('Ход аннулирован')
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
 
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
     expect((await streaming).at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
   })
 
-  it('桥关闭会清空 pending 并停止监听', async () => {
+  it('Закрытие моста очищает pending и прекращает прослушивание', async () => {
     const harness = createHarness({ parkSettleMs: 5_000 })
     const streaming = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
     const server = registeredMcpServer(harness)
     const client = await connectAgentMcpClient(harness)
-    // close 会立刻断开 HTTP 连接，客户端这次调用未必拿得到响应体；
-    // 作废语义（错误结果内容）由上面的 resetPending 用例断言，这里只断言
-    // 「pending 被结算 + 监听停止」这两个可确定观察到的副作用。
+    // close сразу разрывает HTTP-соединение, и клиентский вызов может не получить тело ответа;
+    // семантику аннулирования (содержимое результата-ошибки) проверяет соседний случай resetPending, а здесь проверяются только
+    // два детерминированно наблюдаемых следствия: «pending рассчитан + прослушивание остановлено».
     const settled = client.callTool({ name: 'read_file', arguments: { path: 'b.txt' } })
     void settled.catch(() => undefined)
     await vi.waitFor(() => expect(harness.adapter.bridge.pendingCallIds()).toHaveLength(1))
@@ -1534,22 +1534,22 @@ describe('MCP 工具桥：park 与续轮', () => {
     expect(harness.adapter.bridge.acpRegistration()).toEqual([])
 
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
-    // 卸载已明确终止生产者，迟到的 end_turn 不能把取消冒充成功。
+    // Выгрузка явно завершает производителя: запоздалый end_turn не должен выдавать отмену за успех.
     expect((await streaming).at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED } } })
 
-    // 关闭后端口不再接受请求。
+    // После закрытия порт больше не принимает запросы.
     await expect(fetch(server.url, { method: 'POST', body: '{}' })).rejects.toThrow()
   })
 
-  it('回喂未被 park 的调用被桥拒绝', async () => {
+  it('Мост отклоняет обратную передачу вызова, не ушедшего в park', async () => {
     const harness = createHarness()
-    await expect(harness.adapter.bridge.deliverResults([{ callId: '不存在', text: 'x', isError: false }]))
+    await expect(harness.adapter.bridge.deliverResults([{ callId: 'не существует', text: 'x', isError: false }]))
       .rejects.toThrow(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
   })
 })
 
-describe('权限与原生活动策略', () => {
-  it('权限诊断不放行未知工具、外部服务器、原生名称或外来会话', async () => {
+describe('Права и политика нативной активности', () => {
+  it('Диагностика прав не пропускает неизвестные инструменты, внешние серверы, нативные имена и чужие сессии', async () => {
     const warn = vi.fn()
     const harness = createHarness({ log: { info: vi.fn(), warn } })
     const streaming = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
@@ -1570,50 +1570,50 @@ describe('权限与原生活动策略', () => {
           rawInput: { ServerName: 'dsh-tools', ToolName: 'read_file', Arguments: { path: 'SECRET_PATH', token: 'SECRET_TOKEN' } },
         },
         options: [
-          { optionId: 'yes', name: '允许一次', kind: 'allow_once' },
-          { optionId: 'no', name: '拒绝一次', kind: 'reject_once' },
+          { optionId: 'yes', name: 'Разрешить один раз', kind: 'allow_once' },
+          { optionId: 'no', name: 'Отклонить один раз', kind: 'reject_once' },
         ],
       })
       expect(response).toMatchObject({ result: { outcome: call.sessionId === SESSION_1
         ? { outcome: 'selected', optionId: 'no' }
         : { outcome: 'cancelled' } } })
     }
-    const diagnosticLines = warn.mock.calls.map(([message]) => String(message)).filter((message) => message.includes('权限请求结构'))
+    const diagnosticLines = warn.mock.calls.map(([message]) => String(message)).filter((message) => message.includes('структура запроса прав'))
     expect(diagnosticLines).toHaveLength(4)
     expect(diagnosticLines[0]).toContain('"programmaticName":"mcp-wrapper"')
     expect(diagnosticLines[0]).toContain('"toolAdvertised":false')
     expect(diagnosticLines[1]).toContain('"programmaticName":"other"')
     expect(diagnosticLines[2]).toContain('"sessionMatches":false')
     expect(diagnosticLines[3]).toContain('"mcpMeta":{"marked":true,"serverMatches":false,"toolAdvertised":true}')
-    expect(warn.mock.calls.some(([message]) => String(message).includes('来源=ACP插件，尚未转交DSH工具审批'))).toBe(true)
+    expect(warn.mock.calls.some(([message]) => String(message).includes('источник=плагин ACP, в подтверждение инструментов DSH ещё не передавалось'))).toBe(true)
     expect(JSON.stringify(warn.mock.calls)).not.toContain('SECRET_')
-    await replyWithText(harness, '拒绝规则未改变')
-    expect(visibleText(await streaming)).toBe('拒绝规则未改变')
+    await replyWithText(harness, 'Правило отказа не изменилось')
+    expect(visibleText(await streaming)).toBe('Правило отказа не изменилось')
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
   })
 
-  it('session/request_permission 仍拒绝，首轮拒绝不终止回合', async () => {
+  it('session/request_permission по-прежнему отклоняется, отказ в первом раунде не завершает ход', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     const response = await harness.agent.callClient('session/request_permission', {
       sessionId: SESSION_1,
-      toolCall: { toolCallId: 'tc-1', title: '写入文件' },
+      toolCall: { toolCallId: 'tc-1', title: 'Запись файла' },
       options: [
-        { optionId: 'yes', name: '允许一次', kind: 'allow_once' },
-        { optionId: 'no', name: '拒绝一次', kind: 'reject_once' },
+        { optionId: 'yes', name: 'Разрешить один раз', kind: 'allow_once' },
+        { optionId: 'no', name: 'Отклонить один раз', kind: 'reject_once' },
       ],
     })
-    // 仍然一律拒绝（不授予任何本地能力）。
+    // По-прежнему всегда отказ (никаких локальных возможностей не выдаётся).
     expect(response).toMatchObject({ result: { outcome: { outcome: 'selected', optionId: 'no' } } })
-    // 但回合继续：模型照常收尾，不产生 error finish。
-    await replyWithText(harness, '拒绝原生能力后仍可回复')
+    // Но ход продолжается: модель завершает ответ как обычно, без error finish.
+    await replyWithText(harness, 'После отказа в нативных возможностях ответ возможен')
     const last = (await streaming).at(-1) as { type: string; reason?: { kind?: string } }
     expect(last.type).toBe('finish')
     expect(last.reason?.kind).not.toBe('error')
   })
 
-  it('未预期的原生请求（fs/write_text_file）回 method-not-found，首次不终止回合', async () => {
+  it('Неожиданный нативный запрос (fs/write_text_file) получает method-not-found и в первый раз не завершает ход', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1622,15 +1622,15 @@ describe('权限与原生活动策略', () => {
       path: '/etc/passwd',
       content: 'x',
     })
-    // AgentLink 仍按既有语义回 method-not-found（能力没有开放）。
+    // AgentLink по-прежнему отвечает method-not-found (возможность не открыта).
     expect(response).toMatchObject({ error: { code: -32601 } })
-    await replyWithText(harness, '拒绝原生能力后仍可回复')
+    await replyWithText(harness, 'После отказа в нативных возможностях ответ возможен')
     const last = (await streaming).at(-1) as { type: string; reason?: { kind?: string } }
     expect(last.type).toBe('finish')
     expect(last.reason?.kind).not.toBe('error')
   })
 
-  it('反复索要原生能力仍逐次拒绝，但不因累计次数终止对话或回收进程', async () => {
+  it('Повторные запросы нативных возможностей по-прежнему отклоняются по одному, но из-за накопленного числа диалог не завершается и процесс не пересоздаётся', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1643,12 +1643,12 @@ describe('权限与原生活动策略', () => {
       })
       expect(denied).toMatchObject({ result: { outcome: { optionId: 'no' } } })
     }
-    await replyWithText(harness, '拒绝后继续回复')
+    await replyWithText(harness, 'Ответ после отказа')
     expect((await streaming).at(-1)).toMatchObject({ reason: { kind: 'stop' } })
     expect(harness.recycles()).toBe(0)
   })
 
-  it('initialize 上报全关闭的 client 能力（fs / terminal / elicitation）', async () => {
+  it('initialize сообщает выключенные клиентские возможности (fs / terminal / elicitation)', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'initialize')
@@ -1663,7 +1663,7 @@ describe('权限与原生活动策略', () => {
 
 async function replyWithText(harness: Harness, text: string, index = 0): Promise<void> {
   const request = harness.agent.requestsFor('session/prompt')[index]
-  if (!request) throw new Error('假 agent 尚未收到待回复的 prompt')
+  if (!request) throw new Error('Фальшивый агент ещё не получил prompt, ожидающий ответа')
   await harness.agent.notify('session/update', {
     sessionId: request.params.sessionId,
     update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
@@ -1675,9 +1675,9 @@ function visibleText(chunks: readonly StreamChunk[]): string {
   return chunks.flatMap((chunk) => chunk.type === 'block-end' && chunk.block.type === 'text' ? [chunk.block.text] : []).join('')
 }
 
-describe('主对话与辅助请求隔离', () => {
+describe('Изоляция основного диалога и вспомогательных запросов', () => {
   for (const titleFirst of [false, true]) {
-    it(`首次握手期间同时启动主对话和标题（${titleFirst ? '标题先到' : '主对话先到'}），不覆盖回合`, async () => {
+    it(`Во время первого рукопожатия одновременно стартуют основной диалог и заголовок (${titleFirst ? 'заголовок первым' : 'основной диалог первым'}), ходы не перекрываются`, async () => {
       const harness = createHarness()
       harness.agent.on('session/new', () => NO_REPLY)
       const first = collect(harness.adapter.stream(baseOptions(titleFirst ? { purpose: 'session-title' } : { tools: TOOLS })))
@@ -1689,28 +1689,28 @@ describe('主对话与辅助请求隔离', () => {
       expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
       await harness.agent.reply('session/new', { sessionId: SESSION_1, configOptions: MODEL_CONFIG_OPTIONS })
       await waitForRequest(harness.agent, 'session/prompt')
-      await replyWithText(harness, titleFirst ? '标题文本' : '主对话文本')
-      expect(visibleText(await first)).toBe(titleFirst ? '标题文本' : '主对话文本')
+      await replyWithText(harness, titleFirst ? 'Текст заголовка' : 'Текст основного диалога')
+      expect(visibleText(await first)).toBe(titleFirst ? 'Текст заголовка' : 'Текст основного диалога')
       await waitForRequest(harness.agent, 'session/new', 2)
       await harness.agent.reply('session/new', { sessionId: SESSION_2, configOptions: MODEL_CONFIG_OPTIONS }, 1)
       await waitForRequest(harness.agent, 'session/prompt', 2)
-      await replyWithText(harness, titleFirst ? '主对话文本' : '标题文本', 1)
-      expect(visibleText(await second)).toBe(titleFirst ? '主对话文本' : '标题文本')
+      await replyWithText(harness, titleFirst ? 'Текст основного диалога' : 'Текст заголовка', 1)
+      expect(visibleText(await second)).toBe(titleFirst ? 'Текст основного диалога' : 'Текст заголовка')
     })
   }
 
-  it('首轮建会话或选模型失败后释放调度位，后面的请求仍可执行', async () => {
+  it('После сбоя создания сессии или выбора модели в первом раунде слот планировщика освобождается, последующие запросы выполнимы', async () => {
     const harness = createHarness({ configOptions: null })
     const failed = collect(harness.adapter.stream(baseOptions()))
     const queued = collect(harness.adapter.stream(baseOptions({ model: AGY_PLACEHOLDER_MODEL_ID, purpose: 'session-title' })))
     await expect(failed).rejects.toMatchObject({ code: AGY_ADAPTER_ERROR.NO_MODEL_SELECTOR })
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '后续请求正常')
-    expect(visibleText(await queued)).toBe('后续请求正常')
+    await replyWithText(harness, 'Последующие запросы проходят')
+    expect(visibleText(await queued)).toBe('Последующие запросы проходят')
   })
 
-  it('标题请求不能打断等待工具回喂的主回合，主续轮优先继续', async () => {
+  it('Запрос заголовка не прерывает основной ход, ожидающий обратной передачи результата инструмента; продолжение основного хода идёт первым', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1724,18 +1724,18 @@ describe('主对话与辅助请求隔离', () => {
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
     const continuation = collect(harness.adapter.stream(baseOptions({
-      tools: TOOLS, messages: toolHistory([{ callId: id, path: 'a.txt', result: '文件内容' }]),
+      tools: TOOLS, messages: toolHistory([{ callId: id, path: 'a.txt', result: 'Содержимое файла' }]),
     })))
     expect((await result).isError).not.toBe(true)
-    await replyWithText(harness, '主对话最终回复')
-    expect(visibleText(await continuation)).toBe('主对话最终回复')
+    await replyWithText(harness, 'Итоговый ответ основного диалога')
+    expect(visibleText(await continuation)).toBe('Итоговый ответ основного диалога')
     await waitForRequest(harness.agent, 'session/prompt', 2)
-    await replyWithText(harness, '独立标题', 1)
-    expect(visibleText(await title)).toBe('独立标题')
+    await replyWithText(harness, 'Отдельный заголовок', 1)
+    expect(visibleText(await title)).toBe('Отдельный заголовок')
     expect(harness.recycles()).toBe(0)
   })
 
-  it('同会话同步压缩不死等其自己的 park，主请求随后用完整历史重建', async () => {
+  it('Синхронная компактификация в той же сессии не ждёт собственного park; затем основной запрос строится заново по полной истории', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1748,17 +1748,17 @@ describe('主对话与辅助请求隔离', () => {
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     expect((await result).isError).toBe(true)
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '压缩摘要')
-    expect(visibleText(await compact)).toBe('压缩摘要')
+    await replyWithText(harness, 'Сжатая сводка')
+    expect(visibleText(await compact)).toBe('Сжатая сводка')
     const main = collect(harness.adapter.stream(baseOptions({
-      tools: TOOLS, messages: toolHistory([{ callId: id, path: 'a.txt', result: '已执行的结果' }]),
+      tools: TOOLS, messages: toolHistory([{ callId: id, path: 'a.txt', result: 'Результат выполнен' }]),
     })))
     await waitForRequest(harness.agent, 'session/prompt', 2)
-    await replyWithText(harness, '重建后继续回答', 1)
-    expect(visibleText(await main)).toBe('重建后继续回答')
+    await replyWithText(harness, 'Ответ после пересоздания', 1)
+    expect(visibleText(await main)).toBe('Ответ после пересоздания')
   })
 
-  it('卸载 adapter 会释放排队等待者，不让其永久挂起', async () => {
+  it('Выгрузка adapter освобождает ожидающих в очереди и не оставляет их в вечном ожидании', async () => {
     const harness = createHarness()
     const main = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1766,32 +1766,32 @@ describe('主对话与辅助请求隔离', () => {
     void title.catch(() => undefined)
     await harness.bridgeTeardown()
     await expect(title).rejects.toMatchObject({ code: 'AGY_LINK_CLOSED' })
-    await replyWithText(harness, '收尾')
+    await replyWithText(harness, 'Завершение')
     await main
   })
 
-  it('排队中的标题被取消时只移除等待者，不取消主对话', async () => {
+  it('Отмена стоящего в очереди заголовка удаляет только ожидающего, основной диалог не отменяется', async () => {
     const harness = createHarness()
     const main = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     const controller = new AbortController()
     const title = collect(harness.adapter.stream(baseOptions({ purpose: 'session-title', signal: controller.signal })))
-    controller.abort('标题超时')
+    controller.abort('Тайм-аут заголовка')
     await expect(title).rejects.toMatchObject({ code: AGY_TURN_ERROR.ABORTED })
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
     expect(harness.agent.notificationsFor('session/cancel')).toEqual([])
-    await replyWithText(harness, '主对话仍正常')
-    expect(visibleText(await main)).toBe('主对话仍正常')
+    await replyWithText(harness, 'Основной диалог работает')
+    expect(visibleText(await main)).toBe('Основной диалог работает')
     expect(harness.recycles()).toBe(0)
   })
 
-  it('只有思考或空白文本而没有最终回复也不算成功', async () => {
+  it('Только рассуждения или пустой текст без итогового ответа не считаются успехом', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '内部推理' } },
+      update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Внутренние рассуждения' } },
     })
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
@@ -1801,7 +1801,7 @@ describe('主对话与辅助请求隔离', () => {
     expect((await streaming).at(-1)).toMatchObject({ reason: { kind: 'error', failure: { code: AGY_TURN_ERROR.EMPTY_RESPONSE } } })
   })
 
-  it('官方回合结束却没有任何内容时明确报错，不显示空白成功', async () => {
+  it('Если официальный ход завершился без содержимого, выдаётся явная ошибка, а не пустой успех', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1810,7 +1810,7 @@ describe('主对话与辅助请求隔离', () => {
   })
 })
 
-describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
+describe('Права приватного MCP ACP и продолжение исходного prompt', () => {
   function permission(sessionId = SESSION_1, id = 'official-call-1', args = { path: 'a.txt' }): RequestPermissionRequest {
     return {
       sessionId,
@@ -1827,7 +1827,7 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
     }
   }
 
-  it.each([false, true])('DSH 结果 isError=%s 经 MCP 回原 prompt；无进程重启或历史重放', async (isError) => {
+  it.each([false, true])('Результат DSH isError=%s возвращается в исходный prompt через MCP; без перезапуска процесса и повтора истории', async (isError) => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1839,7 +1839,7 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
     delete approval.toolCall.rawInput
     const response = await harness.agent.callClient('session/request_permission', approval)
     expect(response).toMatchObject({ result: { outcome: { outcome: 'selected', optionId: 'yes' } } })
-    // 展示分类或提示参数缺失不拦桥；权限应答本身不合成调用，只有实际 tools/call 才交给 DSH。
+    // Отображаемая категория или отсутствие параметров подсказки не блокируют мост; ответ на права сам по себе не создаёт вызов, DSH получает только реальный tools/call.
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
     const client = await connectAgentMcpClient(harness)
     const pending = client.callTool({ name: 'read_file', arguments: { path: 'a.txt' } })
@@ -1853,14 +1853,14 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
     })
     const next = collect(harness.adapter.stream(baseOptions({ tools: TOOLS, messages })))
     expect(await pending).toMatchObject({ isError, content: [{ type: 'text', text }] })
-    await replyWithText(harness, '继续回答')
-    expect(visibleText(await next)).toBe('继续回答')
+    await replyWithText(harness, 'Продолжение ответа')
+    expect(visibleText(await next)).toBe('Продолжение ответа')
     expect(harness.recycles()).toBe(0)
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(1)
   })
 
-  it('同批并行权限与 MCP 调用全部交给 DSH；第二批仍复用原 prompt', async () => {
+  it('Параллельные запросы прав и вызовы MCP одной партии целиком передаются DSH; вторая партия по-прежнему использует исходный prompt', async () => {
     const harness = createHarness({ parkSettleMs: 30 })
     const options = baseOptions({ tools: TOOLS })
     const first = collect(harness.adapter.stream(options))
@@ -1882,7 +1882,7 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
         }),
         source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' },
       }),
-      // DSH 并行完成顺序与发起顺序相反时仍应在同 prompt 内回喂。
+      // Даже если параллельные DSH завершаются в обратном порядке, обратная передача идёт в том же prompt.
       ...[...entries].reverse().map(({ callId, result }) => createToolResultMessage({
         callId: ToolCallId(callId), content: [{ type: 'text', text: result }], isError: false,
       })),
@@ -1898,13 +1898,13 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
       createToolResultMessage({ callId: ToolCallId(toolCallIdOf(nextCalls[0])), content: [{ type: 'text', text: 'last' }], isError: false }),
     ] })))
     expect(toolResultText(await nextPending)).toBe('last')
-    await replyWithText(harness, '全部完成')
-    expect(visibleText(await third)).toBe('全部完成')
+    await replyWithText(harness, 'Всё завершено')
+    expect(visibleText(await third)).toBe('Всё завершено')
     expect(harness.recycles()).toBe(0)
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(1)
   })
 
-  it('缺参在桥内立即返回签名；修正后同 prompt 继续，DSH 不收到无效调用', async () => {
+  it('При нехватке параметров мост сразу возвращает сигнатуру; после исправления работа продолжается в том же prompt, а DSH не получает невалидный вызов', async () => {
     const warn = vi.fn()
     const harness = createHarness({ log: { info: vi.fn(), warn } })
     const tools: ToolSchema[] = [{ ...TOOLS[0]!, parameters: {
@@ -1920,7 +1920,7 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
     expect(bad.isError).toBe(true)
     expect(toolResultText(bad)).toContain('description')
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
-    expect(warn.mock.calls.map(([text]) => String(text)).join(' ')).toContain('缺少必填=[description]')
+    expect(warn.mock.calls.map(([text]) => String(text)).join(' ')).toContain('отсутствуют обязательные=[description]')
     expect(warn.mock.calls.map(([text]) => String(text)).join(' ')).not.toContain('SECRET_VALUE')
     await harness.agent.callClient('session/request_permission', permission(SESSION_1, 'corrected'))
     const pending = client.callTool({ name: 'read_file', arguments: { path: 'a.txt', description: 'Read file' } })
@@ -1931,13 +1931,13 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
       createToolResultMessage({ callId: ToolCallId(toolCallIdOf(calls[0])), content: [{ type: 'text', text: 'ok' }], isError: false }),
     ] })))
     await pending
-    await replyWithText(harness, '参数已修正')
+    await replyWithText(harness, 'Параметры исправлены')
     await next
     expect(harness.recycles()).toBe(0)
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(1)
   })
 
-  it('常见参数别名在入桥后修正并记录键名', async () => {
+  it('Распространённые псевдонимы параметров исправляются при входе в мост, имена ключей протоколируются', async () => {
     const info = vi.fn()
     const harness = createHarness({ log: { info, warn: vi.fn() } })
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
@@ -1960,7 +1960,7 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
     expect(logs).not.toContain('SECRET_VALUE')
   })
 
-  it('旧会话、伪装原生请求、无 allow_once 选项不放行，也不合成 DSH 调用', async () => {
+  it('Старая сессия, замаскированный нативный запрос и отсутствие allow_once не пропускаются, вызов DSH не синтезируется', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -1975,24 +1975,24 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
     noOnce.options = noOnce.options.filter((option) => option.kind === 'allow_always')
     expect(await harness.agent.callClient('session/request_permission', noOnce))
       .toMatchObject({ result: { outcome: { outcome: 'cancelled' } } })
-    await replyWithText(harness, '继续')
+    await replyWithText(harness, 'Продолжить')
     expect((await first).some((chunk) => chunk.type === 'block-end' && chunk.block.type === 'tool-call')).toBe(false)
     expect(harness.recycles()).toBe(0)
   })
 
-  it('重复权限 id 不产生第二次授权，正常工具调用仍可继续', async () => {
+  it('Повторный id прав не даёт второго подтверждения, обычные вызовы инструментов продолжаются', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
     const responses = await Promise.all([1, 2].map(() => harness.agent.callClient('session/request_permission', permission())))
     expect(responses[0]).toMatchObject({ result: { outcome: { optionId: 'yes' } } })
     expect(responses[1]).toMatchObject({ result: { outcome: { outcome: 'cancelled' } } })
-    await replyWithText(harness, '继续')
+    await replyWithText(harness, 'Продолжить')
     await first
     expect(harness.recycles()).toBe(0)
   })
 
-  it('DSH 执行阶段取消仍释放所有权，后台请求不会永久等待', async () => {
+  it('Отмена на этапе выполнения в DSH всё равно освобождает владение, фоновый запрос не ждёт вечно', async () => {
     const harness = createHarness()
     const controller = new AbortController()
     const first = collect(harness.adapter.stream(baseOptions({ tools: TOOLS, signal: controller.signal })))
@@ -2006,13 +2006,13 @@ describe('ACP 私有 MCP 权限与原 prompt 续轮', () => {
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     const next = collect(harness.adapter.stream(baseOptions({ purpose: 'session-title' })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '标题')
-    expect(visibleText(await next)).toBe('标题')
+    await replyWithText(harness, 'Заголовок')
+    expect(visibleText(await next)).toBe('Заголовок')
   })
 })
 
-describe('审查回归：取消、身份、目录和历史', () => {
-  it('消费者未收到 finish 就 return 时回收旧回合，下一轮可运行', async () => {
+describe('Регрессия аудита: отмена, идентичность, каталог и история', () => {
+  it('Если потребитель вернулся, не получив finish, старый ход пересоздаётся и следующий раунд выполняется', async () => {
     const harness = createHarness()
     const iterator = harness.adapter.stream(baseOptions())[Symbol.asyncIterator]()
     const first = iterator.next()
@@ -2026,11 +2026,11 @@ describe('审查回归：取消、身份、目录和历史', () => {
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     const next = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '恢复成功')
-    expect(visibleText(await next)).toBe('恢复成功')
+    await replyWithText(harness, 'Восстановление успешно')
+    expect(visibleText(await next)).toBe('Восстановление успешно')
   })
 
-  it('session/new 等待期间取消会立即结束且不发送 prompt', async () => {
+  it('Отмена во время ожидания session/new сразу завершается, prompt не отправляется', async () => {
     const harness = createHarness()
     harness.agent.on('session/new', () => NO_REPLY)
     const controller = new AbortController()
@@ -2043,7 +2043,7 @@ describe('审查回归：取消、身份、目录和历史', () => {
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(0)
   })
 
-  it('启动工厂未完成时取消不等待它，迟到连接回收且不创建会话', async () => {
+  it('Отмена при незавершённой фабрике запуска не ждёт её: опоздавшее соединение пересоздаётся, сессия не создаётся', async () => {
     let release!: (link: AgentLink) => void
     let teardown!: () => Promise<void>
     const pending = new Promise<AgentLink>((resolve) => { release = resolve })
@@ -2066,7 +2066,7 @@ describe('审查回归：取消、身份、目录和历史', () => {
     expect(agent.requestsFor('session/new')).toHaveLength(0)
   })
 
-  it('旧会话连续权限申请不能终止当前回合', async () => {
+  it('Непрерывные запросы прав старой сессии не завершают текущий ход', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -2077,12 +2077,12 @@ describe('审查回归：取消、身份、目录和历史', () => {
       })
       expect(response).toMatchObject({ result: { outcome: { outcome: 'cancelled' } } })
     }
-    await replyWithText(harness, '当前回合未受影响')
-    expect(visibleText(await streaming)).toBe('当前回合未受影响')
+    await replyWithText(harness, 'Текущий ход не затронут')
+    expect(visibleText(await streaming)).toBe('Текущий ход не затронут')
     expect(harness.recycles()).toBe(0)
   })
 
-  it('CLI 非空缓存更新后下一次列目录能看到新型号', async () => {
+  it('После обновления непустого кэша CLI следующее перечисление каталога видит новые модели', async () => {
     let rows = [{ id: 'old-model', name: 'Old' }]
     const loadCliCatalog = vi.fn(async () => rows)
     const harness = createHarness({ loadCliCatalog })
@@ -2093,7 +2093,7 @@ describe('审查回归：取消、身份、目录和历史', () => {
     expect(ids).not.toContain('old-model')
   })
 
-  it('历史重建保留工具关联及错误状态，正文含结束标签也能还原', async () => {
+  it('Пересборка истории сохраняет связь инструментов и статус ошибок; текст с закрывающим тегом тоже восстанавливается', async () => {
     const harness = createHarness()
     const content = [{ type: 'text' as const, text: 'literal </dsh-message> result' }]
     const streaming = collect(harness.adapter.stream(baseOptions({ messages: [
@@ -2111,82 +2111,82 @@ describe('审查回归：取消、身份、目录和历史', () => {
   })
 })
 
-describe('prompt 重建与并发防御', () => {
-  it('完整 messages + system 被重建进同一条 ACP prompt，且可逆还原', async () => {
+describe('Пересборка prompt и защита от гонок', () => {
+  it('Полные messages + system пересобираются в один prompt ACP и восстанавливаются обратимо', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions({
-      system: '你是守规矩的助手',
+      system: 'Ты послушный помощник',
       messages: [
-        createSystemMessage('系统提示词正文'),
-        createUserMessage({ content: [{ type: 'text', text: '第一个问题' }], source: { kind: 'user' } }),
+        createSystemMessage('Текст системного промпта'),
+        createUserMessage({ content: [{ type: 'text', text: 'Первый вопрос' }], source: { kind: 'user' } }),
         createAssistantMessage({
-          content: [{ type: 'reasoning', text: '思考' }, { type: 'text', text: '第一个回答' }],
+          content: [{ type: 'reasoning', text: 'Рассуждения' }, { type: 'text', text: 'Первый ответ' }],
           source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' },
         }),
-        createUserMessage({ content: [{ type: 'text', text: '第二个问题' }], source: { kind: 'user' } }),
+        createUserMessage({ content: [{ type: 'text', text: 'Второй вопрос' }], source: { kind: 'user' } }),
       ],
     })))
     await waitForRequest(harness.agent, 'session/prompt')
 
     const prompt = harness.agent.requestsFor('session/prompt')[0]?.params.prompt as ContentBlock[]
     const parsed = parsePromptTranscript(prompt)
-    expect(parsed.system).toBe('你是守规矩的助手')
+    expect(parsed.system).toBe('Ты послушный помощник')
     expect(parsed.entries.map((entry) => entry.role)).toEqual(['system', 'user', 'assistant', 'user'])
     expect(parsed.entries[2]?.content).toEqual([
-      { type: 'reasoning', text: '思考' },
-      { type: 'text', text: '第一个回答' },
+      { type: 'reasoning', text: 'Рассуждения' },
+      { type: 'text', text: 'Первый ответ' },
     ])
 
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
     await streaming
   })
 
-  it('prompt 附带工具策略说明：原生 fs/terminal 不可用、请用随会话工具', async () => {
-    // 参考 @estebanforge/pi-antigravity-bridge 的 tool-priority note：只拒绝原生能力
-    // 而不告知，偏好原生工具的型号会反复索要（表现为「选具体型号没反应」）。
+  it('prompt сопровождается описанием политики инструментов: нативные fs/terminal недоступны, используйте инструменты сессии', async () => {
+    // Согласно tool-priority note из @estebanforge/pi-antigravity-bridge: если просто отклонять нативные возможности
+    // без объяснения, модели, предпочитающие нативные инструменты, запрашивают их снова (это выглядит как «выбрал конкретную модель — ничего не происходит»).
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     const prompt = harness.agent.requestsFor('session/prompt')[0]?.params.prompt as ContentBlock[]
     const texts = prompt.filter((block): block is { type: 'text'; text: string } => block.type === 'text').map((block) => block.text)
     const policy = texts.find((text) => text.startsWith('<dsh-tool-policy>'))
-    expect(policy, 'prompt 里必须带工具策略块').toBeDefined()
+    expect(policy, 'В prompt обязателен блок политики инструментов').toBeDefined()
     expect(policy).toContain('run_command')
-    expect(policy).toContain('不可用')
-    expect(policy).toContain('不能断言 DSH 全局禁用了工具')
-    // 策略块不参与消息逆解析：system 与消息序列不受影响。
+    expect(policy).toContain('недоступны')
+    expect(policy).toContain('нельзя утверждать, что DSH глобально запретил инструменты')
+    // Блок политики не участвует в обратном разборе сообщений: system и последовательность сообщений не страдают.
     const parsed = parsePromptTranscript(prompt)
     expect(parsed.entries.map((entry) => entry.role)).toEqual(['user'])
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
     await streaming
   })
 
-  it('不建会话存储：adapter 状态里只有内存态回合与 bridge pending', async () => {
+  it('Хранилище сессий не создаётся: в состоянии adapter только ходы в памяти и bridge pending', async () => {
     const harness = createHarness()
     const streaming = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
     await streaming
-    // 会话身份完全来自 ACP 侧；adapter 关闭后无任何残留（下面 teardown 后
-    // bridge 的 pending 为空即证）。
+    // Идентичность сессии полностью приходит со стороны ACP; после закрытия adapter ничего не остаётся (после teardown ниже
+    // пустой pending моста это доказывает).
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
   })
 
-  it('上一轮仍在进行时的新轮等待前轮结束，不抢占也不丢回复', async () => {
+  it('Новый ход при незавершённом предыдущем ждёт его конца: не перехватывает и не теряет ответ', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
     const second = collect(harness.adapter.stream(baseOptions()))
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(1)
-    await replyWithText(harness, '第一轮')
-    expect(visibleText(await first)).toBe('第一轮')
+    await replyWithText(harness, 'Первый раунд')
+    expect(visibleText(await first)).toBe('Первый раунд')
     await waitForRequest(harness.agent, 'session/prompt', 2)
-    await replyWithText(harness, '第二轮', 1)
-    expect(visibleText(await second)).toBe('第二轮')
+    await replyWithText(harness, 'Второй раунд', 1)
+    expect(visibleText(await second)).toBe('Второй раунд')
   })
 
-  it('续轮工具结果与 park 表不匹配时放弃旧回合并重建新 session', async () => {
+  it('Если результаты инструментов продолжения не совпадают с таблицей park, старый ход отбрасывается и создаётся новая session', async () => {
     const harness = createHarness({ parkSettleMs: 2_000 })
     const streaming = collect(harness.adapter.stream(baseOptions({ tools: TOOLS })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -2198,24 +2198,24 @@ describe('prompt 重建与并发防御', () => {
 
     const second = collect(harness.adapter.stream(baseOptions({
       tools: TOOLS,
-      messages: [createToolResultMessage({ callId: ToolCallId('不对应的-id'), content: [{ type: 'text', text: 'x' }], isError: false })],
+      messages: [createToolResultMessage({ callId: ToolCallId('несоответствующий-id'), content: [{ type: 'text', text: 'x' }], isError: false })],
     })))
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     await waitForRequest(harness.agent, 'session/new')
-    // 旧 park 被作废：桥不再等待回喂。
+    // Старый park аннулирован: мост больше не ждёт обратной передачи.
     expect(harness.adapter.bridge.pendingCallIds()).toEqual([])
-    await replyWithText(harness, '重建后的回复')
+    await replyWithText(harness, 'Ответ после пересоздания')
     expect((await second).at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
   })
 })
 
-describe('干净失败后的会话复用', () => {
-  it('空回复（clean 失败）后仍复用同一 ACP 会话，不重建', async () => {
+describe('Переиспользование сессии после чистого отказа', () => {
+  it('После пустого ответа (clean-сбой) та же сессия ACP переиспользуется, а не пересоздаётся', async () => {
     const session = 'dsh-session-clean' as unknown as NonNullable<AdapterRequestOptions['sessionId']>
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: session })))
     await waitForRequest(harness.agent, 'session/prompt')
-    // 直接 end_turn 且没有任何可见输出 → EMPTY_RESPONSE（干净失败）。
+    // Прямой end_turn без видимого вывода → EMPTY_RESPONSE (чистый отказ).
     await harness.agent.reply('session/prompt', { stopReason: 'end_turn' }, 0)
     expect((await first).at(-1)).toMatchObject({
       type: 'finish',
@@ -2224,32 +2224,32 @@ describe('干净失败后的会话复用', () => {
 
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: session, messages: [
       ...baseOptions().messages,
-      createUserMessage({ content: [{ type: 'text', text: '再试一次' }], source: { kind: 'user' } }),
+      createUserMessage({ content: [{ type: 'text', text: 'Попробуйте ещё раз' }], source: { kind: 'user' } }),
     ] })))
     await waitForRequest(harness.agent, 'session/prompt', 2)
-    await replyWithText(harness, '恢复', 1)
-    expect(visibleText(await second)).toBe('恢复')
+    await replyWithText(harness, 'Восстановление', 1)
+    expect(visibleText(await second)).toBe('Восстановление')
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
   })
 })
 
-describe('取消后保留进程（可选）', () => {
-  it('取消确认后保留进程，空闲超过上限再回收', async () => {
+describe('Сохранять процесс после отмены (необязательно)', () => {
+  it('После подтверждённой отмены процесс сохраняется и пересоздаётся только при превышении лимита простоя', async () => {
     const harness = createHarness({ keepProcessAfterCancel: true, cancelGraceMs: 1_000, idleRecycleMs: 80 })
     const controller = new AbortController()
     const streaming = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
     await waitForRequest(harness.agent, 'session/prompt')
     controller.abort()
     await streaming
-    // agent 确认取消（应答 cancelled）→ 草稿不回收。
+    // Агент подтвердил отмену (ответ cancelled) → черновик не пересоздаётся.
     await harness.agent.reply('session/prompt', { stopReason: 'cancelled' })
     await new Promise<void>((resolve) => setTimeout(resolve, 30))
     expect(harness.recycles()).toBe(0)
-    // 之后超过空闲上限才回收。
+    // Пересоздание происходит только после превышения лимита простоя.
     await vi.waitFor(() => expect(harness.recycles()).toBe(1), { timeout: 1_000 })
   })
 
-  it('宽限内没有确认取消时按原策略立即回收', async () => {
+  it('Без подтверждения отмены в пределах льготного времени действует прежняя политика немедленного пересоздания', async () => {
     const harness = createHarness({ keepProcessAfterCancel: true, cancelGraceMs: 50, idleRecycleMs: 60_000 })
     const controller = new AbortController()
     const streaming = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
@@ -2259,7 +2259,7 @@ describe('取消后保留进程（可选）', () => {
     await vi.waitFor(() => expect(harness.recycles()).toBe(1), { timeout: 1_000 })
   })
 
-  it('默认关闭时取消立即回收', async () => {
+  it('По умолчанию выключено: отмена сразу пересоздаёт', async () => {
     const harness = createHarness()
     const controller = new AbortController()
     const streaming = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
@@ -2270,8 +2270,8 @@ describe('取消后保留进程（可选）', () => {
   })
 })
 
-describe('取消排空与统一空闲租约回归', () => {
-  it('取消未确认时新轮等待；确认后复用进程而不并发运行旧 prompt', async () => {
+describe('Регрессия слива отмен и единой аренды простоя', () => {
+  it('Без подтверждённой отмены новый ход ждёт; после подтверждения процесс переиспользуется, а старый prompt не работает параллельно', async () => {
     const harness = createHarness({ keepProcessAfterCancel: true, cancelGraceMs: 1_000, idleRecycleMs: 0 })
     const controller = new AbortController()
     const first = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
@@ -2282,10 +2282,10 @@ describe('取消排空与统一空闲租约回归', () => {
     await harness.agent.reply('session/prompt', { stopReason: 'cancelled' })
     await waitForRequest(harness.agent, 'session/prompt', 2)
     expect(harness.recycles()).toBe(0)
-    await replyWithText(harness, '新轮', 1); await next
+    await replyWithText(harness, 'Новый ход', 1); await next
   })
 
-  it('本地超时不是停止确认，取消保留也必须回收', async () => {
+  it('Локальный тайм-аут не является подтверждением остановки: при сохранении после отмены процесс всё равно пересоздаётся', async () => {
     const harness = createHarness({ keepProcessAfterCancel: true, cancelGraceMs: 1_000, idleRecycleMs: 0, promptTimeoutMs: 150 })
     const controller = new AbortController()
     const original = harness.agent
@@ -2295,7 +2295,7 @@ describe('取消排空与统一空闲租约回归', () => {
     expect(original.unanswered.has(original.requestsFor('session/prompt')[0]!.id)).toBe(true)
   })
 
-  it('取消宽限为零表示不等待立即回收，不保留未确认连接', async () => {
+  it('Нулевое льготное время отмены означает пересоздание без ожидания и без сохранения неподтверждённого соединения', async () => {
     const harness = createHarness({ keepProcessAfterCancel: true, cancelGraceMs: 0 })
     const controller = new AbortController()
     const streaming = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
@@ -2303,7 +2303,7 @@ describe('取消排空与统一空闲租约回归', () => {
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
   })
 
-  it('正常聊天完成也启动空闲计时，0 可禁用', async () => {
+  it('Нормальное завершение чата тоже запускает отсчёт простоя; 0 отключает его', async () => {
     for (const idleRecycleMs of [50, 0]) {
       const harness = createHarness({ idleRecycleMs })
       const streaming = collect(harness.adapter.stream(baseOptions()))
@@ -2313,7 +2313,7 @@ describe('取消排空与统一空闲租约回归', () => {
     }
   })
 
-  it('目录发现期间撤销旧 idle 定时器，结束后重新计时并关闭发现会话', async () => {
+  it('Во время обнаружения каталога старый таймер idle снимается, после завершения отсчёт идёт заново и сессия обнаружения закрывается', async () => {
     const harness = createHarness({ idleRecycleMs: 120 })
     await harness.adapter.warmup()
     harness.agent.on('session/new', () => NO_REPLY)
@@ -2328,7 +2328,7 @@ describe('取消排空与统一空闲租约回归', () => {
   })
 
   for (const purpose of ['session-title', 'compaction'] as const) {
-    it(`${purpose} 正常结束关闭一次性会话，finish 即 return 也不泄漏`, async () => {
+    it(`${purpose}: нормальное завершение закрывает одноразовую сессию; при finish-как-return утечки нет`, async () => {
       const harness = createHarness()
       const streaming = (async () => {
         for await (const chunk of harness.adapter.stream(baseOptions({ purpose }))) if (chunk.type === 'finish') break
@@ -2339,7 +2339,7 @@ describe('取消排空与统一空闲租约回归', () => {
     })
   }
 
-  it('卸载正在运行的回合时立即封口，不遗留取消宽限定时器', async () => {
+  it('При выгрузке работающего хода он сразу закрывается без оставшихся таймеров льготной отмены', async () => {
     const harness = createHarness({ keepProcessAfterCancel: true, cancelGraceMs: 50, idleRecycleMs: 50 })
     const running = collect(harness.adapter.stream(baseOptions()))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -2350,7 +2350,7 @@ describe('取消排空与统一空闲租约回归', () => {
     expect(harness.adapter.busy).toBe(false)
   })
 
-  it('等待工具审批的 parked prompt 不是 idle', async () => {
+  it('parked prompt, ожидающий подтверждения инструмента, — не idle', async () => {
     const harness = createHarness({ idleRecycleMs: 50 })
     const controller = new AbortController()
     const streaming = collect(harness.adapter.stream(baseOptions({ tools: TOOLS, signal: controller.signal })))
@@ -2364,18 +2364,18 @@ describe('取消排空与统一空闲租约回归', () => {
   })
 })
 
-describe('ACP 会话复用与跨进程恢复', () => {
-  // dsh-llm 只导出 branded 类型、不导出 SessionId 构造函数：测试里直接断言。
+describe('Переиспользование сессии ACP и межпроцессное восстановление', () => {
+  // dsh-llm экспортирует только branded-тип и не экспортирует конструктор SessionId: в тесте проверяется напрямую.
   const DSH_SESSION = 'dsh-session-reuse' as unknown as NonNullable<AdapterRequestOptions['sessionId']>
 
   function secondRoundMessages(): RequestMessage[] {
     return [
       ...baseOptions().messages,
       createAssistantMessage({
-        content: [{ type: 'text', text: '第一轮回答' }],
+        content: [{ type: 'text', text: 'Первый ответ' }],
         source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' },
       }),
-      createUserMessage({ content: [{ type: 'text', text: '第二个问题' }], source: { kind: 'user' } }),
+      createUserMessage({ content: [{ type: 'text', text: 'Второй вопрос' }], source: { kind: 'user' } }),
     ]
   }
 
@@ -2384,34 +2384,34 @@ describe('ACP 会话复用与跨进程恢复', () => {
     return prompt.filter((block): block is { type: 'text'; text: string } => block.type === 'text').map((block) => block.text).join('\n')
   }
 
-  it('同一 DSH 对话的第二轮复用 ACP 会话，只发送新增消息', async () => {
+  it('Второй раунд того же диалога DSH переиспользует сессию ACP и отправляет только новые сообщения', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '第一轮回答')
+    await replyWithText(harness, 'Первый ответ')
     await first
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
 
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(harness.agent, 'session/prompt', 2)
     const texts = promptTexts(harness, 1)
-    // 增量：不再重复 system/工具策略/历史说明，也不重放第一轮的消息。
+    // Инкремент: system/политика инструментов/описание истории не повторяются, сообщения первого раунда не воспроизводятся.
     expect(texts).not.toContain('<dsh-tool-policy>')
     expect(texts).not.toContain('<dsh-conversation-history>')
-    expect(texts).not.toContain('你好')
-    // agent 自己产生的上一轮回答已经在它的会话里，增量不再重发。
-    expect(texts).not.toContain('第一轮回答')
-    expect(texts).toContain('第二个问题')
-    await replyWithText(harness, '第二轮回答', 1)
-    expect(visibleText(await second)).toBe('第二轮回答')
-    // 全程只有一个 ACP 会话。
+    expect(texts).not.toContain('Привет')
+    // Ответ прошлого раунда, созданный самим агентом, уже есть в его сессии и в инкременте не переотправляется.
+    expect(texts).not.toContain('Первый ответ')
+    expect(texts).toContain('Второй вопрос')
+    await replyWithText(harness, 'Второй ответ', 1)
+    expect(visibleText(await second)).toBe('Второй ответ')
+    // На протяжении всего теста одна ACP-сессия.
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
   })
 
   it.each([
     { kind: 'target' as const, before: { target: 'gemini-3-pro' }, after: { target: 'gemini-3-flash' }, expected: 'gemini-3-flash' },
     { kind: 'effort' as const, before: { effort: 'low' as const }, after: { effort: 'high' as const }, expected: 'gemini-3-pro-high' },
-  ])('会话复用时 $kind 变化会重建并采用新官方路由', async ({ before, after, expected }) => {
+  ])('При переиспользовании изменение $kind ведёт к пересозданию и новому официальному маршруту', async ({ before, after, expected }) => {
     let modelOverrides: Record<string, ModelOverride> = { 'gemini-3-pro': before }
     const configOptions = MODEL_CONFIG_OPTIONS.map(option => option.id === 'model' && option.type === 'select'
       ? { ...option, options: [...option.options.flatMap(item => 'value' in item ? [item] : []), { value: 'gemini-3-pro-low', name: 'Pro Low' }, { value: 'gemini-3-pro-high', name: 'Pro High' }] }
@@ -2419,23 +2419,23 @@ describe('ACP 会话复用与跨进程恢复', () => {
     const harness = createHarness({ readSettings: () => ({ modelOverrides }), configOptions })
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '第一轮回答')
+    await replyWithText(harness, 'Первый ответ')
     await first
 
     modelOverrides = { 'gemini-3-pro': after }
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(harness.agent, 'session/new', 2)
-    await replyWithText(harness, '第二轮回答', 1)
+    await replyWithText(harness, 'Второй ответ', 1)
     await second
     expect(harness.agent.requestsFor('session/new')).toHaveLength(2)
     expect(harness.agent.requestsFor('session/set_config_option').at(-1)?.params.value).toBe(expected)
   })
 
-  it('同一对话换模型时重建，不复用旧会话', async () => {
+  it('Смена модели в том же диалоге ведёт к пересозданию без переиспользования старой сессии', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '第一轮回答')
+    await replyWithText(harness, 'Первый ответ')
     await first
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
 
@@ -2443,83 +2443,83 @@ describe('ACP 会话复用与跨进程恢复', () => {
       sessionId: DSH_SESSION, model: 'gemini-3-flash', messages: secondRoundMessages(),
     })))
     await waitForRequest(harness.agent, 'session/new', 2)
-    await replyWithText(harness, '重建回答', 1)
-    expect(visibleText(await second)).toBe('重建回答')
-    // 重建走全量重放：prompt 里仍有工具策略与完整历史。
+    await replyWithText(harness, 'Ответ после пересоздания', 1)
+    expect(visibleText(await second)).toBe('Ответ после пересоздания')
+    // Пересоздание идёт полным повтором: в prompt по-прежнему есть политика инструментов и полная история.
     const rebuilt = promptTexts(harness, 1)
     expect(rebuilt).toContain('<dsh-tool-policy>')
-    expect(rebuilt).toContain('你好')
+    expect(rebuilt).toContain('Привет')
   })
 
-  it('历史被压缩或改写后重建', async () => {
+  it('После сжатия или перезаписи истории сессия пересоздаётся', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '第一轮回答')
+    await replyWithText(harness, 'Первый ответ')
     await first
 
     const rewritten: RequestMessage[] = [
-      createUserMessage({ content: [{ type: 'text', text: '这是压缩后的摘要' }], source: { kind: 'user' } }),
-      createUserMessage({ content: [{ type: 'text', text: '继续问' }], source: { kind: 'user' } }),
+      createUserMessage({ content: [{ type: 'text', text: 'Это сжатая сводка' }], source: { kind: 'user' } }),
+      createUserMessage({ content: [{ type: 'text', text: 'Продолжаю спрашивать' }], source: { kind: 'user' } }),
     ]
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: rewritten })))
     await waitForRequest(harness.agent, 'session/new', 2)
-    await replyWithText(harness, '重建回答', 1)
-    expect(visibleText(await second)).toBe('重建回答')
+    await replyWithText(harness, 'Ответ после пересоздания', 1)
+    expect(visibleText(await second)).toBe('Ответ после пересоздания')
   })
 
-  it('标题等一次性请求不参与会话复用', async () => {
+  it('Разовые запросы вроде заголовка не участвуют в переиспользовании сессии', async () => {
     const harness = createHarness()
     const title = { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro', purpose: 'session-title' as const }
     const first = collect(harness.adapter.stream(baseOptions({ ...title, sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '标题')
+    await replyWithText(harness, 'Заголовок')
     await first
 
     const second = collect(harness.adapter.stream(baseOptions({
       ...title, sessionId: DSH_SESSION, messages: secondRoundMessages(),
     })))
     await waitForRequest(harness.agent, 'session/prompt', 2)
-    await replyWithText(harness, '标题二', 1)
+    await replyWithText(harness, 'Заголовок два', 1)
     await second
-    // 每次都是独立 ACP 会话。
+    // Каждый раз отдельная ACP-сессия.
     expect(harness.agent.requestsFor('session/new')).toHaveLength(2)
   })
 
-  it('运行中修改复用设置不打断当前回合，下一轮采用新值', async () => {
+  it('Изменение настроек переиспользования во время работы не прерывает текущий ход, новое значение применяется со следующего раунда', async () => {
     let reuseSessions = true
     const harness = createHarness({ readSettings: () => ({ reuseSessions }) })
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
     reuseSessions = false
-    // Background catalog reads must not replace the current turn's captured settings.
+    // Фоновые чтения каталога не должны заменять настройки, снятые текущим ходом.
     await harness.adapter.listModels(AGY_PROVIDER_ID)
-    await replyWithText(harness, '第一轮回答')
-    expect(visibleText(await first)).toBe('第一轮回答')
+    await replyWithText(harness, 'Первый ответ')
+    expect(visibleText(await first)).toBe('Первый ответ')
     expect(harness.recycles()).toBe(0)
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(harness.agent, 'session/prompt', 2)
     expect(harness.agent.requestsFor('session/new')).toHaveLength(2)
-    expect(promptTexts(harness, 1)).toContain('你好')
-    await replyWithText(harness, '第二轮回答', 1)
-    expect(visibleText(await second)).toBe('第二轮回答')
+    expect(promptTexts(harness, 1)).toContain('Привет')
+    await replyWithText(harness, 'Второй ответ', 1)
+    expect(visibleText(await second)).toBe('Второй ответ')
   })
 
-  it('关闭复用开关时回到每轮新会话', async () => {
+  it('При выключенном переключателе переиспользования каждый раунд получает новую сессию', async () => {
     const harness = createHarness({ reuseSessions: false })
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '第一轮回答')
+    await replyWithText(harness, 'Первый ответ')
     await first
 
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(harness.agent, 'session/prompt', 2)
-    await replyWithText(harness, '第二轮回答', 1)
+    await replyWithText(harness, 'Второй ответ', 1)
     await second
     expect(harness.agent.requestsFor('session/new')).toHaveLength(2)
   })
 
-  it('resume 开启时用 session/load 恢复会话，并只发送增量', async () => {
+  it('При включённом resume сессия восстанавливается через session/load и отправляется только инкремент', async () => {
     const map: Record<string, SessionMapEntry> = {}
     const shared = {
       loadSessionMap: async () => ({ ...map }),
@@ -2531,7 +2531,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
     const firstHarness = createHarness({ resumeSessions: true, loadSessionCapability: true, ...shared })
     const first = collect(firstHarness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(firstHarness.agent, 'session/prompt')
-    await replyWithText(firstHarness, '第一轮回答')
+    await replyWithText(firstHarness, 'Первый ответ')
     await first
     await vi.waitFor(() => expect(Object.keys(map)).toContain(`${DSH_SESSION}::chat`))
     await firstHarness.bridgeTeardown()
@@ -2542,13 +2542,13 @@ describe('ACP 会话复用与跨进程恢复', () => {
     await waitForRequest(harness.agent, 'session/prompt')
     expect(harness.agent.requestsFor('session/new')).toHaveLength(0)
     const texts = promptTexts(harness, 0)
-    expect(texts).not.toContain('你好')
-    expect(texts).toContain('第二个问题')
-    await replyWithText(harness, '恢复后回答')
-    expect(visibleText(await resumed)).toBe('恢复后回答')
+    expect(texts).not.toContain('Привет')
+    expect(texts).toContain('Второй вопрос')
+    await replyWithText(harness, 'Ответ после восстановления')
+    expect(visibleText(await resumed)).toBe('Ответ после восстановления')
   })
 
-  it('会话表超过 64 项时 LRU 淘汰最早会话', async () => {
+  it('При превышении 64 записей в таблице сессий LRU вытесняет самую старую сессию', async () => {
     const map: Record<string, SessionMapEntry> = {}
     const shared = {
       loadSessionMap: async () => ({ ...map }),
@@ -2563,21 +2563,21 @@ describe('ACP 会话复用与跨进程恢复', () => {
     for (let index = 0; index < 65; index += 1) {
       const round = collect(harness.adapter.stream(baseOptions({ sessionId: sid(`conv-${index}`) })))
       await waitForRequest(harness.agent, 'session/prompt', index + 1)
-      await replyWithText(harness, '第一轮回答', index)
+      await replyWithText(harness, 'Первый ответ', index)
       await round
     }
-    expect(info.mock.calls.some(([line]) => String(line).includes('内存会话 LRU 淘汰'))).toBe(true)
+    expect(info.mock.calls.some(([line]) => String(line).includes('вытеснение сессии из памяти по LRU'))).toBe(true)
     await vi.waitFor(() => expect(Object.keys(map)).toHaveLength(64))
     expect(Object.keys(map)).not.toContain('conv-0::chat')
   }, 30_000)
 
-  it('usage 按协议原样上报，不做累计换算（官方 1.4.0 实测不返回）', async () => {
+  it('usage передаётся по протоколу как есть, без пересчёта накопления (официальная 1.4.0 на практике его не возвращает)', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '第一轮回答' } },
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Первый ответ' } },
     })
     await harness.agent.reply('session/prompt', {
       stopReason: 'end_turn',
@@ -2592,24 +2592,24 @@ describe('ACP 会话复用与跨进程恢复', () => {
     await waitForRequest(harness.agent, 'session/prompt', 2)
     await harness.agent.notify('session/update', {
       sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '第二轮回答' } },
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Второй ответ' } },
     })
     await harness.agent.reply('session/prompt', {
       stopReason: 'end_turn',
       usage: { totalTokens: 175, inputTokens: 150, outputTokens: 25 },
     }, 1)
     const secondChunks = await second
-    // 协议把 PromptResponse.usage 标为「本轮用量」：原样上报，不擅自从累计值求差。
+    // Протокол помечает PromptResponse.usage как «расход этого хода»: передаётся как есть, разница из накопленных значений не вычисляется.
     expect(secondChunks.find((chunk) => chunk.type === 'usage')).toMatchObject({
       usage: { inputTokens: 150, outputTokens: 25, totalTokens: 175 },
     })
   })
 
-  it('增量轮保留首次出现的快照与 notice，并把最新用户消息放到最后', async () => {
+  it('Инкрементальный ход сохраняет первое появление снимка и notice, а последнее сообщение пользователя ставит в конец', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, '第一轮回答')
+    await replyWithText(harness, 'Первый ответ')
     await first
 
     const injected = (text: string, kind: string, form?: string): RequestMessage => ({
@@ -2620,23 +2620,23 @@ describe('ACP 会话复用与跨进程恢复', () => {
 
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: [
       ...baseOptions().messages,
-      createAssistantMessage({ content: [{ type: 'text', text: '第一轮回答' }], source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' } }),
-      injected('时间快照', 'time-context', 'snapshot'),
-      createUserMessage({ content: [{ type: 'text', text: '新的问题' }], source: { kind: 'user' } }),
-      injected('目标更新', 'goal', 'notice'),
+      createAssistantMessage({ content: [{ type: 'text', text: 'Первый ответ' }], source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' } }),
+      injected('Снимок времени', 'time-context', 'snapshot'),
+      createUserMessage({ content: [{ type: 'text', text: 'Новый вопрос' }], source: { kind: 'user' } }),
+      injected('Обновление цели', 'goal', 'notice'),
     ] })))
     await waitForRequest(harness.agent, 'session/prompt', 2)
     const texts = promptTexts(harness, 1)
-    expect(texts).toContain('时间快照')
+    expect(texts).toContain('Снимок времени')
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
-    expect(texts).toContain('目标更新')
-    expect(texts).toContain('新的问题')
+    expect(texts).toContain('Обновление цели')
+    expect(texts).toContain('Новый вопрос')
     await replyWithText(harness, 'ok', 1)
     await second
   })
 
   for (const stopReason of ['end_turn', 'max_tokens', 'refusal'] as const) {
-    it(`收到 ${stopReason} 的 finish 立即 return，第三轮不重复第二轮输入`, async () => {
+    it(`При finish с ${stopReason} результат сразу возвращается, третий раунд не повторяет ввод второго`, async () => {
       const harness = createHarness()
       const history = [...baseOptions().messages]
       const readUntilFinish = async (messages: RequestMessage[]) => {
@@ -2666,35 +2666,35 @@ describe('ACP 会话复用与跨进程恢复', () => {
   }
 
   for (const external of [false, true]) {
-    it(`${external ? '其他 provider 的额外回答' : '改写上轮回答'}触发完整重建`, async () => {
+    it(`${external ? 'Дополнительный ответ другого provider' : 'Перезапись ответа прошлого раунда'} вызывает полную пересборку`, async () => {
       const harness = createHarness()
       const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
-      await waitForRequest(harness.agent, 'session/prompt'); await replyWithText(harness, '第一轮回答'); await first
+      await waitForRequest(harness.agent, 'session/prompt'); await replyWithText(harness, 'Первый ответ'); await first
       const messages = secondRoundMessages()
       if (external) messages.splice(2, 0,
-        createUserMessage({ content: [{ type: 'text', text: '外部问题' }], source: { kind: 'user' } }),
-        createAssistantMessage({ content: [{ type: 'text', text: '外部回答' }], source: { provider: 'other', model: 'other' } }))
-      else messages[1] = createAssistantMessage({ content: [{ type: 'text', text: '编辑后的回答' }], source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' } })
+        createUserMessage({ content: [{ type: 'text', text: 'Внешний вопрос' }], source: { kind: 'user' } }),
+        createAssistantMessage({ content: [{ type: 'text', text: 'Внешний ответ' }], source: { provider: 'other', model: 'other' } }))
+      else messages[1] = createAssistantMessage({ content: [{ type: 'text', text: 'Отредактированный ответ' }], source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' } })
       const next = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages })))
       await waitForRequest(harness.agent, 'session/prompt', 2)
       expect(harness.agent.requestsFor('session/new')).toHaveLength(2)
-      expect(promptTexts(harness, 1)).toContain(external ? '外部回答' : '编辑后的回答')
-      await replyWithText(harness, '重建', 1); await next
+      expect(promptTexts(harness, 1)).toContain(external ? 'Внешний ответ' : 'Отредактированный ответ')
+      await replyWithText(harness, 'Пересоздание', 1); await next
     })
   }
 
   function savedEntry(options = baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })): SessionMapEntry {
-    return { sessionId: 'saved-acp', cwd: process.cwd(), sentCount: 1, sentHash: prefixHash(options.messages, 1), outputHash: outputHash([{ type: 'text', text: '第一轮回答' }]), route: routeFingerprint(options), updatedAt: Date.now() }
+    return { sessionId: 'saved-acp', cwd: process.cwd(), sentCount: 1, sentHash: prefixHash(options.messages, 1), outputHash: outputHash([{ type: 'text', text: 'Первый ответ' }]), route: routeFingerprint(options), updatedAt: Date.now() }
   }
 
-  it('恢复阶段启动失败时归还磁盘 claim，别的 worker 仍能接管该条目', async () => {
+  it('Сбой запуска на этапе восстановления возвращает дисковый claim, другой worker всё ещё может перехватить запись', async () => {
     const sessionStore = new SessionMapStore({ load: async () => ({}), save: () => undefined })
     const entry = savedEntry()
     const owner = Symbol()
     await sessionStore.claim(`${DSH_SESSION}::chat`, owner)
     sessionStore.set(`${DSH_SESSION}::chat`, owner, entry)
     sessionStore.unclaim(`${DSH_SESSION}::chat`, owner)
-    // 让本轮 getLink 失败一次：session/load 之前就中止，属于「认领了但没起进程」。
+    // getLink этого хода один раз падает: прерывание до session/load — это «claim взят, процесс не запущен».
     let failed = false
     const harness = createHarness({
       resumeSessions: true, sessionStore,
@@ -2702,19 +2702,19 @@ describe('ACP 会话复用与跨进程恢复', () => {
     })
     await expect(collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() }))))
       .rejects.toThrow()
-    // claim 必须已经归还：另一个 owner 能立即接管同一条目。
+    // claim должен быть уже возвращён: другой owner сразу перехватывает ту же запись.
     expect(await sessionStore.claim(`${DSH_SESSION}::chat`, Symbol())).toEqual(entry)
   })
 
   for (const restored of [false, true]) {
-    it(`${restored ? '磁盘恢复' : '内存复用'}没有可发送增量时完整重建，不发空 prompt`, async () => {
+    it(`${restored ? 'Восстановление с диска' : 'Переиспользование из памяти'}: без инкремента для отправки выполняется полная пересборка, пустой prompt не отправляется`, async () => {
       const harness = createHarness(restored ? {
         resumeSessions: true, loadSessionCapability: true,
         loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined,
       } : {})
       if (!restored) {
         const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
-        await waitForRequest(harness.agent, 'session/prompt'); await replyWithText(harness, '第一轮回答'); await first
+        await waitForRequest(harness.agent, 'session/prompt'); await replyWithText(harness, 'Первый ответ'); await first
       }
       const index = restored ? 0 : 1
       const running = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages().slice(0, -1) })))
@@ -2722,12 +2722,12 @@ describe('ACP 会话复用与跨进程恢复', () => {
       expect(harness.agent.requestsFor('session/new')).toHaveLength(index + 1)
       expect(harness.agent.requestsFor('session/load')).toHaveLength(0)
       expect(promptTexts(harness, index)).toContain('<dsh-conversation-history>')
-      expect(promptTexts(harness, index)).toContain('你好')
-      await replyWithText(harness, '重建', index); await running
+      expect(promptTexts(harness, index)).toContain('Привет')
+      await replyWithText(harness, 'Пересоздание', index); await running
     })
   }
 
-  it('有效映射下 load RPC 拒绝：先回收连接，再完整重建', async () => {
+  it('Отказ load RPC при валидном отображении: сначала пересоздаётся соединение, затем полная пересборка', async () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     const original = harness.agent
@@ -2737,26 +2737,26 @@ describe('ACP 会话复用与跨进程恢复', () => {
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     await waitForRequest(harness.agent, 'session/prompt')
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
-    expect(promptTexts(harness, 0)).toContain('第一轮回答')
+    expect(promptTexts(harness, 0)).toContain('Первый ответ')
     await replyWithText(harness, 'fallback'); await running
   })
 
-  it('load 回放被丢弃，恢复配置漂移时校正实际模型', async () => {
+  it('Повтор load отбрасывается, при расхождении конфигурации восстановления фактическая модель корректируется', async () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     harness.agent.on('session/load', async () => {
-      await harness.agent.notify('session/update', { sessionId: 'saved-acp', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '这是旧回放' } } })
+      await harness.agent.notify('session/update', { sessionId: 'saved-acp', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Это старый повтор' } } })
       return { configOptions: MODEL_CONFIG_OPTIONS.map(option => option.id === 'model' && option.type === 'select' ? { ...option, currentValue: 'gemini-3-flash' } : option) }
     })
     const running = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(harness.agent, 'session/prompt')
     expect(harness.agent.requestsFor('session/set_config_option')[0]?.params.value).toBe('gemini-3-pro')
-    await replyWithText(harness, '新回答')
-    expect(visibleText(await running)).toBe('新回答')
+    await replyWithText(harness, 'Новый ответ')
+    expect(visibleText(await running)).toBe('Новый ответ')
     expect(harness.agent.requestsFor('session/new')).toHaveLength(0)
   })
 
-  it('恢复后选模 RPC 被 agent 拒绝时回收重建', async () => {
+  it('Если после восстановления agent отклонил RPC выбора модели, соединение пересоздаётся и сессия строится заново', async () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     const original = harness.agent
@@ -2772,7 +2772,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
     await replyWithText(harness, 'correct model'); await running
   })
 
-  it('恢复会话的工具仍通过新 token 的真实 MCP 桥 park 与回填', async () => {
+  it('Инструменты восстановленной сессии по-прежнему уходят в park и возвращаются через настоящий мост MCP с новым token', async () => {
     const request = baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages(), tools: TOOLS })
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry(request) }), saveSessionMap: () => undefined })
@@ -2792,12 +2792,12 @@ describe('ACP 会话复用与跨进程恢复', () => {
     await replyWithText(harness, 'done'); expect(visibleText(await continuation)).toBe('done')
   })
 
-  it('worker 接管同一 DSH 对话时新建 ACP 会话，旧 worker 写其他键不回退游标', async () => {
+  it('При перехвате того же диалога DSH worker создаёт новую сессию ACP, а запись старого worker под другим ключом не откатывает курсор', async () => {
     let disk: Record<string, SessionMapEntry> = {}
     const sessionStore = new SessionMapStore({ load: async () => ({}), save: rows => { disk = rows } })
     const firstHarness = createHarness({ resumeSessions: true, loadSessionCapability: true, sessionStore })
     const first = collect(firstHarness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
-    await waitForRequest(firstHarness.agent, 'session/prompt'); await replyWithText(firstHarness, '第一轮回答'); await first
+    await waitForRequest(firstHarness.agent, 'session/prompt'); await replyWithText(firstHarness, 'Первый ответ'); await first
     const nextHarness = createHarness({ resumeSessions: true, loadSessionCapability: true, sessionStore })
     const next = collect(nextHarness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(nextHarness.agent, 'session/prompt')
@@ -2809,21 +2809,21 @@ describe('ACP 会话复用与跨进程恢复', () => {
     expect(disk[`${DSH_SESSION}::chat`]?.sentCount).toBe(3)
   })
 
-  it('同一键接回旧 worker 时先验证旧所有权，不能复活被接管的内存会话', async () => {
+  it('При возврате к старому worker по тому же ключу сначала проверяется прежнее владение: перехваченная сессия в памяти не оживает', async () => {
     const sessionStore = new SessionMapStore({ load: async () => ({}), save: () => undefined })
     const a = createHarness({ resumeSessions: true, sessionStore }), b = createHarness({ resumeSessions: true, sessionStore })
     const first = collect(a.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
-    await waitForRequest(a.agent, 'session/prompt'); await replyWithText(a, '第一轮回答'); await first
+    await waitForRequest(a.agent, 'session/prompt'); await replyWithText(a, 'Первый ответ'); await first
     const moved = collect(b.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
-    await waitForRequest(b.agent, 'session/prompt'); await replyWithText(b, '第二轮回答'); await moved
-    // 回到旧 worker 并重试/回退到 Q2；即便文本仍匹配旧输出，旧记录也已失去所有权。
+    await waitForRequest(b.agent, 'session/prompt'); await replyWithText(b, 'Второй ответ'); await moved
+    // Возврат к старому worker с повтором/откатом к Q2; даже если текст совпадает со старым выводом, старая запись уже потеряла владение.
     const returned = collect(a.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(a.agent, 'session/prompt', 2)
     expect(a.agent.requestsFor('session/new')).toHaveLength(2)
-    await replyWithText(a, '重建回答', 1); await returned
+    await replyWithText(a, 'Ответ после пересоздания', 1); await returned
   })
 
-  it('load 超时回收后重建，不复用仍可能发送回放的旧连接', async () => {
+  it('После тайм-аута load соединение пересоздаётся и сессия строится заново: старое соединение, способное отправить повтор, не переиспользуется', async () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true, promptTimeoutMs: 300,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     const original = harness.agent
@@ -2836,7 +2836,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
   })
 
-  it('load 期间取消会回收连接，不再发送 prompt', async () => {
+  it('Отмена во время load пересоздаёт соединение и prompt больше не отправляется', async () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     const controller = new AbortController(), original = harness.agent
@@ -2850,12 +2850,12 @@ describe('ACP 会话复用与跨进程恢复', () => {
     expect(harness.agent.requestsFor('session/prompt')).toHaveLength(0)
   })
 
-  it('正常空闲回收保留有效映射，下轮在新连接 load 而不全量重放', async () => {
+  it('Обычное пересоздание по простою сохраняет валидное отображение: следующий раунд делает load в новом соединении, а не полный повтор', async () => {
     const map: Record<string, SessionMapEntry> = {}
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true, idleRecycleMs: 80,
       loadSessionMap: async () => ({ ...map }), saveSessionMap: rows => { for (const key of Object.keys(map)) delete map[key]; Object.assign(map, rows) } })
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
-    await waitForRequest(harness.agent, 'session/prompt'); await replyWithText(harness, '第一轮回答'); await first
+    await waitForRequest(harness.agent, 'session/prompt'); await replyWithText(harness, 'Первый ответ'); await first
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     expect(map[`${DSH_SESSION}::chat`]).toBeDefined()
     const next = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
@@ -2865,7 +2865,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
     await replyWithText(harness, 'resumed'); await next
   })
 
-  it('tool-calls 与续轮 finish 即 return 仍提交游标，下个用户轮复用且不重发工具轨迹', async () => {
+  it('finish-как-return в tool-calls и продолжении всё равно фиксирует курсор: следующий ход пользователя переиспользует сессию и не переотправляет трассу инструментов', async () => {
     const harness = createHarness()
     const request = baseOptions({ sessionId: DSH_SESSION, tools: TOOLS })
     const untilFinish = async (options: AdapterRequestOptions) => {
@@ -2881,16 +2881,16 @@ describe('ACP 会话复用与跨进程恢复', () => {
     const call = firstChunks.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')!
     const messages = [...request.messages, emittedAssistant(firstChunks), createToolResultMessage({ callId: ToolCallId(toolCallIdOf(call)), content: [{ type: 'text', text: 'tool data' }], isError: false })]
     const continuation = untilFinish({ ...request, messages })
-    await result; await replyWithText(harness, '最终回答'); const finalChunks = await continuation
-    const next = collect(harness.adapter.stream({ ...request, messages: [...messages, emittedAssistant(finalChunks), createUserMessage({ content: [{ type: 'text', text: '下一问' }], source: { kind: 'user' } })] }))
+    await result; await replyWithText(harness, 'Итоговый ответ'); const finalChunks = await continuation
+    const next = collect(harness.adapter.stream({ ...request, messages: [...messages, emittedAssistant(finalChunks), createUserMessage({ content: [{ type: 'text', text: 'Следующий вопрос' }], source: { kind: 'user' } })] }))
     await waitForRequest(harness.agent, 'session/prompt', 2)
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
     expect(promptTexts(harness, 1)).not.toContain('tool data')
-    expect(promptTexts(harness, 1)).not.toContain('最终回答')
+    expect(promptTexts(harness, 1)).not.toContain('Итоговый ответ')
     await replyWithText(harness, 'next', 1); await next
   })
 
-  it('后续会话省略模型配置时保留已知目录与选择器', async () => {
+  it('Если в последующей сессии конфигурация модели опущена, известный каталог и селектор сохраняются', async () => {
     const harness = createHarness({ reuseSessions: false })
     let calls = 0
     harness.agent.on('session/new', () => ({
@@ -2909,7 +2909,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
     expect((await harness.adapter.listModels(AGY_PROVIDER_ID)).map(model => model.id)).toContain('gemini-3-pro')
   })
 
-  it('内存会话表有界，超过 64 个会话关闭最旧会话', async () => {
+  it('Таблица сессий в памяти ограничена: свыше 64 сессий самая старая закрывается', async () => {
     const harness = createHarness()
     let sequence = 0
     harness.agent.on('session/new', () => ({ sessionId: `unique-${++sequence}`, configOptions: MODEL_CONFIG_OPTIONS }))
@@ -2922,7 +2922,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
     expect(harness.agent.requestsFor('session/close')[0]!.params.sessionId).toBe('unique-1')
   })
 
-  it('本地无效映射在 load 之前被丢弃并重建', async () => {
+  it('Невалидное локальное отображение отбрасывается до load, и сессия строится заново', async () => {
     const harness = createHarness({
       resumeSessions: true,
       loadSessionCapability: true,
@@ -2941,7 +2941,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
     })
     const streaming = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/new')
-    await replyWithText(harness, '重建回答')
-    expect(visibleText(await streaming)).toBe('重建回答')
+    await replyWithText(harness, 'Ответ после пересоздания')
+    expect(visibleText(await streaming)).toBe('Ответ после пересоздания')
   })
 })

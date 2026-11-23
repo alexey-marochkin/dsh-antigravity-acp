@@ -1,14 +1,18 @@
 /**
- * 代理模式的账户凭据存储（Host 私有，绝不进日志与客户端响应）。
+ * Хранилище учётных данных аккаунта режима прокси (приватное для Host, никогда
+ * не попадает в логи и ответы клиента).
  *
- * 两个来源：
- * 1. **CLI 导入**：只读官方 CLI 登录态 `~/.gemini/antigravity-cli/antigravity-oauth-token`
- *    （复用 `runtime/quota.ts` 的解析口径），导入后落盘为本插件自己的副本；
- *    官方文件保持只读，刷新结果只写本副本。
- * 2. **loopback 登录**：`proxy/oauth.ts` 的 PKCE 流程完成后写入。
+ * Два источника:
+ * 1. **Импорт из CLI**: состояние входа официального CLI читается только на
+ *    чтение (`~/.gemini/antigravity-cli/antigravity-oauth-token`, трактовка из
+ *    `runtime/quota.ts`), после импорта сохраняется на диск в собственную копию
+ *    плагина; официальный файл остаётся только для чтения, результат обновления
+ *    пишется лишь в копию.
+ * 2. **loopback-вход**: записывается после завершения PKCE-потока из `proxy/oauth.ts`.
  *
- * 落盘位置：`<cacheDir>/proxy-account.json`，原子写（临时文件 + rename），
- * 尽力 chmod 600（Windows 上 chmod 语义有限，失败静默）。
+ * Место хранения: `<cacheDir>/proxy-account.json`, атомарная запись (временный
+ * файл + rename), по возможности chmod 600 (на Windows семантика chmod
+ * ограничена, ошибка игнорируется).
  */
 import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -17,13 +21,13 @@ import { parseTokenState } from '../runtime/quota.js'
 import type { QuotaTokenState } from '../runtime/quota.js'
 
 export const PROXY_ACCOUNT_FILE = 'proxy-account.json'
-/** 提前多少毫秒视为将过期并触发换发（与额度取数同一口径）。 */
+/** За сколько миллисекунд до истечения токен считается истекающим и запускается перевыпуск (та же трактовка, что при получении квоты). */
 export const PROXY_TOKEN_EXPIRY_MARGIN_MS = 60_000
 
 export interface ProxyCredential {
   accessToken: string
   refreshToken?: string
-  /** 过期时刻（epoch 毫秒）；缺省视为不过期，由请求失败兜底。 */
+  /** Момент истечения (epoch в мс); по умолчанию считается, что не истекает, — подстрахует ошибка запроса. */
   expiresAt?: number
   projectId?: string
   email?: string
@@ -50,7 +54,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** 解析落盘副本；access 与 refresh 至少其一，缺来源返回 undefined（按未登录处理，不猜）。 */
+/** Разбирает копию с диска; нужен хотя бы один из access и refresh, иначе undefined (считаем, что входа нет, и не угадываем). */
 export function parseProxyCredential(raw: unknown): ProxyCredential | undefined {
   if (!isRecord(raw)) return undefined
   const accessToken = typeof raw.accessToken === 'string' ? raw.accessToken : undefined
@@ -78,10 +82,11 @@ export function isProxyCredentialUsable(credential: ProxyCredential | undefined,
   return credential.expiresAt - nowMs > marginMs
 }
 
-/** 把官方 CLI 登录态映射成代理凭据。
+/** Отображает состояние входа официального CLI в учётные данные прокси.
  *
- * 只有 refresh_token 也允许导入：适配器在使用前会先换发 access token，
- * 与额度取数对官方登录态的口径一致（access 过期 ≠ 未登录）。
+ * Импорт разрешён и при наличии только refresh_token: адаптер перед
+ * использованием сначала выпускает access token, как и при получении квоты
+ * (истёкший access ≠ отсутствие входа).
  */
 export function proxyCredentialFromCliToken(state: QuotaTokenState, nowMs: number): ProxyCredential | undefined {
   if (!state.accessToken && !state.refreshToken) return undefined
@@ -110,7 +115,7 @@ export class ProxyAccountStore {
   private get now(): number { return (this.deps.now ?? Date.now)() }
   private get path(): string { return proxyAccountPath(this.deps.cacheDir) }
 
-  /** 内存优先；未加载过则读盘一次。读不到即未登录。 */
+  /** Сначала память; если ещё не загружено — одно чтение с диска. Не удалось прочитать — входа нет. */
   async load(): Promise<ProxyCredential | undefined> {
     if (this.loaded) return this.memory
     if (this.loading) return this.loading
@@ -120,7 +125,7 @@ export class ProxyAccountStore {
       try {
         const read = this.deps.readFileImpl ?? ((path: string) => readFile(path, 'utf8'))
         credential = parseProxyCredential(JSON.parse(await read(this.path)))
-      } catch { /* 缺失或损坏的副本按未登录处理。 */ }
+      } catch { /* Отсутствующую или повреждённую копию считаем отсутствием входа. */ }
       if (generation === this.generation) {
         this.memory = credential
         this.loaded = true
@@ -137,10 +142,10 @@ export class ProxyAccountStore {
     return isProxyCredentialUsable(this.memory, this.now, marginMs) ? this.memory : undefined
   }
 
-  /** 写入内存与磁盘；调用方保证不含凭据以外的敏感字段。 */
+  /** Пишет в память и на диск; вызывающий гарантирует отсутствие чувствительных полей помимо учётных данных. */
   async save(credential: ProxyCredential): Promise<void> {
     const generation = ++this.generation
-    // 阻止写入期间另起磁盘读取；已有读取由 generation 拦截。
+    // Не даём начаться чтению с диска во время записи; уже идущие чтения отсекает generation.
     this.loaded = true
     const run = this.writes.then(async () => {
       const write = this.deps.writeFileImpl ?? ((path: string, data: string) => writeFile(path, data, 'utf8'))
@@ -148,8 +153,9 @@ export class ProxyAccountStore {
       const mk = this.deps.mkdirImpl ?? ((path: string) => mkdir(path, { recursive: true }))
       const mode = this.deps.chmodImpl ?? ((path: string, m: number) => chmod(path, m))
       await mk(this.deps.cacheDir)
-      // 与 catalog-cache / session-map / credentials / binary 的写出对齐：临时名用
-      // 进程内有界的随机名（同进程写入已串行，这里是防跨进程/跨实例撞名）。
+      // Согласовано с записью catalog-cache / session-map / credentials / binary:
+      // временное имя — ограниченно случайное внутри процесса (записи в процессе
+      // уже сериализованы, здесь защита от совпадения имён между процессами).
       const temp = `${this.path}.tmp-${process.pid}-${randomUUID()}`
       await write(temp, `${JSON.stringify(credential, undefined, 2)}\n`)
       await mode(temp, 0o600).catch(() => undefined)
@@ -161,7 +167,7 @@ export class ProxyAccountStore {
     await run
   }
 
-  /** 只更新项目 id / 邮箱等派生字段（换发与目录发现后回写）。 */
+  /** Обновляет только производные поля — id проекта, почту и т. п. (после перевыпуска и обнаружения каталога). */
   async patch(patch: Partial<Pick<ProxyCredential, 'projectId' | 'email' | 'accessToken' | 'refreshToken' | 'expiresAt'>>): Promise<ProxyCredential | undefined> {
     const current = this.memory ?? await this.load()
     if (!current) return undefined
@@ -185,7 +191,7 @@ export class ProxyAccountStore {
   }
 }
 
-/** 读官方 CLI 登录态并映射为代理凭据；任何失败返回 undefined（不抛）。 */
+/** Читает состояние входа официального CLI и отображает его в учётные данные прокси; любая ошибка даёт undefined (не бросает). */
 export async function importCliCredential(
   tokenPath: string,
   nowMs: number,
@@ -195,7 +201,7 @@ export async function importCliCredential(
     const read = readFileImpl ?? ((path: string) => readFile(path, 'utf8'))
     const state = parseTokenState(JSON.parse(await read(tokenPath)))
     const credential = proxyCredentialFromCliToken(state, nowMs)
-    // 只有 access 或 refresh 至少其一才有意义；只有 refresh 时由适配器先换发再用。
+    // Смысл есть только при access или refresh; если есть только refresh, адаптер сначала перевыпускает access.
     if (!credential || (!credential.accessToken && !credential.refreshToken)) return undefined
     return credential
   } catch {

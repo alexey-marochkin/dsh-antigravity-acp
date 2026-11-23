@@ -24,8 +24,8 @@ function request(): RequestPermissionRequest {
   }
 }
 
-describe('权限请求诊断不参与授权', () => {
-  it('仅输出固定词表和当前目录关系，不复制敏感字段、值或任意键名', () => {
+describe('Диагностика запроса прав не участвует в авторизации', () => {
+  it('Выводится только фиксированный словарь и отношение к текущему каталогу, без копирования чувствительных полей, значений и произвольных имён ключей', () => {
     const diagnostic = describePermissionRequest(request(), context)
     expect(diagnostic).toEqual({
       sessionMatches: true, programmaticName: 'mcp-wrapper', kind: 'other',
@@ -37,7 +37,7 @@ describe('权限请求诊断不参与授权', () => {
     expect(JSON.stringify(diagnostic)).not.toContain('SECRET_')
   })
 
-  it('包装层只检查固定键名，不输出下层任意正文', () => {
+  it('Обёртка проверяет только фиксированные имена ключей и не выводит произвольный текст нижнего уровня', () => {
     const value = request()
     value.toolCall.rawInput = { input: value.toolCall.rawInput }
     const diagnostic = describePermissionRequest(value, context)
@@ -48,7 +48,7 @@ describe('权限请求诊断不参与授权', () => {
     expect(JSON.stringify(diagnostic)).not.toContain('SECRET_')
   })
 
-  it('不从可伪造标题和参数推导程序化工具名', () => {
+  it('Программное имя инструмента не выводится из подделываемых заголовка и параметров', () => {
     const value = request()
     delete value.toolCall.name
     value.toolCall.title = 'call_mcp_tool dsh-tools.read'
@@ -58,7 +58,7 @@ describe('权限请求诊断不参与授权', () => {
     expect(diagnostic.input.toolAdvertised).toBe(true)
   })
 
-  it('跨会话、其他 server 与未发布工具仅记录不匹配，不回显值', () => {
+  it('Чужие сессии, другие server и неопубликованные инструменты только фиксируются как несовпадение без показа значений', () => {
     const value = request()
     value.sessionId = 'SECRET_FOREIGN_SESSION'
     value.toolCall.name = 'SECRET_UNKNOWN_TOOL'
@@ -71,7 +71,7 @@ describe('权限请求诊断不参与授权', () => {
     expect(JSON.stringify(diagnostic)).not.toContain('SECRET_')
   })
 
-  it('缺省、字符串、数组和非标准输入不导致诊断抛错或复制正文', () => {
+  it('Отсутствие значения, строка, массив и нестандартный ввод не вызывают ошибку диагностики и не копируют текст', () => {
     for (const input of [undefined, null, 'SECRET_STRING', ['SECRET_ARRAY'], 42, false]) {
       const value = request()
       value.toolCall.rawInput = input
@@ -83,8 +83,8 @@ describe('权限请求诊断不参与授权', () => {
   })
 })
 
-describe('官方 MCP 元数据仅用于诊断', () => {
-  it('识别已解包参数的 MCP 元数据关系，不复制任何原值', () => {
+describe('Официальные метаданные MCP используются только для диагностики', () => {
+  it('Распознаётся отношение метаданных MCP с распакованными параметрами без копирования исходных значений', () => {
     const value = request()
     delete value.toolCall.name
     value.toolCall.rawInput = { arguments: { secret: 'SECRET_INPUT' } }
@@ -95,7 +95,7 @@ describe('官方 MCP 元数据仅用于诊断', () => {
     expect(JSON.stringify(diagnostic)).not.toContain('SECRET_')
   })
 
-  it('任意其他 metadata 形状不能伪造目录匹配', () => {
+  it('Любая другая форма metadata не может подделать совпадение с каталогом', () => {
     for (const mcp of [null, [], 'SECRET_META', { server: 'other', tool: 'other' }]) {
       const value = request()
       value.toolCall._meta = { mcp }

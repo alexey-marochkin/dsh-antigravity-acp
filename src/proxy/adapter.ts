@@ -1,14 +1,20 @@
 /**
- * 代理模式的 LlmAdapter：provider 路由 `antigravity-proxy`。
+ * LlmAdapter режима прокси: маршрут provider `antigravity-proxy`.
  *
- * 与 ACP 模式（`antigravity-acp`）互斥注册：模式仲裁器（mode-arbiter）保证
- * 同一时刻只有一个路由在册。本 adapter 不 spawn 任何官方进程：
- * - 凭据来自 {@link ProxyCredentialSource}（CLI 导入 / loopback 登录 / 换发）；
- * - 请求经 {@link ProxyTransport} 的字面 agy 线形态直连 Cloud Code Assist；
- * - 模型目录 = core 审计快照 ∩ `fetchAvailableModels` 实况（30s TTL，失败仅保留同账户已观测目录）。
+ * Регистрируется взаимоисключающе с режимом ACP (`antigravity-acp`): арбитр
+ * режима (mode-arbiter) гарантирует, что в реестре одновременно только один
+ * маршрут. Этот adapter не запускает никаких официальных процессов:
+ * - учётные данные приходят из {@link ProxyCredentialSource} (импорт из CLI /
+ *   loopback-вход / перевыпуск);
+ * - запросы идут через буквальную agy-форму {@link ProxyTransport} напрямую в
+ *   Cloud Code Assist;
+ * - каталог моделей = аудиторский снимок core ∩ фактические данные
+ *   `fetchAvailableModels` (TTL 30 с; при сбое сохраняется только уже
+ *   наблюдённый каталог того же аккаунта).
  *
- * 单账户语义：429 不做多账户轮转，直接报 `RATE_LIMIT` 让宿主重试策略处理；
- * 401/403 在未出块前换发一次凭据重试一次。
+ * Семантика одного аккаунта: при 429 нет ротации аккаунтов, сразу отдаётся
+ * `RATE_LIMIT`, и стратегию повтора решает хост; при 401/403 до выдачи блоков
+ * выполняется один перевыпуск учётных данных и один повтор.
  */
 import { getAgyNativeModel, getPublicModelDefinitions } from '@cortexkit/antigravity-auth-core'
 import { createHash, randomUUID } from 'node:crypto'
@@ -69,11 +75,11 @@ const MODEL_CATALOG_TTL_MS = 30_000
 const MAX_NETWORK_RETRIES = 3
 
 export interface ProxyCredentialSource {
-  /** 取一份可用凭据；`forceRefresh` 表示先换发再返回。无登录态返回 undefined。 */
+  /** Берёт рабочие учётные данные; `forceRefresh` означает «сначала перевыпустить, потом вернуть». Без состояния входа возвращает undefined. */
   credential(signal?: AbortSignal, options?: { forceRefresh?: boolean }): Promise<ProxyCredential | undefined>
 }
 
-/** 设置页读取当前代理路由的目录，手动刷新绕过目录缓存。 */
+/** Страница настроек читает каталог текущего маршрута прокси; ручное обновление обходит кэш каталога. */
 export interface ProxyModelCatalog {
   models(force: boolean): Promise<readonly (LlmModelInfo & ModelCapacity)[]>
 }
@@ -82,7 +88,7 @@ export interface ProxyAdapterOptions {
   credential: ProxyCredentialSource
   transport?: ProxyTransport
   responseHeaderTimeoutMs?: number
-  /** 宿主附件服务的惰性读取面；缺席时图片输入报 UNSUPPORTED_MODALITY，文本能力不受影响。 */
+  /** Ленивая читающая сторона сервиса вложений хоста; без него ввод изображений даёт UNSUPPORTED_MODALITY, текстовая возможность не страдает. */
   attachments?: () => ProxyAttachmentReader | undefined
   readSettings?: () => Pick<AntigravityHostConfig, 'modelOverrides'>
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
@@ -123,8 +129,8 @@ export class AntigravityProxyAdapter extends LlmAdapter {
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
-    if (provider !== PROXY_PROVIDER_ID) throw new LlmError('未知的代理模式路由', 'NO_ADAPTER')
-    return { id: PROXY_PROVIDER_ID, name: 'Antigravity（代理模式）' }
+    if (provider !== PROXY_PROVIDER_ID) throw new LlmError('Неизвестный маршрут режима прокси', 'NO_ADAPTER')
+    return { id: PROXY_PROVIDER_ID, name: 'Antigravity (режим прокси)' }
   }
 
   override providerRetryPolicy(_provider: string): ResolvedRetryPolicy | undefined {
@@ -136,7 +142,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
     }, PROXY_PROVIDER_ID)
   }
 
-  /** 凭据或模式变化后丢弃账户绑定的目录缓存。 */
+  /** После смены учётных данных или режима сбрасывает кэш каталога, привязанный к аккаунту. */
   invalidateModelCatalog(): void {
     this.catalogRevision += 1
     this.catalogKey = undefined
@@ -155,7 +161,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
     } catch (error) {
       if (error instanceof LlmError && (error.code === 'AUTH' || error.code === 'CANCELLED')) throw error
       if (this.catalogLastGood === undefined || this.catalogLastGood.key !== lookupKey) throw error
-      this.options.log?.warn('antigravity-proxy: 模型目录刷新失败，保留该账户已观测目录', error)
+      this.options.log?.warn('antigravity-proxy: не удалось обновить каталог моделей, сохраняем уже наблюдённый каталог этого аккаунта', error)
       catalog = this.catalogLastGood
     }
     return this.pinnedTextModelInfos(generation, catalog).filter(model => modelVisible(generation.settings, model.id))
@@ -202,19 +208,19 @@ export class AntigravityProxyAdapter extends LlmAdapter {
   }
 
   private async readCredential(signal?: AbortSignal, forceRefresh = false): Promise<ProxyCredential | undefined> {
-    if (signal?.aborted) throw llmError('代理模式请求已取消', 'CANCELLED')
+    if (signal?.aborted) throw llmError('Запрос режима прокси отменён', 'CANCELLED')
     let onAbort: (() => void) | undefined
     try {
       const operation = this.options.credential.credential(signal, forceRefresh ? { forceRefresh: true } : undefined)
       const credential = signal === undefined ? await operation : await Promise.race([operation, new Promise<never>((_, reject) => {
-        onAbort = () => reject(llmError('代理模式请求已取消', 'CANCELLED'))
+        onAbort = () => reject(llmError('Запрос режима прокси отменён', 'CANCELLED'))
         if (signal.aborted) onAbort()
         else signal.addEventListener('abort', onAbort, { once: true })
       })])
-      if (signal?.aborted) throw llmError('代理模式请求已取消', 'CANCELLED')
+      if (signal?.aborted) throw llmError('Запрос режима прокси отменён', 'CANCELLED')
       return credential
     } catch (error) {
-      if (signal?.aborted) throw llmError('代理模式请求已取消', 'CANCELLED')
+      if (signal?.aborted) throw llmError('Запрос режима прокси отменён', 'CANCELLED')
       throw toLlmError(error)
     } finally { if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort) }
   }
@@ -228,25 +234,25 @@ export class AntigravityProxyAdapter extends LlmAdapter {
       ...(normalized === undefined ? {} : { effort: normalized }),
       route: tier => {
         if (generation.catalog === undefined) return resolveProxyWireModel(model, tier)
-        if (observed === undefined) throw new LlmError('当前账户的模型目录未提供此模型', 'MODEL_UNSUPPORTED')
+        if (observed === undefined) throw new LlmError('Каталог моделей текущего аккаунта не содержит эту модель', 'MODEL_UNSUPPORTED')
         if (tier !== undefined && observed.efforts.includes(tier)) return resolveProxyWireModel(model, tier)
         if (normalized !== undefined && modelReasoningEfforts(model) !== undefined) {
-          throw new LlmError('当前账户的模型目录未提供所选思考档位', 'UNSUPPORTED_REASONING_EFFORT')
+          throw new LlmError('Каталог моделей текущего аккаунта не содержит выбранный уровень рассуждений', 'UNSUPPORTED_REASONING_EFFORT')
         }
         return observed.defaultWire
       },
     })
-    if (wire.length === 0 || wire.length > 256 || containsControl(wire)) throw llmError('代理模式模型映射无效', 'INVALID_MODEL')
-    if (Object.values(this.definitions).some(definition => definition.modalities.output.includes('image') && resolveProxyWireModel(definition.id) === wire)) throw llmError('代理模式文本路由不接受图片生成模型映射', 'INVALID_MODEL')
+    if (wire.length === 0 || wire.length > 256 || containsControl(wire)) throw llmError('Недопустимое сопоставление модели в режиме прокси', 'INVALID_MODEL')
+    if (Object.values(this.definitions).some(definition => definition.modalities.output.includes('image') && resolveProxyWireModel(definition.id) === wire)) throw llmError('Текстовый маршрут режима прокси не принимает сопоставление с моделью генерации изображений', 'INVALID_MODEL')
     return wire
   }
 
   private resolveModelInGeneration(provider: string, model: string, generation: ProxyGeneration): LlmResolvedModelInfo {
     this.providerInfo(provider)
-    if (typeof model !== 'string' || model.trim().length === 0 || model.length > 256) throw llmError('代理模式模型 id 无效', 'INVALID_MODEL')
+    if (typeof model !== 'string' || model.trim().length === 0 || model.length > 256) throw llmError('Недопустимый id модели в режиме прокси', 'INVALID_MODEL')
     if (isLiveGeminiFamily(model)) return this.resolveLiveGemini(model, generation)
     const definition = this.definitions[model]
-    if (definition === undefined || definition.modalities.output.includes('image')) throw llmError('该模型不在代理模式审计文本快照内', 'INVALID_MODEL')
+    if (definition === undefined || definition.modalities.output.includes('image')) throw llmError('Эта модель отсутствует в аудиторском текстовом снимке режима прокси', 'INVALID_MODEL')
     const setting = modelSettingFor(generation.settings, model)
     const wireModel = this.wireModel(model, undefined, generation)
     const native = getAgyNativeModel(wireModel)
@@ -338,18 +344,18 @@ export class AntigravityProxyAdapter extends LlmAdapter {
   }
 
   private async *streamInGeneration(options: AdapterRequestOptions, generation: ProxyGeneration): AsyncIterable<StreamChunk> {
-    if (options.provider !== PROXY_PROVIDER_ID) throw new LlmError('代理模式 adapter 收到未知路由', 'NO_ADAPTER')
+    if (options.provider !== PROXY_PROVIDER_ID) throw new LlmError('Adapter режима прокси получил неизвестный маршрут', 'NO_ADAPTER')
     const signal = options.signal
     const requested = this.definitions[options.model]
     if (!isLiveGeminiFamily(options.model) && (requested === undefined || requested.modalities.output.includes('image'))) {
-      throw llmError('该模型不在代理模式审计文本快照内', 'INVALID_MODEL')
+      throw llmError('Эта модель отсутствует в аудиторском текстовом снимке режима прокси', 'INVALID_MODEL')
     }
     if (signal?.aborted) { yield finishChunk('aborted', 'CANCELLED'); return }
     const wireModel = this.wireModel(options.model, options.reasoningEffort, generation)
     const routedDefinition = modelSettingFor(generation.settings, options.model).target === undefined ? requested : this.definitionForWireModel(wireModel)
     const acceptsImage = this.acceptsImage(wireModel, generation, routedDefinition?.modalities.input.includes('image') === true)
     if (!acceptsImage && options.messages.some(message => message.content.some(block => block.type === 'image' && !block.offloaded))) {
-      throw llmError('所选代理模型或档位不支持图片输入，请切换到支持图片的档位或移除图片', 'UNSUPPORTED_MODALITY')
+      throw llmError('Выбранная модель прокси или уровень не поддерживают ввод изображений; переключитесь на уровень с поддержкой изображений или уберите изображения', 'UNSUPPORTED_MODALITY')
     }
     const attachments = acceptsImage ? generation.attachments : undefined
     const hasEmitted = { value: false }
@@ -359,29 +365,30 @@ export class AntigravityProxyAdapter extends LlmAdapter {
     for (;;) {
       const credential = await this.readCredential(signal, refreshNext)
       refreshNext = false
-      if (credential === undefined) throw new LlmError('代理模式需要登录：请在设置页连接代理账户', 'AUTH')
+      if (credential === undefined) throw new LlmError('Режим прокси требует входа: подключите аккаунт прокси на странице настроек', 'AUTH')
       if (generation.catalog !== undefined && credentialCatalogKey(credential) !== generation.catalog.key) {
-        throw llmError('代理模式账户已切换，请重新选择模型', 'CANCELLED')
+        throw llmError('Аккаунт режима прокси сменился; выберите модель заново', 'CANCELLED')
       }
       let payload: Awaited<ReturnType<typeof buildProxyGeneratePayload>>
       try {
         payload = await buildProxyGeneratePayload(options, credential, this.sessions, Date.now(), attachments, signal, wireModel)
       } catch (error) {
-        if (signal?.aborted) throw llmError('代理模式请求已取消', 'CANCELLED')
-        // 图片准入与校验失败在 image.ts / payload.ts 里已经一律是 LlmError，这里
-        // 直接透传；非 LlmError 是构包期间的其它异常，不能伪装成附件问题。
+        if (signal?.aborted) throw llmError('Запрос режима прокси отменён', 'CANCELLED')
+        // Сбои допуска и проверки изображений в image.ts / payload.ts уже всегда
+        // LlmError, здесь передаём как есть; не-LlmError — прочие исключения
+        // сборки запроса, их нельзя выдавать за проблему вложений.
         if (error instanceof LlmError) throw error
         throw llmError(
-          `代理模式请求构造失败：${redactSensitiveText(error instanceof Error ? error.message : String(error))}`,
+          `Не удалось построить запрос режима прокси: ${redactSensitiveText(error instanceof Error ? error.message : String(error))}`,
           'AGY_PAYLOAD_BUILD',
           { cause: error },
         )
       }
-      // 内联图片超预算：按「最旧优先」协商 offload，宿主卸载后重试本回合。
+      // Inline-изображения превысили бюджет: согласуем offload по принципу «сначала самое старое»; после выгрузки хостом раунд повторяется.
       const offload = requiredProxyImageOffload(options.messages, payload.sentImageBytes)
       if (offload > 0) {
         throw new LlmError(
-          `代理模式图片超出内联预算；请 offload 最旧的 ${String(offload)} 张保留图片后重试`,
+          `Изображения режима прокси превысили inline-бюджет; выгрузите ${String(offload)} самых старых сохраняемых изображений и повторите`,
           IMAGE_OFFLOAD_REQUIRED_CODE,
           { offloadImages: offload } as Record<string, unknown>,
         )
@@ -395,7 +402,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
         requestType: payload.requestType,
       })
       if (new TextEncoder().encode(serialized).byteLength > 16 * 1024 * 1024) {
-        throw llmError('代理模式请求超出传输字节上限', 'REQUEST_LIMIT')
+        throw llmError('Запрос режима прокси превысил лимит байтов транспорта', 'REQUEST_LIMIT')
       }
       let response: Response
       try {
@@ -417,8 +424,10 @@ export class AntigravityProxyAdapter extends LlmAdapter {
       const statusError = proxyStatusError(response.status)
       if (statusError !== undefined) {
         if (statusError.code === 'authentication' || statusError.code === 'forbidden') {
-          // 先分辨「账号被上游停用」：换发登录态与重试都救不回来，第一次与刷新后的
-          // 第二次 403 都要认（magpie 记录这条形态也会出现在流内 error 事件里）。
+          // Сначала распознаём «аккаунт отключён вышестоящим API»: ни перевыпуск
+          // состояния входа, ни повтор не помогут, поэтому нужно ловить и первый,
+          // и второй 403 после обновления (magpie фиксирует, что эта форма
+          // приходит и error-событием внутри потока).
           const suspended = await suspendedAccountError(response, signal)
           if (suspended !== undefined) throw suspended
           if (!refreshed && !hasEmitted.value && !signal?.aborted) {
@@ -429,7 +438,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
           }
         }
         if (statusError.code === 'rate-limited' && !hasEmitted.value) {
-          // 只有上游原话说配额/容量耗尽才报额度耗尽；别的 429 就是限流本身。
+          // Признак исчерпания квоты — только слова вышестоящего API о квоте/ёмкости; прочие 429 — само ограничение частоты.
           const body = await readProxyText(response, { signal }).catch(() => '')
           await cancelResponse(response)
           const lowered = body.toLowerCase()
@@ -437,8 +446,8 @@ export class AntigravityProxyAdapter extends LlmAdapter {
           const detail = redactSensitiveText(body.trim().slice(0, 200))
           throw new LlmError(
             !exhausted
-              ? `代理模式请求被上游拒绝（429）${detail.length > 0 ? `：${detail}` : ''}；可稍后重试或切换回 ACP 模式`
-              : '代理模式账户被上游限流（429 Resource has been exhausted，配额或容量已耗尽）；稍后重试或切换回 ACP 模式',
+              ? `Запрос режима прокси отклонён вышестоящим API (429)${detail.length > 0 ? `: ${detail}` : ''}; повторите позже или переключитесь обратно на режим ACP`
+              : 'Аккаунт режима прокси ограничен вышестоящим API (429 Resource has been exhausted, квота или ёмкость исчерпаны); повторите позже или переключитесь обратно на режим ACP',
             'RATE_LIMIT',
             { status: response.status },
           )
@@ -450,7 +459,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
           continue
         }
         if (response.status === 400 && await responseReportsContextWindowExceeded(response, signal)) {
-          throw new LlmError('上下文超出代理模式模型容量', CONTEXT_WINDOW_EXCEEDED_CODE, { status: response.status })
+          throw new LlmError('Контекст превысил ёмкость модели режима прокси', CONTEXT_WINDOW_EXCEEDED_CODE, { status: response.status })
         }
         await cancelResponse(response)
         throw toLlmError(statusError)
@@ -495,15 +504,15 @@ export class AntigravityProxyAdapter extends LlmAdapter {
       try {
         event = parseProxyProviderEvent(sse.data)
       } catch (error) {
-        if (hasEmitted.value) throw new LlmError('代理模式响应流在中途截断', 'TRANSPORT', { cause: error })
+        if (hasEmitted.value) throw new LlmError('Поток ответа режима прокси оборвался посередине', 'TRANSPORT', { cause: error })
         throw error
       }
       if (event.error !== undefined) {
         eventError = event.error
         if (event.error.status === 401 || isAuthenticationCode(event.error.code)) {
-          throw new ProxyTransportError('authentication', '代理模式凭据被上游拒绝', { status: event.error.status ?? 401 })
+          throw new ProxyTransportError('authentication', 'Учётные данные режима прокси отклонены вышестоящим API', { status: event.error.status ?? 401 })
         }
-        if (event.error.status === 403 || event.error.code?.toUpperCase() === 'PERMISSION_DENIED') throw new ProxyTransportError('forbidden', '代理模式账户被上游拒绝', { status: 403 })
+        if (event.error.status === 403 || event.error.code?.toUpperCase() === 'PERMISSION_DENIED') throw new ProxyTransportError('forbidden', 'Аккаунт режима прокси отклонён вышестоящим API', { status: 403 })
         break
       }
       if (event.usage !== undefined) usage = event.usage
@@ -539,14 +548,15 @@ export class AntigravityProxyAdapter extends LlmAdapter {
       try {
         yield endBlock(current)
       } catch (error) {
-        // 上游已经给出错误事件（429 / SAFETY / 上下文超限）或本轮被取消时，半截
-        // 工具调用参数不该把真实原因盖成 PROTOCOL_DRIFT。
+        // Если вышестоящий API уже прислал error-событие (429 / SAFETY / превышение
+        // контекста) или раунд отменён, обрезанные параметры вызова инструмента не
+        // должны подменять настоящую причину на PROTOCOL_DRIFT.
         if (eventError === undefined && !options.signal?.aborted) throw error
       }
     }
     if (usage !== undefined) yield { type: 'usage', usage }
     if (eventError !== undefined) {
-      // 停用也会以流内 error 事件出现（magpie 记录过这条形态）：先认它，再谈别的。
+      // Отключение тоже приходит error-событием внутри потока (magpie фиксировал эту форму): сначала распознаём его, потом остальное.
       const suspended = suspendedErrorFor(eventError.message ?? '', eventError.status)
       if (suspended !== undefined) throw suspended
       yield finishChunk(
@@ -559,7 +569,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
     if (options.signal?.aborted) { yield finishChunk('aborted', 'CANCELLED'); return false }
     if (mapFinishReason(finish) === 'error') { yield finishChunk('error', finish ?? 'UPSTREAM'); return false }
     if (states.length === 0) { yield finishChunk('error', 'EMPTY_RESPONSE'); return false }
-    if (finish === undefined && !sawDone) throw new LlmError('代理模式响应流在完成标记之前结束', 'TRANSPORT')
+    if (finish === undefined && !sawDone) throw new LlmError('Поток ответа режима прокси завершился до маркера завершения', 'TRANSPORT')
     const replayBlocks: ProxyReplayBlock[] = states.map((state) => ({ kind: state.kind, ...(state.signature === undefined ? {} : { signature: state.signature }) }))
     const reason = mapFinishReason(finish)
     yield finishChunk(reason === 'stop' && states.some(state => state.kind === 'tool-call') ? 'tool-calls' : reason, finish ?? 'STOP', undefined,
@@ -581,11 +591,11 @@ export class AntigravityProxyAdapter extends LlmAdapter {
   private async readLiveCatalog(signal?: AbortSignal, force = false, revision = this.catalogRevision, onCredentialKey?: (key: string) => void): Promise<CatalogSnapshot> {
     const credential = await this.readCredential(signal, force)
     this.assertCatalogCurrent(revision, signal)
-    if (credential === undefined) throw new LlmError('代理模式需要登录后才能读取模型目录', 'AUTH')
+    if (credential === undefined) throw new LlmError('Чтобы прочитать каталог моделей, режим прокси требует входа', 'AUTH')
     const key = credentialCatalogKey(credential)
     onCredentialKey?.(key)
     if (!force && this.catalogKey === key && Date.now() < this.catalogExpiresAt) {
-      if (this.catalogFailureCode !== undefined) throw llmError('代理模式模型目录仍不可用', this.catalogFailureCode)
+      if (this.catalogFailureCode !== undefined) throw llmError('Каталог моделей режима прокси всё ещё недоступен', this.catalogFailureCode)
       if (this.catalogLastGood?.key === key) return this.catalogLastGood
     }
     const body = credential.projectId ? { project: credential.projectId } : {}
@@ -616,7 +626,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
       } catch (error) {
         this.assertCatalogCurrent(revision, signal)
         if (error instanceof LlmError && error.code === 'CANCELLED') throw error
-        // 保留原始 403 作为权威失败。
+        // Исходный 403 сохраняется как авторитетная причина сбоя.
       }
     }
     const statusError = proxyStatusError(response.status)
@@ -640,7 +650,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
       })) as unknown
     } catch (error) {
       const failure = error instanceof ProxyTransportError && error.code === 'response-too-large'
-        ? llmError(`读取代理模式模型目录失败：${error.message}`, 'REQUEST_LIMIT', { cause: error })
+        ? llmError(`Не удалось прочитать каталог моделей режима прокси: ${error.message}`, 'REQUEST_LIMIT', { cause: error })
         : toLlmError(error)
       this.rememberCatalogFailure(key, failure, revision)
       throw failure
@@ -649,7 +659,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
     try {
       data = parseLiveProxyCatalog(value, this.definitions)
     } catch (error) {
-      const failure = error instanceof LlmError ? error : llmError('代理模式模型目录不符合预期结构', 'PROTOCOL_DRIFT')
+      const failure = error instanceof LlmError ? error : llmError('Каталог моделей режима прокси имеет неожиданную структуру', 'PROTOCOL_DRIFT')
       this.rememberCatalogFailure(key, failure, revision)
       throw failure
     }
@@ -662,7 +672,7 @@ export class AntigravityProxyAdapter extends LlmAdapter {
   }
 
   private assertCatalogCurrent(revision: number, signal?: AbortSignal): void {
-    if (revision !== this.catalogRevision || signal?.aborted) throw llmError('代理模式模型目录请求已失效或取消', 'CANCELLED')
+    if (revision !== this.catalogRevision || signal?.aborted) throw llmError('Запрос каталога моделей режима прокси устарел или отменён', 'CANCELLED')
   }
 
   private rememberCatalogFailure(key: string, failure: LlmError, revision: number): void {
@@ -710,13 +720,13 @@ function credentialCatalogKey(credential: ProxyCredential): string {
 }
 
 function selectLiveGeminiWire(observed: LiveProxyModel | undefined, setting: ModelSetting, effort: string | undefined): string {
-  if (observed?.liveGemini === undefined) throw new LlmError('当前账户的模型目录未提供此模型', 'MODEL_UNSUPPORTED')
+  if (observed?.liveGemini === undefined) throw new LlmError('Каталог моделей текущего аккаунта не содержит эту модель', 'MODEL_UNSUPPORTED')
   if (setting.target !== undefined) return setting.target
   const { variants } = observed.liveGemini
   if (effort === undefined) return (setting.effort === undefined ? undefined : variants.get(setting.effort)) ?? observed.defaultWire
   const requested = effort.toLowerCase() === 'xhigh' ? 'xhigh' : normalizeReasoningEffort(effort)
   const wire = requested === undefined ? undefined : variants.get(requested)
-  if (wire === undefined) throw new LlmError('当前账户的模型目录未提供所选思考档位', 'UNSUPPORTED_REASONING_EFFORT')
+  if (wire === undefined) throw new LlmError('Каталог моделей текущего аккаунта не содержит выбранный уровень рассуждений', 'UNSUPPORTED_REASONING_EFFORT')
   return wire
 }
 
@@ -754,17 +764,17 @@ function sameBlock(state: BlockState, part: ProxyProviderPart): boolean {
   if (state.kind !== part.kind) return false
   if (part.kind !== 'tool-call') return true
   if (part.id !== undefined) return part.id === String(state.id)
-  // Gemini 的并行调用可省略 id，每个完整参数对象都对应独立的调用。
+  // Параллельные вызовы Gemini могут не указывать id; каждый полный объект параметров соответствует отдельному вызову.
   return state.argumentsComplete !== true
 }
 
 function assembleFunctionName(current: string | undefined, fragment: string): string {
-  if (fragment.length === 0 || fragment.length > 256 || containsControl(fragment)) throw llmError('代理模式工具调用名无效', 'PROTOCOL_DRIFT')
+  if (fragment.length === 0 || fragment.length > 256 || containsControl(fragment)) throw llmError('Недопустимое имя вызова инструмента в режиме прокси', 'PROTOCOL_DRIFT')
   if (current === undefined || current.length === 0) return fragment
   if (fragment === current) return current
   if (fragment.startsWith(current)) return fragment
   const combined = `${current}${fragment}`
-  if (combined.length > 256) throw llmError('代理模式工具调用名超出上限', 'PROTOCOL_DRIFT')
+  if (combined.length > 256) throw llmError('Имя вызова инструмента в режиме прокси превысило лимит', 'PROTOCOL_DRIFT')
   return combined
 }
 
@@ -775,19 +785,19 @@ function endBlock(state: BlockState): StreamChunk {
     const parsed: unknown = JSON.parse(state.text || '{}')
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not an object')
   } catch {
-    throw llmError('代理模式工具调用参数不是完整 JSON', 'PROTOCOL_DRIFT')
+    throw llmError('Параметры вызова инструмента в режиме прокси — не полный JSON', 'PROTOCOL_DRIFT')
   }
   if (state.name === undefined || !/^[A-Za-z_][A-Za-z0-9_.:-]{0,255}$/u.test(state.name)) {
-    throw llmError('代理模式工具调用名缺失或无效', 'PROTOCOL_DRIFT')
+    throw llmError('Имя вызова инструмента в режиме прокси отсутствует или недопустимо', 'PROTOCOL_DRIFT')
   }
   return { type: 'block-end', index: state.index, block: { type: 'tool-call', id: state.id, name: state.name, arguments: state.text || '{}' } }
 }
 
 function finishChunk(kind: FinishReason['kind'], code: string, status?: number, replayState?: ReplayEnvelope): StreamChunk {
   const reason: FinishReason = kind === 'aborted'
-    ? { kind: 'aborted', failure: { code, message: '代理模式请求已取消' } }
+    ? { kind: 'aborted', failure: { code, message: 'Запрос режима прокси отменён' } }
     : kind === 'error'
-      ? { kind: 'error', failure: { code, message: '代理模式上游请求失败', ...(status === undefined ? {} : { status }) } }
+      ? { kind: 'error', failure: { code, message: 'Запрос к вышестоящему API в режиме прокси не удался', ...(status === undefined ? {} : { status }) } }
       : kind === 'max-tokens'
         ? { kind: 'max-tokens' }
         : kind === 'tool-calls'
@@ -831,10 +841,10 @@ function isRetryableNetworkError(error: unknown): boolean {
 }
 
 async function waitBackoff(attempt: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) throw llmError('代理模式请求已取消', 'CANCELLED')
+  if (signal?.aborted) throw llmError('Запрос режима прокси отменён', 'CANCELLED')
   const ms = Math.min(1000 * 2 ** (attempt - 1), 4000)
   await new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => { clearTimeout(timer); reject(llmError('代理模式请求已取消', 'CANCELLED')) }
+    const onAbort = (): void => { clearTimeout(timer); reject(llmError('Запрос режима прокси отменён', 'CANCELLED')) }
     const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
     signal?.addEventListener('abort', onAbort, { once: true })
   })
@@ -859,33 +869,33 @@ async function responseReportsContextWindowExceeded(response: Response, signal?:
     }
     return false
   } catch (error) {
-    if (signal?.aborted || error instanceof ProxyTransportError && error.code === 'cancelled') throw llmError('代理模式请求已取消', 'CANCELLED')
+    if (signal?.aborted || error instanceof ProxyTransportError && error.code === 'cancelled') throw llmError('Запрос режима прокси отменён', 'CANCELLED')
     return false
   }
 }
 
-/** 会进入 systemInstruction 的消息角色：payload 把它们与 options.system 并成一条指令。 */
-/** 上游对「账号被停用」的回答（magpie 记录的 Google 原话）：
+/** Роли сообщений, попадающие в systemInstruction: payload объединяет их с options.system в одну инструкцию. */
+/** Ответ вышестоящего API на «аккаунт отключён» (формулировка Google, зафиксированная magpie):
  * 403 `This service has been disabled in this account for violation of Terms of
- * Service. Please submit an appeal …`。导出以便单测。
+ * Service. Please submit an appeal …`. Экспортируется для юнит-тестов.
  */
 export function isAccountSuspended(body: string): boolean {
   const text = body.toLowerCase()
   return text.includes('violation of terms of service') || text.includes('has been disabled in this account')
 }
 
-/** 命中「服务因违反条款被停用」时给出专门错误；否则 undefined。 */
+/** При совпадении «сервис отключён за нарушение условий» выдаёт отдельную ошибку; иначе undefined. */
 function suspendedErrorFor(body: string, status?: number): LlmError | undefined {
   if (!isAccountSuspended(body)) return undefined
   return llmError(
-    '代理模式账户已被上游停用：Antigravity 报告该账号违反了服务条款（violation of Terms of Service）。' +
-      '换发登录态或重试都无法恢复，请在 Google 账号侧申诉后再连接；期间可切回 ACP 模式',
+    'Аккаунт режима прокси отключён вышестоящим API: Antigravity сообщает, что аккаунт нарушил условия обслуживания (violation of Terms of Service).' +
+      'Ни перевыпуск состояния входа, ни повтор не помогут: подайте апелляцию на стороне аккаунта Google и подключитесь снова; пока можно вернуться к режиму ACP',
     'AGY_ACCOUNT_SUSPENDED',
     { status },
   )
 }
 
-/** 读一次有界响应体，判断它是不是「账号被停用」。 */
+/** Один раз читает ограниченный ответ, чтобы понять, «аккаунт отключён» ли это. */
 async function suspendedAccountError(response: Response, signal?: AbortSignal): Promise<LlmError | undefined> {
   const body = await readProxyText(response, { signal }).catch(() => '')
   return suspendedErrorFor(body, response.status)

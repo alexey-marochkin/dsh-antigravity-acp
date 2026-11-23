@@ -35,7 +35,7 @@ vi.mock('../src/runtime/binary.js', async (original) => ({
   resolveInstallRoot: () => '/fake/install',
   ensureAgentBinary: external.download,
 }))
-// 代理解析保持真实实现：装载期对非法代理的容错本身是被测行为（见下方用例）。
+// Разбор прокси остаётся настоящим: устойчивость к некорректному прокси при загрузке сама по себе проверяется (см. случай ниже).
 vi.mock('../src/runtime/proxy-env.js', async (original) => ({
   ...await original<typeof import('../src/runtime/proxy-env.js')>(),
 }))
@@ -173,7 +173,7 @@ afterEach(async () => {
 })
 
 describe('apply wiring with real pool and SettingsControl', () => {
-  it('代理 OAuth 显式继承宿主环境代理，与原生请求使用同一解析规则', () => {
+  it('OAuth прокси явно наследует прокси окружения хоста и использует те же правила разбора, что и нативные запросы', () => {
     vi.stubEnv('https_proxy', 'http://ambient:7890')
     vi.stubEnv('HTTPS_PROXY', 'http://ambient:7890')
     vi.stubEnv('no_proxy', '*.internal')
@@ -188,7 +188,7 @@ describe('apply wiring with real pool and SettingsControl', () => {
     config.proxyUrl = ''
     expect(external.fetchRoutes[1]!()?.url).toBe('http://ambient:7890')
   })
-  it('代理模式的设置页目录读取与刷新仅走代理目录，切回 ACP 后恢复原目录', async () => {
+  it('В режиме прокси чтение и обновление каталога страницы настроек идут только через каталог прокси; после возврата к ACP восстанавливается прежний каталог', async () => {
     const instance = harness()
     const parsed = Config({ proxyMode: true })
     apply(instance.ctx, parsed)
@@ -207,29 +207,29 @@ describe('apply wiring with real pool and SettingsControl', () => {
     expect((await instance.control().models()).models[0]?.id).toBe('example')
   })
 
-  it('代理组件缺席时仍关闭 ACP 目录、登录与预热', async () => {
+  it('Без компонента прокси каталог, вход и прогрев ACP всё равно закрыты', async () => {
     const instance = harness()
     apply(instance.ctx, Config({ proxyMode: true, autoWarmup: false }))
     expect(await instance.control().models()).toMatchObject({ status: 'error', models: [] })
     expect(instance.control().account().generationMode).toEqual({ requested: 'proxy', active: 'proxy', proxyRouterReady: false })
-    expect(() => instance.control().account('login')).toThrow('ACP 连接与预热功能已停用')
-    expect(() => instance.control().account('warmup')).toThrow('ACP 连接与预热功能已停用')
+    expect(() => instance.control().account('login')).toThrow('подключение ACP и прогрев отключены')
+    expect(() => instance.control().account('warmup')).toThrow('подключение ACP и прогрев отключены')
     expect(external.workers[0]!.discoverModels).not.toHaveBeenCalled()
     expect(external.download).not.toHaveBeenCalled()
   })
 
-  it('代理组件上线与卸载自动切换路由和目录，并共享实时模型设置', async () => {
+  it('Появление и выгрузка компонента прокси автоматически переключают маршрут и каталог, а живые настройки моделей общие', async () => {
     const instance = harness()
-    const parsed = Config({ proxyMode: true, modelOverrides: { proxy: { name: '自定义' } } })
+    const parsed = Config({ proxyMode: true, modelOverrides: { proxy: { name: 'Своё' } } })
     apply(instance.ctx, parsed)
     const bus = instance.ctx.get('antigravityProxyMode') as ProxyModeBus
     const registration = (instance.ctx.llm.registerAdapter as Mock).mock.results[0]!.value as { replace: Mock }
     expect(registration.replace).toHaveBeenLastCalledWith([])
-    instance.ctx.provide('antigravityProxyCatalog', { models: async () => [{ id: 'proxy', name: '自定义' }] })
+    instance.ctx.provide('antigravityProxyCatalog', { models: async () => [{ id: 'proxy', name: 'Своё' }] })
     bus.setRouterReady(true)
     expect(registration.replace).toHaveBeenLastCalledWith([])
     expect(instance.control().account().generationMode?.active).toBe('proxy')
-    expect(bus.modelSettings?.().modelOverrides?.proxy?.name).toBe('自定义')
+    expect(bus.modelSettings?.().modelOverrides?.proxy?.name).toBe('Своё')
     expect((await instance.control().models()).models[0]?.id).toBe('proxy')
     bus.setRouterReady(false)
     expect(registration.replace).toHaveBeenLastCalledWith([])
@@ -317,19 +317,19 @@ describe('apply wiring with real pool and SettingsControl', () => {
     expect(external.fetchClose).toHaveBeenCalledTimes(2)
     expect(instance.unregister).toHaveBeenCalledTimes(1)
     expect(external.events.indexOf('fetch-close')).toBeGreaterThan(external.events.indexOf('worker-1'))
-    expect(() => instance.control().account()).toThrow('已卸载')
+    expect(() => instance.control().account()).toThrow('Служба настроек выгружена')
   })
 
   it('keeps the plugin loadable when the saved proxy is invalid, so the card can fix it', () => {
     const instance = harness()
-    // 非法代理不能让 apply 抛穿：一旦装载失败，本插件贡献的设置卡片也跟着消失，
-    // 用户只剩手改宿主配置文件这一条路。
+    // Некорректный прокси не должен ронять apply: при сбое загрузки пропадёт и карточка настроек, которую даёт этот плагин,
+    // и пользователю останется только править конфигурацию хоста вручную.
     expect(() => apply(instance.ctx, { proxyUrl: 'ftp://127.0.0.1:21' })).not.toThrow()
     expect(instance.registered()).toBeInstanceOf(PooledAcpAdapter)
     expect(instance.control().account().state).toBe('idle')
     const warned = (instance.ctx.logger as unknown as { warn: Mock }).warn.mock.calls.map(([message]) => String(message))
-    expect(warned.some((message) => message.includes('代理配置无效'))).toBe(true)
-    // 告警只报原因，不回显地址里的认证信息。
+    expect(warned.some((message) => message.includes('некорректная конфигурация прокси'))).toBe(true)
+    // Предупреждение сообщает только причину и не показывает данные аутентификации из адреса.
     expect(warned.join('\n')).not.toContain('ftp://127.0.0.1:21')
   })
 })

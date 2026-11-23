@@ -1,4 +1,4 @@
-/** Host 私有代理账户：CLI 导入、OAuth、项目连接与可取消的串行提交。 */
+/** Приватный для Host аккаунт прокси: импорт из CLI, OAuth, подключение проекта и отменяемая последовательная запись. */
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
@@ -34,9 +34,9 @@ export interface ProxyAccountServiceOptions {
   now?: () => number
   store?: ProxyAccountStore
   oauthFlow?: ProxyOAuthFlow
-  /** 隔离测试可替换监听与期限，仍运行实际 OAuth 流程。 */
+  /** Изолированные тесты подменяют слушатель и таймауты, но выполняют реальный OAuth-поток. */
   oauthOptions?: Pick<ProxyOAuthFlowOptions, 'listenerFactory' | 'ttlMs'>
-  /** 共享生成请求的代理感知 agy 线传输。 */
+  /** Линейный транспорт agy, осведомлённый о прокси, для общих запросов генерации. */
   projectTransport?: ProxyTransport
 }
 
@@ -54,7 +54,7 @@ export class ProxyAccountService implements ProxyCredentialSource {
   private publishedAccount = false
   private readonly listeners = new Set<() => void>()
   private writes: Promise<void> = Promise.resolve()
-  private lastStatus: ProxyAccountSnapshot = { phase: 'signed-out', message: '代理模式未登录', updatedAt: new Date().toISOString() }
+  private lastStatus: ProxyAccountSnapshot = { phase: 'signed-out', message: 'Режим прокси не авторизован', updatedAt: new Date().toISOString() }
 
   constructor(options: ProxyAccountServiceOptions) {
     this.options = options
@@ -65,15 +65,15 @@ export class ProxyAccountService implements ProxyCredentialSource {
       fetchImpl: options.fetchImpl ?? globalThis.fetch,
       commit: async (token, signal) => {
         const generation = this.generation
-        this.setStatus({ phase: 'pending-login', connectionStage: 'finishing', message: 'Google 授权已完成，正在检测项目并保存登录态…' })
+        this.setStatus({ phase: 'pending-login', connectionStage: 'finishing', message: 'Авторизация Google завершена: проверяем проект и сохраняем состояние входа…' })
         let projectId: string
         try { projectId = await resolveProxyProject(token.accessToken, this.projectTransport, signal) } catch (error) {
           signal.throwIfAborted()
           const status = error instanceof LlmError ? error.failure?.status : undefined
           const detail = error instanceof LlmError && error.code === 'AGY_PROXY_PROJECT'
-            ? '上游未返回可用项目；请先确认该账户可使用官方 Antigravity，再重新连接'
-            : status ? `项目服务请求失败（HTTP ${status}），请重新连接` : '项目服务请求失败或超时，请检查网络后重新连接'
-          throw new ProxyOAuthError('project-detection-failed', `Google 授权已完成，但${detail}`)
+            ? 'Вышестоящий API не вернул доступный проект; убедитесь, что аккаунт может использовать официальный Antigravity, и подключитесь снова'
+            : status ? `Запрос к сервису проекта завершился ошибкой (HTTP ${status}); подключитесь снова` : 'Запрос к сервису проекта завершился ошибкой или по таймауту; проверьте сеть и подключитесь снова'
+          throw new ProxyOAuthError('project-detection-failed', `Авторизация Google завершена, но ${detail}`)
         }
         const credential: ProxyCredential = {
           accessToken: token.accessToken, refreshToken: token.refreshToken, expiresAt: token.expiresAt,
@@ -81,14 +81,14 @@ export class ProxyAccountService implements ProxyCredentialSource {
           updatedAt: new Date(this.now()).toISOString(),
         }
         try {
-          if (!await this.saveCredential(credential, generation, signal) || signal.aborted || generation !== this.generation) throw new ProxyOAuthError('cancelled', '代理模式登录已取消')
+          if (!await this.saveCredential(credential, generation, signal) || signal.aborted || generation !== this.generation) throw new ProxyOAuthError('cancelled', 'Вход в режим прокси отменён')
         } catch (error) {
           signal.throwIfAborted()
           if (error instanceof ProxyOAuthError) throw error
-          throw new ProxyOAuthError('credential-save-failed', 'Google 授权已完成，但本地登录态保存失败，请检查缓存目录权限后重新连接')
+          throw new ProxyOAuthError('credential-save-failed', 'Авторизация Google завершена, но сохранить состояние входа локально не удалось; проверьте права на каталог кэша и подключитесь снова')
         }
-        this.setStatus({ phase: 'signed-in', message: '代理模式登录完成', ...(token.email ? { email: token.email } : {}), source: 'login' })
-        // 每次显式 OAuth 都可能换成另一账户；普通 token 刷新才保持原代际。
+        this.setStatus({ phase: 'signed-in', message: 'Вход в режим прокси выполнен', ...(token.email ? { email: token.email } : {}), source: 'login' })
+        // Явный OAuth каждый раз может привести другой аккаунт; поколение сохраняет только обычное обновление token.
         this.publishedAccount = false
         this.publishAccount()
         return credential
@@ -96,7 +96,7 @@ export class ProxyAccountService implements ProxyCredentialSource {
     })
   }
 
-  /** 返回时 access 必须可用，且项目连接完成；失效 CLI 不阻止显式 OAuth。 */
+  /** К моменту возврата access должен быть рабочим, а проект подключён; нерабочий CLI не отменяет явный OAuth. */
   async ensureCredential(signal?: AbortSignal): Promise<ProxyCredential | undefined> {
     signal?.throwIfAborted()
     if (this.signedOut) return undefined
@@ -110,8 +110,9 @@ export class ProxyAccountService implements ProxyCredentialSource {
       const refreshed = await this.refresh(signal)
       if (refreshed) return this.prepareCredential(refreshed, generation, signal)
     }
-    // 只有没有既有代理账户时才允许导入 CLI。已有账户刷新失败不能静默改用
-    // CLI 中可能完全不同的另一账户；显式重登会继续走 OAuth。
+    // Импорт из CLI разрешён, только когда аккаунта прокси ещё нет. При сбое
+    // обновления существующего аккаунта нельзя молча брать другой аккаунт из
+    // CLI; явный повторный вход по-прежнему идёт через OAuth.
     const imported = current ? undefined : await importCliCredential(this.cliTokenPath(), this.now())
     if (imported && generation === this.generation) {
       let usable = imported
@@ -124,12 +125,12 @@ export class ProxyAccountService implements ProxyCredentialSource {
       }
       usable = { ...usable, projectId: await resolveProxyProject(usable.accessToken, this.projectTransport, signal) }
       if (!await this.saveCredential(usable, generation, signal) || generation !== this.generation || signal?.aborted) return undefined
-      this.setStatus({ phase: 'signed-in', message: '已导入官方 CLI 登录态', source: 'cli-import' })
+      this.setStatus({ phase: 'signed-in', message: 'Состояние входа официального CLI импортировано', source: 'cli-import' })
       this.publishedAccount = false
       this.publishAccount()
       return usable
     }
-    if (!current && generation === this.generation && this.lastStatus.phase !== 'pending-login') this.setStatus({ phase: 'signed-out', message: '代理模式未登录：请先在设置页连接代理账户' })
+    if (!current && generation === this.generation && this.lastStatus.phase !== 'pending-login') this.setStatus({ phase: 'signed-out', message: 'Режим прокси не авторизован: сначала подключите аккаунт прокси на странице настроек' })
     return undefined
   }
 
@@ -149,9 +150,10 @@ export class ProxyAccountService implements ProxyCredentialSource {
     const generation = this.generation
     const controller = new AbortController()
     this.refreshAbort = controller
-    // 共享换发只由内部生命周期中止（退出、切换账户、预算超时）。把调用者的
-    // signal 并进来会让「某一个请求被取消」把其他等待者一起判成未登录；各
-    // 调用者用 settleShared 单独表达自己的取消。
+    // Общий перевыпуск прерывает только внутренний жизненный цикл (выход,
+    // смена аккаунта, превышение бюджета). Подмешивание signal вызывающего
+    // приводило бы к тому, что отмена одного запроса объявляла бы остальных
+    // неавторизованными; свой отказ каждый выражает через settleShared.
     const refreshSignal = controller.signal
     const run = (async (): Promise<ProxyCredential | undefined> => {
       const current = this.store.peek() ?? await this.store.load()
@@ -162,22 +164,25 @@ export class ProxyAccountService implements ProxyCredentialSource {
         return await this.saveCredential(next, generation, refreshSignal) ? next : undefined
       } catch (error) {
         if (!refreshSignal.aborted) {
-          this.options.log?.warn('antigravity-proxy: 换发 access token 失败')
-          // 凭据还在但换发失败（网络/超时/上游拒绝）：把可读原因留在状态里，
-          // 不要只让请求侧报「需要登录」。
+          this.options.log?.warn('antigravity-proxy: не удалось перевыпустить access token')
+          // Учётные данные есть, но перевыпуск не удался (сеть/таймаут/отказ
+          // вышестоящего API): оставляем в статусе читаемую причину, чтобы
+          // сторона запроса не сообщала только «требуется вход».
           if (generation === this.generation && !this.signedOut) {
-            this.setStatus({ phase: 'signed-in', message: `登录态刷新失败：${toProxyAccountError(error).message}` })
+            this.setStatus({ phase: 'signed-in', message: `Не удалось обновить состояние входа: ${toProxyAccountError(error).message}` })
           }
         }
         return undefined
       }
     })()
     this.refreshing = run
-    // 先挂 catch：run 万一拒绝（例如状态订阅回调抛错），不能让 finally 链产生
-    // 无 handler 的 rejection（Node 默认会终止进程）。
+    // Сначала catch: если run отклонится (например, бросит колбэк подписки на
+    // статус), цепочка finally не должна дать rejection без handler (Node по
+    // умолчанию завершит процесс).
     void run.catch(() => undefined).finally(() => {
-      // 调用者可能因自身取消先返回；清理必须等共享操作真正结束，否则下一个
-      // 调用者会重复发起同一次换发。
+      // Вызывающий может вернуться раньше из-за своей отмены; очистка должна
+      // ждать фактического завершения общей операции, иначе следующий вызов
+      // повторит тот же перевыпуск.
       if (this.refreshing === run) this.refreshing = undefined
       if (this.refreshAbort === controller) this.refreshAbort = undefined
     })
@@ -186,36 +191,36 @@ export class ProxyAccountService implements ProxyCredentialSource {
 
   async login(signal?: AbortSignal): Promise<{ authorizationUrl?: string; message: string }> {
     signal?.throwIfAborted()
-    this.loginAbort?.abort(new ProxyOAuthError('cancelled', '代理模式登录已取消'))
+    this.loginAbort?.abort(new ProxyOAuthError('cancelled', 'Вход в режим прокси отменён'))
     const controller = new AbortController()
     this.loginAbort = controller
     const loginSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     this.signedOut = false
     const generation = this.generation
-    this.setStatus({ phase: 'pending-login', connectionStage: 'preparing', message: '正在检查现有登录态并连接项目…' })
+    this.setStatus({ phase: 'pending-login', connectionStage: 'preparing', message: 'Проверяем существующее состояние входа и подключаем проект…' })
     try {
       let existing: ProxyCredential | undefined
       try {
         existing = await this.ensureCredential(loginSignal)
       } catch (error) {
-        if (generation !== this.generation || loginSignal.aborted) return { message: '代理模式登录已取消' }
+        if (generation !== this.generation || loginSignal.aborted) return { message: 'Вход в режим прокси отменён' }
         const status = error instanceof LlmError ? error.failure?.status : undefined
         if (status !== 401 && status !== 403) {
           this.setStatus({ phase: 'login-failed', message: toProxyAccountError(error).message })
           throw error
         }
-        // 已导入的 access 被服务端拒绝，允许用户改用新的 OAuth 授权。
+        // Импортированный access отклонён сервером — пользователь может перейти на новую авторизацию OAuth.
       }
-      if (generation !== this.generation || loginSignal.aborted) return { message: '代理模式登录已取消' }
-      if (isProxyCredentialUsable(existing, this.now())) return { message: existing!.source === 'cli-import' ? '已导入官方 CLI 登录态，代理账户可用' : '代理账户已登录' }
+      if (generation !== this.generation || loginSignal.aborted) return { message: 'Вход в режим прокси отменён' }
+      if (isProxyCredentialUsable(existing, this.now())) return { message: existing!.source === 'cli-import' ? 'Состояние входа официального CLI импортировано, аккаунт прокси доступен' : 'Аккаунт прокси авторизован' }
       let started: Awaited<ReturnType<ProxyOAuthFlow['start']>>
       try { started = await this.oauth.start() } catch (error) {
         if (generation === this.generation && !loginSignal.aborted) this.setStatus({ phase: 'login-failed', message: toProxyAccountError(error).message })
         throw error
       }
-      if (generation !== this.generation) return { message: '代理模式登录已取消' }
-      this.setStatus({ phase: 'pending-login', connectionStage: 'authorizing', message: '等待浏览器完成 Google 授权…' })
-      return { authorizationUrl: started.authorizationUrl, message: '请在浏览器完成 Google 授权；完成后自动回到本插件' }
+      if (generation !== this.generation) return { message: 'Вход в режим прокси отменён' }
+      this.setStatus({ phase: 'pending-login', connectionStage: 'authorizing', message: 'Ожидаем завершения авторизации Google в браузере…' })
+      return { authorizationUrl: started.authorizationUrl, message: 'Завершите авторизацию Google в браузере; после этого вы автоматически вернётесь в плагин' }
     } finally {
       if (this.loginAbort === controller) this.loginAbort = undefined
     }
@@ -227,27 +232,27 @@ export class ProxyAccountService implements ProxyCredentialSource {
   }
 
   async cancelLogin(): Promise<void> {
-    this.setStatus({ phase: 'signed-out', message: '正在取消代理模式登录…' })
+    this.setStatus({ phase: 'signed-out', message: 'Отменяем вход в режим прокси…' })
     this.invalidatePending()
     const clear = this.clearCredential()
     try {
       await Promise.all([this.oauth.cancel(), clear])
-      this.setStatus({ phase: 'signed-out', message: '代理模式登录已取消' })
+      this.setStatus({ phase: 'signed-out', message: 'Вход в режим прокси отменён' })
     } catch (error) {
-      this.setStatus({ phase: 'signed-out', message: `登录已停止，本地登录态清除失败：${toProxyAccountError(error).message}` })
+      this.setStatus({ phase: 'signed-out', message: `Вход остановлен, но локальное состояние входа очистить не удалось: ${toProxyAccountError(error).message}` })
       throw error
     }
   }
 
   async logout(): Promise<void> {
-    this.setStatus({ phase: 'signed-out', message: '正在退出并清除代理模式登录态…' })
+    this.setStatus({ phase: 'signed-out', message: 'Выходим и очищаем состояние входа режима прокси…' })
     this.invalidatePending()
     const clear = this.clearCredential()
     try {
       await Promise.all([this.oauth.cancel(), clear])
-      this.setStatus({ phase: 'signed-out', message: '代理模式登录态已清除' })
+      this.setStatus({ phase: 'signed-out', message: 'Состояние входа режима прокси очищено' })
     } catch (error) {
-      this.setStatus({ phase: 'signed-out', message: `账户已停用，本地登录态清除失败：${toProxyAccountError(error).message}` })
+      this.setStatus({ phase: 'signed-out', message: `Аккаунт отключён, но локальное состояние входа очистить не удалось: ${toProxyAccountError(error).message}` })
       throw error
     }
   }
@@ -256,7 +261,7 @@ export class ProxyAccountService implements ProxyCredentialSource {
     const credential = this.store.peek()
     if (!this.signedOut && credential?.projectId && isProxyCredentialUsable(credential, this.now())) {
       return { ...this.lastStatus, phase: 'signed-in', connectionStage: undefined,
-        message: this.lastStatus.phase === 'signed-in' ? this.lastStatus.message : '代理账户可用',
+        message: this.lastStatus.phase === 'signed-in' ? this.lastStatus.message : 'Аккаунт прокси доступен',
         ...(credential.email === undefined ? {} : { email: credential.email }), source: credential.source,
         updatedAt: credential.updatedAt, revision: this.accountRevision }
     }
@@ -266,10 +271,10 @@ export class ProxyAccountService implements ProxyCredentialSource {
         revision: this.accountRevision, oauth }
     }
     if (!this.signedOut && this.lastStatus.phase === 'pending-login' && this.lastStatus.connectionStage !== 'preparing' && oauth.phase === 'finishing') {
-      return { ...this.lastStatus, connectionStage: 'finishing', message: '正在完成 Google 授权并连接项目…', revision: this.accountRevision, oauth }
+      return { ...this.lastStatus, connectionStage: 'finishing', message: 'Завершаем авторизацию Google и подключаем проект…', revision: this.accountRevision, oauth }
     }
     if (!this.signedOut && this.lastStatus.phase === 'signed-in') {
-      return { ...this.lastStatus, phase: 'login-failed', message: '代理账户凭据已失效，请重新连接', revision: this.accountRevision, oauth }
+      return { ...this.lastStatus, phase: 'login-failed', message: 'Учётные данные аккаунта прокси недействительны; подключитесь снова', revision: this.accountRevision, oauth }
     }
     return { ...this.lastStatus, revision: this.accountRevision, oauth }
   }
@@ -305,7 +310,7 @@ export class ProxyAccountService implements ProxyCredentialSource {
     this.signedOut = true
     this.publishedAccount = false
     this.refreshAbort?.abort()
-    this.loginAbort?.abort(new ProxyOAuthError('cancelled', '代理模式登录已取消'))
+    this.loginAbort?.abort(new ProxyOAuthError('cancelled', 'Вход в режим прокси отменён'))
     this.loginAbort = undefined
     this.refreshAbort = undefined
     this.refreshing = undefined
@@ -339,7 +344,7 @@ export class ProxyAccountService implements ProxyCredentialSource {
       if (!await this.saveCredential(next, generation, signal)) return undefined
     }
     if (generation !== this.generation || this.signedOut || signal?.aborted) return undefined
-    this.setStatus({ phase: 'signed-in', message: '代理账户可用', source: next.source, ...(next.email ? { email: next.email } : {}) })
+    this.setStatus({ phase: 'signed-in', message: 'Аккаунт прокси доступен', source: next.source, ...(next.email ? { email: next.email } : {}) })
     this.publishAccount()
     return next
   }
@@ -352,7 +357,7 @@ export class ProxyAccountService implements ProxyCredentialSource {
   private accountChanged(): void {
     this.accountRevision++
     for (const listener of this.listeners) {
-      try { listener() } catch { this.options.log?.warn('antigravity-proxy: 账户变更监听失败') }
+      try { listener() } catch { this.options.log?.warn('antigravity-proxy: сбой слушателя изменений аккаунта') }
     }
   }
   private setStatus(patch: Partial<ProxyAccountSnapshot> & { phase: ProxyAccountPhase; message: string }): void {
@@ -364,9 +369,10 @@ export class ProxyAccountService implements ProxyCredentialSource {
 }
 
 /**
- * 等待共享在途操作，只让调用者自己的 signal 影响**本次等待**：调用者取消时
- * 本次等待返回 undefined，共享操作本身继续完成并写回结果，不会把其他等待者
- * 拖成同一个失败。
+ * Ждёт общую операцию в полёте, позволяя signal вызывающего влиять только на
+ * **это ожидание**: при отмене вызывающего ожидание возвращает undefined, а
+ * общая операция доходит до конца и записывает результат, не увлекая
+ * остальных ожидающих в тот же сбой.
  */
 function settleShared<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
   if (signal === undefined) return promise
@@ -382,19 +388,19 @@ function settleShared<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T |
 }
 
 function oauthFailureMessage(oauth: ProxyOAuthStatus): string {
-  if (oauth.phase === 'expired') return '代理模式授权已过期，请重新连接'
-  if (oauth.phase === 'port-conflict') return '代理模式授权回调端口被占用，请关闭占用程序后重试'
+  if (oauth.phase === 'expired') return 'Авторизация режима прокси истекла; подключитесь снова'
+  if (oauth.phase === 'port-conflict') return 'Порт колбэка авторизации режима прокси занят; закройте занимающую его программу и повторите'
   if (oauth.errorCode === 'project-detection-failed' || oauth.errorCode === 'credential-save-failed') {
-    return oauth.errorMessage ?? (oauth.errorCode === 'project-detection-failed' ? 'Google 授权已完成，但项目检测失败，请重新连接' : '本地登录态保存失败，请重新连接')
+    return oauth.errorMessage ?? (oauth.errorCode === 'project-detection-failed' ? 'Авторизация Google завершена, но проверка проекта не удалась; подключитесь снова' : 'Не удалось сохранить локальное состояние входа; подключитесь снова')
   }
-  if (oauth.errorCode === 'oauth-error') return 'Google 授权被拒绝或未完成，请重新连接并允许授权'
-  if (oauth.errorCode === 'missing-code') return 'Google 回调缺少授权码，请重新连接'
-  if (oauth.errorCode === 'token-exchange-failed') return 'Google 授权码交换失败或超时，请检查网络后重新连接'
-  return '代理模式授权未完成，请重新连接'
+  if (oauth.errorCode === 'oauth-error') return 'Авторизация Google отклонена или не завершена; подключитесь снова и разрешите авторизацию'
+  if (oauth.errorCode === 'missing-code') return 'В колбэке Google нет кода авторизации; подключитесь снова'
+  if (oauth.errorCode === 'token-exchange-failed') return 'Обмен кода авторизации Google завершился ошибкой или по таймауту; проверьте сеть и подключитесь снова'
+  return 'Авторизация режима прокси не завершена; подключитесь снова'
 }
 
 export function toProxyAccountError(error: unknown): LlmError {
   if (error instanceof LlmError) return error
   const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-  return llmError(`代理模式账户操作失败：${message}`, 'AGY_PROXY_ACCOUNT')
+  return llmError(`Операция с аккаунтом режима прокси не удалась: ${message}`, 'AGY_PROXY_ACCOUNT')
 }

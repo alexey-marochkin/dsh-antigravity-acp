@@ -1,14 +1,16 @@
 /**
- * ACP v1 stdio 客户端链接层（原创实现）。
+ * Слой клиентского соединения ACP v1 по stdio (собственная реализация).
  *
- * 以官方 `@agentclientprotocol/sdk` 的 transport 原语（`ndJsonStream`、
- * `Stream`、JSON-RPC 消息类型与 schema 类型）为基础，自写客户端侧的
- * 请求多路复用、超时/取消、通知分发与协议方法封装。SDK 1.4.0 的高层
- * `ClientApp` 面向一次性 `connectWith` 工作流，不适合长生命周期 adapter，
- * 因此不复用其连接编排，仅用其帧协议原语与类型。
+ * На транспортных примитивах официального `@agentclientprotocol/sdk` (`ndJsonStream`,
+ * `Stream`, типы сообщений JSON-RPC и типы schema) самостоятельно написаны мультиплексирование
+ * клиентских запросов, таймауты и отмена, доставка уведомлений и обёртки методов протокола.
+ * Высокоуровневый `ClientApp` из SDK 1.4.0 рассчитан на одноразовый сценарий `connectWith`
+ * и не подходит для долгоживущего adapter, поэтому его оркестрация соединения не переиспользуется,
+ * берутся только примитивы кадрового протокола и типы.
  *
- * 进程启动不在此文件内触碰 child_process：stdio 通道由调用方注入
- * （生产路径经宿主注入的 ctx.subprocess，测试路径注入 fake 双向流）。
+ * Запуск процесса этот файл не выполняет и child_process не трогает: канал stdio внедряет
+ * вызывающий код (в рабочем пути — внедрённый хостом ctx.subprocess, в тестах — подставной
+ * двунаправленный поток).
  */
 import { readFileSync } from 'node:fs'
 import { dirname, delimiter } from 'node:path'
@@ -44,37 +46,38 @@ import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subpr
 import { ambientProxyEnv, buildProxyEnv } from '../runtime/proxy-env.js'
 import type { ProxySettings } from '../runtime/proxy-env.js'
 
-/** 本包原创协议层错误码（AGY_* 前缀命名体系）。 */
+/** Собственные коды ошибок протокольного слоя этого пакета (префикс AGY_*). */
 export const AGY_LINK_ERROR = {
-  /** 子进程启动失败或 stdio 形状不符合预期。 */
+  /** Не удалось запустить подпроцесс или форма stdio не соответствует ожидаемой. */
   LAUNCH_FAILED: 'AGY_LAUNCH_FAILED',
-  /** initialize 握手超时。 */
+  /** Истёк таймаут рукопожатия initialize. */
   HANDSHAKE_TIMEOUT: 'AGY_HANDSHAKE_TIMEOUT',
-  /** 普通请求等待响应超时。 */
+  /** Истёк таймаут ожидания ответа на обычный запрос. */
   REQUEST_TIMEOUT: 'AGY_REQUEST_TIMEOUT',
-  /** authenticate 等待人工授权超时（与普通请求超时区分，便于诊断与重试策略）。 */
+  /** Истёк таймаут ожидания ручной авторизации authenticate (отделён от таймаута обычного запроса ради диагностики и стратегии повторов). */
   AUTH_TIMEOUT: 'AGY_AUTH_TIMEOUT',
-  /** 链接已关闭后再发起请求，或链接对端断开。 */
+  /** Запрос после закрытия соединения либо обрыв соединения на другой стороне. */
   LINK_CLOSED: 'AGY_LINK_CLOSED',
   /**
-   * 收到无法路由/结构非法的消息。
+   * Получено сообщение, которое нельзя маршрутизировать, или с недопустимой структурой.
    *
-   * 单帧畸形只丢弃并通过 `onProtocolViolation` 留痕，不再以此码关闭链路；
-   * 保留该码供诊断与既有调用方识别语义。
+   * Один испорченный кадр только отбрасывается и фиксируется через `onProtocolViolation`;
+   * соединение по этому коду больше не закрывается. Код сохранён для диагностики и чтобы
+   * существующие вызывающие стороны узнавали семантику.
    */
   PROTOCOL_VIOLATION: 'AGY_PROTOCOL_VIOLATION',
-  /** 对端以 JSON-RPC error 显式拒绝。 */
+  /** Другая сторона явно отказала через ошибку JSON-RPC. */
   AGENT_REFUSED: 'AGY_AGENT_REFUSED',
-  /** 未完成 initialize 就调用会话方法。 */
+  /** Метод сессии вызван до завершения initialize. */
   NOT_INITIALIZED: 'AGY_NOT_INITIALIZED',
   INCOMPATIBLE_PROTOCOL: 'AGY_INCOMPATIBLE_PROTOCOL',
   UNSUPPORTED_CAPABILITY: 'AGY_UNSUPPORTED_CAPABILITY',
 } as const
 
 export class AgentLinkError extends Error {
-  /** AGY_* 机器错误码。 */
+  /** Машинный код ошибки AGY_*. */
   public readonly code: string
-  /** 对端返回的 JSON-RPC 错误细节（AGY_AGENT_REFUSED 时存在）。 */
+  /** Детали ошибки JSON-RPC от другой стороны (присутствуют при AGY_AGENT_REFUSED). */
   public readonly jsonRpc?: { code: number; message: string; data?: unknown }
 
   constructor(code: string, message: string, options?: { cause?: unknown; jsonRpc?: { code: number; message: string; data?: unknown } }) {
@@ -87,52 +90,58 @@ export class AgentLinkError extends Error {
 
 export interface AgentLinkHandlers {
   /**
-   * `session/update` 通知回调（流式 chunk、工具调用、计划等）。
-   * worker2 将在此挂点上把 ACP 更新映射为 DSH StreamChunk。
+   * Обратный вызов уведомления `session/update` (потоковые chunk, вызовы инструментов, планы
+   * и т.п.). На этой точке worker2 отображает обновления ACP в DSH StreamChunk.
    */
   onSessionUpdate?(notification: SessionNotification): void | Promise<void>
   /**
-   * `session/request_permission` 入站请求处理（agent 请用户授权工具调用）。
-   * 返回值作为响应发回 agent。
+   * Обработка входящего запроса `session/request_permission` (agent просит пользователя
+   * разрешить вызов инструмента). Возвращаемое значение отправляется agent как ответ.
    */
   onRequestPermission?(request: RequestPermissionRequest): Promise<RequestPermissionResponse> | RequestPermissionResponse
   /**
-   * worker2 补丁：其余 agent→client 方法（`fs/*`、`terminal/*`、
-   * `session/create_elicitation` 等，即 clientCapabilities 未声明支持的原生
-   * 能力）的入站观测点。既有控制流不变——没有注册该回调时，仍按原样回
-   * method-not-found；注册后先回调再照旧回错误响应，便于上层在同一次交互里
-   * 记录「非预期原生活动」并终止回合。
+   * Патч worker2: точка наблюдения за остальными методами agent→client (`fs/*`, `terminal/*`,
+   * `session/create_elicitation` и т.п., то есть за нативными возможностями, поддержка которых
+   * не объявлена в clientCapabilities). Существующий поток управления не меняется: если обратный
+   * вызов не зарегистрирован, как и раньше возвращается method-not-found; после регистрации
+   * сначала вызывается он, а затем всё так же отправляется ответ с ошибкой — чтобы верхний
+   * уровень в том же взаимодействии зафиксировал «неожиданную нативную активность» и завершил ход.
    */
   onUnexpectedAgentRequest?(method: string, request: AnyRequest): void | Promise<void>
   /**
-   * 收到无法路由的 JSON-RPC 消息（对端 bug 或版本漂移）。
+   * Получено сообщение JSON-RPC, которое нельзя маршрутизировать (ошибка в другой стороне или
+   * расхождение версий).
    *
-   * 该帧被丢弃，链路与在途请求都不受影响；回调只用于留痕。
+   * Кадр отбрасывается, соединение и запросы в полёте не затрагиваются; обратный вызов служит
+   * только для фиксации.
    */
   onProtocolViolation?(detail: string): void
 }
 
 export interface AgentLinkOptions {
-  /** 已连接的 JSON-RPC 双向流（可来自子进程 stdio 或测试 fake）。 */
+  /** Подключённый двунаправленный поток JSON-RPC (может быть stdio подпроцесса или подставной в тестах). */
   stream: Stream
-  /** initialize 时上报的客户端信息。 */
+  /** Сведения о клиенте, передаваемые в initialize. */
   clientInfo?: Implementation
-  /** 单请求默认超时（毫秒）。 */
+  /** Таймаут одного запроса по умолчанию (мс). */
   requestTimeoutMs?: number
-  /** initialize 握手专用超时（毫秒）。 */
+  /** Отдельный таймаут рукопожатия initialize (мс). */
   handshakeTimeoutMs?: number
   /**
-   * authenticate 专用超时（毫秒）。官方 personal OAuth 认证需要人工在浏览器里
-   * 完成授权，普通请求超时（默认 30s）会把正常登录直接判死，因此单列一档。
+   * Отдельный таймаут authenticate (мс). Официальная аутентификация personal OAuth требует
+   * ручного подтверждения в браузере, и обычный таймаут запроса (30 с по умолчанию) сразу
+   * признал бы нормальный вход неудачным, поэтому он вынесен в отдельную настройку.
    */
   authTimeoutMs?: number
   handlers?: AgentLinkHandlers
-  /** 关闭仅等待有界时间；进程回收仍由宿主负责。 */
+  /** Закрытие ждёт лишь ограниченное время; пересозданием процесса по-прежнему занимается хост. */
   closeTimeoutMs?: number
   /**
-   * session/new 失败时附加的诊断文本（如官方进程 stderr 尾部），调用方负责脱敏。
-   * 官方在创建会话时才拉起辅助程序，失败时 JSON-RPC 只回 `Internal error`。
-   * 返回空值不附加；调用方主动中止时不附加。
+   * Диагностический текст, прилагаемый при сбое session/new (например, хвост stderr
+   * официального процесса); обезличивание — обязанность вызывающего кода.
+   * Официальная сторона поднимает вспомогательную программу только при создании сессии, и при
+   * сбое JSON-RPC возвращает лишь `Internal error`.
+   * Пустое значение не прилагается; при активном прерывании со стороны вызывающего кода — тоже.
    */
   diagnostics?: () => string | undefined
 }
@@ -149,32 +158,34 @@ interface PendingEntry {
   method: string
 }
 
-/** 官方 personal OAuth 认证方法 id（ACP v1 规范约定的固定值）。 */
+/** Идентификатор официального метода аутентификации personal OAuth (фиксированное значение по спецификации ACP v1). */
 export const OAUTH_PERSONAL_AUTH_METHOD: AuthMethodId = 'oauth-personal'
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
-/** 认证默认上限：人工点浏览器授权的时间尺度，与普通请求超时分开。 */
+/** Предел аутентификации по умолчанию: масштаб времени на ручное подтверждение в браузере, отделён от таймаута обычного запроса. */
 const DEFAULT_AUTH_TIMEOUT_MS = 5 * 60_000
 
 /**
- * 畸形帧的诊断预览：只用于定位，不进入模型上下文。
+ * Диагностический предпросмотр испорченного кадра: только для поиска причины, в контекст модели
+ * не попадает.
  *
- * 截断长度并压成单行，避免把一条超大/多行的坏消息整段写进日志。
- * 环形引用等序列化异常也在这里兜住。
+ * Длина обрезается, содержимое сводится к одной строке, чтобы огромное или многострочное плохое
+ * сообщение не писалось в журнал целиком. Здесь же перехватываются исключения сериализации вроде
+ * циклических ссылок.
  */
 function safeMessagePreview(message: unknown): string {
   try {
     return JSON.stringify(message).slice(0, 200)
   } catch {
-    return '<无法序列化的消息>'
+    return '<сообщение, которое не удалось сериализовать>'
   }
 }
 
-/** 官方 client 实现信息（initialize 上报）。 */
+/** Сведения о реализации официального client (передаются в initialize). */
 export const AGY_CLIENT_INFO: Implementation = { name: 'dsh-bundle-antigravity-host', version: readPackageVersion() }
 
-/** 读本包 package.json 的版本（src 与 dist 到它的相对路径一致）；读不到不影响启动。 */
+/** Читает версию из package.json пакета (относительный путь из src и dist одинаков); при неудаче запуск не страдает. */
 function readPackageVersion(): string {
   try {
     const file = fileURLToPath(new URL('../../package.json', import.meta.url))
@@ -186,8 +197,8 @@ function readPackageVersion(): string {
 }
 
 /**
- * ACP v1 客户端链接。生命周期：new AgentLink({ stream }) → start() →
- * initialize() → authenticate() → 会话方法 … → close()。
+ * Клиентское соединение ACP v1. Жизненный цикл: new AgentLink({ stream }) → start() →
+ * initialize() → authenticate() → методы сессии … → close().
  */
 export class AgentLink {
   #stream: Stream
@@ -198,7 +209,7 @@ export class AgentLink {
   #handlers: AgentLinkHandlers
   #closeTimeoutMs: number
   readonly #diagnostics: (() => string | undefined) | undefined
-  /** 无法路由的畸形帧只留痕并丢弃，不据此关闭链路（见 #route）。 */
+  /** Немаршрутизируемый испорченный кадр только фиксируется и отбрасывается, соединение по нему не закрывается (см. #route). */
   readonly #onProtocolViolation: ((detail: string) => void) | undefined
   #closePromise?: Promise<void>
 
@@ -209,9 +220,9 @@ export class AgentLink {
   #initialized = false
   #initializeResponse?: InitializeResponse
   #boundSessionId: string | undefined
-  /** 出站单例 writer：并发 #write 复用同一个 writer，避免重复 getWriter 撞锁。 */
+  /** Единственный writer на исходящий поток: параллельные #write переиспользуют его, чтобы повторный getWriter не упирался в блокировку. */
   #writer?: WritableStreamDefaultWriter<AnyMessage>
-  /** 入站单例 reader；close 时 cancel，保证 pump 可结束、close 可完成。 */
+  /** Единственный reader на входящий поток; при close отменяется, чтобы pump завершился и close смог закончиться. */
   #reader?: ReadableStreamDefaultReader<AnyMessage>
 
   constructor(options: AgentLinkOptions) {
@@ -226,30 +237,30 @@ export class AgentLink {
     this.#onProtocolViolation = options.handlers?.onProtocolViolation
   }
 
-  /** 链路是否已关闭（主动 close 或对端断流会置位）；已关闭的链路不可复用。 */
+  /** Закрыто ли соединение (устанавливается при close или обрыве на другой стороне); закрытое соединение не переиспользуется. */
   get closed(): boolean {
     return this.#closed
   }
 
-  /** 是否已完成 initialize。 */
+  /** Завершён ли initialize. */
   get initialized(): boolean {
     return this.#initialized
   }
 
-  /** 最近一次 session/new 保存的会话 id；未创建时为 undefined。 */
+  /** Идентификатор сессии, сохранённый последним session/new; до создания — undefined. */
   get sessionId(): string | undefined {
     return this.#boundSessionId
   }
 
   /**
-   * worker2 补丁：保存的 initialize 响应。目录/能力观察需要读到协议版本与
-   * agentCapabilities，且不得为此重发一次 initialize。
+   * Патч worker2: сохранённый ответ initialize. Для наблюдения за каталогом и возможностями
+   * нужны версия протокола и agentCapabilities, а повторно отправлять initialize ради этого нельзя.
    */
   get initializeResponse(): InitializeResponse | undefined {
     return this.#initializeResponse
   }
 
-  /** 启动入站消息泵。重复调用无副作用。 */
+  /** Запускает насос входящих сообщений. Повторный вызов без побочных эффектов. */
   start(): void {
     this.#pumpPromise ??= this.#pump()
   }
@@ -264,15 +275,16 @@ export class AgentLink {
         this.#route(value)
       }
     } catch (error) {
-      // 本模块自己抛出的协议错误（例如单帧超限）保留原错误码与说明：把
-      // 「对端吐了 64 MiB 以上的单帧」显示成通用的「链接关闭」会丢掉诊断。
+      // Протокольные ошибки, которые бросил сам модуль (например превышение размера кадра),
+      // сохраняют свой код и описание: показывать «другая сторона выдала кадр больше 64 MiB»
+      // как общее «соединение закрыто» значит потерять диагностику.
       this.#rejectAllPending(error instanceof AgentLinkError
         ? error
-        : new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 流读取失败，链接关闭', { cause: error }))
+        : new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Не удалось прочитать поток ACP, соединение закрыто', { cause: error }))
     } finally {
       reader.releaseLock()
       this.#closed = true
-      this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭'))
+      this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Соединение ACP закрыто'))
     }
   }
 
@@ -289,13 +301,14 @@ export class AgentLink {
       this.#routeResponse(message as AnyResponse)
       return
     }
-    // 带 id 却没有 result/error：这是「形状非法的响应」，而不是无关垃圾帧。
-    // 命中在途请求时必须立即按协议违规拒绝它——丢弃会让那个请求白等到
-    // requestTimeoutMs（默认 30s）才报超时。
-    // 上面两个分支已把 AnyMessage 的联合类型窄到 never，这里按原始形状取值。
-    // 带 method 的帧上面已归入请求/通知，所以到这里必然没有 method；此时若还带着
-    // 我方 pending id，只可能是在回应那个请求（只是形状坏了）。不必再验证其它响应
-    // 侧字段——那会漏掉「只有 id」这种最常见的畸形形态。
+    // Есть id, но нет result/error: это «ответ с недопустимой формой», а не посторонний мусор.
+    // Если он совпал с запросом в полёте, его нужно сразу отклонить как нарушение протокола —
+    // иначе запрос будет ждать requestTimeoutMs (30 с по умолчанию) и лишь затем сообщит о таймауте.
+    // Две ветки выше сузили объединение AnyMessage до never, поэтому значение берётся по исходной форме.
+    // Кадры с method выше отнесены к запросам и уведомлениям, значит здесь method быть не может;
+    // если при этом id есть в наших pending, это может быть только ответ на тот запрос (просто
+    // форма испорчена). Проверять остальные поля ответа не нужно — это пропустило бы самый частый
+    // вид порчи: «только id».
     const malformedId = (message as { id?: JsonRpcId | null }).id
     if (malformedId !== undefined && malformedId !== null) {
       const entry = this.#pending.get(malformedId)
@@ -304,20 +317,22 @@ export class AgentLink {
         clearTimeout(entry.timer)
         entry.reject(new AgentLinkError(
           AGY_LINK_ERROR.PROTOCOL_VIOLATION,
-          `ACP 响应缺少 result/error (${entry.method}): ${safeMessagePreview(message)}`,
+          `В ответе ACP нет result/error (${entry.method}): ${safeMessagePreview(message)}`,
         ))
         return
       }
     }
-    // 单条畸形消息不足以判定整条链路失效：抛错会沿 #pump 关闭链路并让所有在途
-    // 请求以 LINK_CLOSED 失败。这里只记录（截断、不含正文之外的材料）并丢弃这一帧，
-    // 真正的断流仍由 `reader.read()` 的 done/异常路径处理。
-    // 回调属于上层（adapter）逻辑，与 #routeNotification 一样必须隔离：它抛错会
-    // 沿 #pump 重新把整条链路判死，正好抵消这条修复。
+    // Одно испорченное сообщение не доказывает отказ всего соединения: брошенная ошибка по #pump
+    // закрыла бы соединение и завалила все запросы в полёте с LINK_CLOSED. Здесь кадр только
+    // фиксируется (с обрезкой, без материалов помимо тела) и отбрасывается, а настоящий обрыв
+    // по-прежнему обрабатывается ветками done и исключения в `reader.read()`.
+    // Обратный вызов относится к логике верхнего уровня (adapter) и требует изоляции, как и
+    // в #routeNotification: брошенная в нём ошибка через #pump снова приговорила бы соединение,
+    // сведя эту правку на нет.
     try {
-      this.#onProtocolViolation?.(`无法路由的 JSON-RPC 消息: ${safeMessagePreview(message)}`)
+      this.#onProtocolViolation?.(`Немаршрутизируемое сообщение JSON-RPC: ${safeMessagePreview(message)}`)
     } catch {
-      // 留痕失败不影响丢弃该帧。
+      // Сбой фиксации не мешает отбросить кадр.
     }
   }
 
@@ -328,7 +343,7 @@ export class AgentLink {
         await this.#write({
           jsonrpc: '2.0',
           id: request.id,
-          error: { code: -32601, message: `本客户端未注册 session/request_permission 处理器（${AGY_LINK_ERROR.NOT_INITIALIZED}）` },
+          error: { code: -32601, message: `В этом клиенте не зарегистрирован обработчик session/request_permission (${AGY_LINK_ERROR.NOT_INITIALIZED})` },
         }).catch(() => undefined)
         return
       }
@@ -344,18 +359,20 @@ export class AgentLink {
       }
       return
     }
-    // 其余 agent→client 方法本阶段未实现，回标准 method-not-found。
-    // 先给可选观测回调一个机会（worker2 补丁）：它只旁路记录，不改变回包。
-    // 观测回调出错不能让 agent 的请求永远得不到应答，也不能变成 unhandledRejection。
+    // Остальные методы agent→client на этом этапе не реализованы, возвращается стандартный
+    // method-not-found. Сначала даётся шанс необязательному обратному вызову наблюдения
+    // (патч worker2): он только фиксирует в стороне и не меняет ответ.
+    // Ошибка обратного вызова наблюдения не должна оставить запрос agent без ответа и не должна
+    // превратиться в unhandledRejection.
     try {
       await this.#handlers.onUnexpectedAgentRequest?.(request.method, request)
     } catch {
-      // 仅旁路观测；照旧回 method-not-found。
+      // Только наблюдение в стороне; ответ остаётся method-not-found.
     }
     await this.#write({
       jsonrpc: '2.0',
       id: request.id,
-      error: { code: -32601, message: `未实现的入站请求方法: ${request.method}` },
+      error: { code: -32601, message: `Нереализованный входящий метод запроса: ${request.method}` },
     }).catch(() => undefined)
   }
 
@@ -363,13 +380,14 @@ export class AgentLink {
     if (notification.method !== 'session/update') return
     const handler = this.#handlers.onSessionUpdate
     if (!handler) return
-    // 回调属于上层（adapter）逻辑：同步抛错会沿 #route → #pump 把整条链路判死，
-    // 异步 reject 无人接会变成 unhandledRejection 终止宿主进程。两者都隔离在这里。
+    // Обратный вызов относится к логике верхнего уровня (adapter): синхронно брошенная ошибка
+    // через #route → #pump приговорила бы соединение, а необработанный асинхронный reject стал бы
+    // unhandledRejection и завершил процесс хоста. И то, и другое изолируется здесь.
     try {
       const outcome = handler(notification.params as SessionNotification)
       if (outcome) void Promise.resolve(outcome).catch(() => undefined)
     } catch {
-      // 单条通知处理失败不影响后续消息与在途请求。
+      // Сбой обработки одного уведомления не влияет на следующие сообщения и запросы в полёте.
     }
   }
 
@@ -381,7 +399,7 @@ export class AgentLink {
     const failure = (response as { error?: { code: number; message: string; data?: unknown } }).error
     if (failure) {
       entry.reject(
-        new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, `ACP 请求被拒绝 (${entry.method}): ${failure.message}`, {
+        new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, `Запрос ACP отклонён (${entry.method}): ${failure.message}`, {
           jsonRpc: { code: failure.code, message: failure.message, data: failure.data },
         }),
       )
@@ -400,36 +418,36 @@ export class AgentLink {
 
   async #write(message: AnyMessage): Promise<void> {
     if (this.#closed) {
-      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭，无法写出消息')
+      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Соединение ACP закрыто, сообщение записать нельзя')
     }
-    // 单例 writer：WritableStream 只允许一个 writer，并发写必须复用。
+    // Единственный writer: WritableStream допускает только один writer, поэтому параллельные записи обязаны его переиспользовать.
     this.#writer ??= this.#stream.writable.getWriter()
     await this.#writer.write(message)
   }
 
-  /** 发出一次请求并等待关联响应；超时同时发出协作式取消通知。 */
+  /** Отправляет один запрос и ждёт связанный ответ; при таймауте также отправляет кооперативное уведомление об отмене. */
   async request<Response = unknown>(method: string, params: unknown, options: AgentLinkRequestOptions = {}): Promise<Response> {
     if (this.#closed) {
-      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, `ACP 链路已关闭，无法发起请求 ${method}`)
+      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, `Соединение ACP закрыто, запрос ${method} отправить нельзя`)
     }
-    // signal 在发起前就已中止：不发请求（否则会留下一个无人关心的在途请求）。
+    // signal прерван ещё до отправки: запрос не отправляется (иначе в полёте остался бы никому не нужный запрос).
     if (options.signal?.aborted) {
-      throw new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求被中止: ${method}`, { cause: options.signal.reason })
+      throw new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `Запрос ACP прерван: ${method}`, { cause: options.signal.reason })
     }
     const id: JsonRpcId = this.#nextId++
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs
     const pending = new Promise<Response>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id)
-        // 协作式取消：JSON-RPC 标准的 $/cancel_request 通知（尽力而为）。
+        // Кооперативная отмена: стандартное для JSON-RPC уведомление $/cancel_request (по возможности).
         void this.#write({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }).catch(() => undefined)
-        reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求超时（${timeoutMs}ms）: ${method}`))
+        reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `Таймаут запроса ACP (${timeoutMs} мс): ${method}`))
       }, timeoutMs)
       this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, method })
     })
-    // 写失败路径不会 await 这个 promise：先挂一个 no-op 处理器，保证任何时序下
-    // 它的 rejection 都不会变成 unhandledRejection（那会终止宿主进程）。
-    // 正常路径仍用 `await pending` 取到同一 rejection，语义不变。
+    // Путь сбоя записи не ждёт этот promise: сначала навешивается no-op обработчик, чтобы при
+    // любом порядке его rejection не стал unhandledRejection (это завершило бы процесс хоста).
+    // Обычный путь по-прежнему получает тот же rejection через `await pending`, семантика та же.
     void pending.catch(() => undefined)
     const abortHandler = () => {
       const entry = this.#pending.get(id)
@@ -437,7 +455,7 @@ export class AgentLink {
       this.#pending.delete(id)
       clearTimeout(entry.timer)
       void this.#write({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }).catch(() => undefined)
-      entry.reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求被中止: ${method}`, { cause: options.signal?.reason }))
+      entry.reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `Запрос ACP прерван: ${method}`, { cause: options.signal?.reason }))
     }
     options.signal?.addEventListener('abort', abortHandler, { once: true })
     let writeCompleted = false
@@ -446,19 +464,21 @@ export class AgentLink {
         writeCompleted = true
         return pending
       })
-      // 响应 deadline 同时覆盖管道 backpressure；不能先无限等待 write。
+      // Дедлайн ответа покрывает и backpressure канала; бесконечно ждать write нельзя.
       return await Promise.race([sent, pending])
     } catch (error) {
-      // 写入是否已完整送达无法确认时，不允许复用这条连接。但「对端已经回过帧」
-      // 本身就是送达证据：AGENT_REFUSED 与 PROTOCOL_VIOLATION 只可能来自收到的
-      // 响应（哪怕形状非法）。不排除这两种时，一个畸形响应会在 write 尚未落定
-      // 的时序下把链路误关掉，等于把这次修复又撤销了。
+      // Если нельзя подтвердить, что запись доставлена полностью, переиспользовать это соединение
+      // нельзя. Но «другая сторона уже прислала кадр» само по себе доказывает доставку:
+      // AGENT_REFUSED и PROTOCOL_VIOLATION возможны только из полученного ответа (даже если форма
+      // испорчена). Без такого исключения испорченный ответ в момент, когда write ещё не завершился,
+      // ошибочно закрыл бы соединение, снова отменив эту правку.
       const answeredByPeer = error instanceof AgentLinkError
         && (error.code === AGY_LINK_ERROR.AGENT_REFUSED || error.code === AGY_LINK_ERROR.PROTOCOL_VIOLATION)
       if (!writeCompleted && !answeredByPeer) void this.close()
-      // 写出失败（对端断流、链路关闭）时 pending 条目没有人消费：必须当场摘除并
-      // 清掉超时定时器，否则它会一直留在表里，定时器到期后写出多余的
-      // $/cancel_request，并 reject 一个无人等待的 promise。
+      // При сбое записи (обрыв на другой стороне, закрытие соединения) элемент pending никто не
+      // заберёт: его нужно сразу удалить и снять таймаут, иначе он останется в таблице, после
+      // срабатывания таймера отправит лишний $/cancel_request и отклонит promise, которого никто
+      // не ждёт.
       const entry = this.#pending.get(id)
       if (entry) {
         this.#pending.delete(id)
@@ -470,14 +490,15 @@ export class AgentLink {
     }
   }
 
-  /** 发出一条通知（无 id、无响应）。 */
+  /** Отправляет уведомление (без id и без ответа). */
   async notify(method: string, params: unknown): Promise<void> {
     await this.#write({ jsonrpc: '2.0', method, params })
   }
 
   /**
-   * 握手：initialize。请求携带协议版本与客户端信息；握手专用超时触发
-   * AGY_HANDSHAKE_TIMEOUT（区别于普通请求超时码）。
+   * Рукопожатие: initialize. Запрос несёт версию протокола и сведения о клиенте; при превышении
+   * отдельного таймаута рукопожатия выдаётся AGY_HANDSHAKE_TIMEOUT (отличается от кода таймаута
+   * обычного запроса).
    */
   async initialize(params: Partial<InitializeRequest> = {}): Promise<InitializeResponse> {
     try {
@@ -493,28 +514,30 @@ export class AgentLink {
       if (!response || response.protocolVersion !== PROTOCOL_VERSION) {
         void this.close()
         throw new AgentLinkError(AGY_LINK_ERROR.INCOMPATIBLE_PROTOCOL,
-          `ACP 协议版本不兼容：客户端仅支持 ${PROTOCOL_VERSION}，服务端未返回相同版本`)
+          `Версия протокола ACP несовместима: клиент поддерживает только ${PROTOCOL_VERSION}, сервер не вернул ту же версию`)
       }
       this.#initialized = true
       this.#initializeResponse = response
       return response
     } catch (error) {
       if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.REQUEST_TIMEOUT) {
-        throw new AgentLinkError(AGY_LINK_ERROR.HANDSHAKE_TIMEOUT, `ACP initialize 握手超时（${this.#handshakeTimeoutMs}ms）`, { cause: error })
+        throw new AgentLinkError(AGY_LINK_ERROR.HANDSHAKE_TIMEOUT, `Таймаут рукопожатия ACP initialize (${this.#handshakeTimeoutMs} мс)`, { cause: error })
       }
       throw error
     }
   }
 
   /**
-   * 认证；默认官方 personal OAuth 方法。
+   * Аутентификация; по умолчанию используется официальный метод personal OAuth.
    *
-   * 走**独立的** `authTimeoutMs`（默认 5 分钟）：该流程要人工在浏览器里完成
-   * 授权，用普通请求的 30s 超时会在用户还没点完就判死。
+   * Работает по **отдельному** `authTimeoutMs` (5 минут по умолчанию): этот процесс требует
+   * ручного подтверждения в браузере, и таймаут обычного запроса в 30 с признал бы его неудачным
+   * раньше, чем пользователь успеет нажать кнопку.
    *
-   * 超时被改写成 `AGY_AUTH_TIMEOUT` 而不是通用的 `AGY_REQUEST_TIMEOUT`：认证超时
-   * 之后重放请求等于重新 spawn 一次官方进程并重新弹一次登录，**不可重试**，必须
-   * 与普通请求超时在错误码上分开。
+   * Таймаут переписывается в `AGY_AUTH_TIMEOUT`, а не в общий `AGY_REQUEST_TIMEOUT`: повтор
+   * запроса после таймаута аутентификации означает новый spawn официального процесса и новое
+   * окно входа, то есть **повтор невозможен**, поэтому код ошибки обязан отличаться от таймаута
+   * обычного запроса.
    */
   async authenticate(methodId: AuthMethodId = OAUTH_PERSONAL_AUTH_METHOD): Promise<AuthenticateResponse> {
     this.#requireInitialized('authenticate')
@@ -524,7 +547,7 @@ export class AgentLink {
       if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.REQUEST_TIMEOUT) {
         throw new AgentLinkError(
           AGY_LINK_ERROR.AUTH_TIMEOUT,
-          `ACP authenticate 超时（${this.#authTimeoutMs}ms）：等待人工完成授权未果`,
+          `Таймаут ACP authenticate (${this.#authTimeoutMs} мс): ручное подтверждение авторизации не завершено`,
           { cause: error },
         )
       }
@@ -532,25 +555,28 @@ export class AgentLink {
     }
   }
 
-  /** 创建会话并保存会话 id。 */
+  /** Создаёт сессию и сохраняет её идентификатор. */
   async newSession(request: NewSessionRequest, options?: AgentLinkRequestOptions): Promise<NewSessionResponse> {
     this.#requireInitialized('session/new')
     /*
-     * 只按**明确否定**拒绝。ACP v1 没有要求 agent 必须声明 `mcpCapabilities`，
-     * 而官方 `agy acp`（Antigravity CLI 1.5.x）正是这种情况：它的 initialize 不
-     * 带这个字段，却会在 session/new 里正常接受 http mcpServers——实测它拿到注册
-     * 后立刻对桥做 server/discover → initialize → tools/list。
-     * 把「未声明」当「不支持」会让官方 CLI 这条路径完全不可用（官方文档推荐用
-     * `agy acp` 接入编辑器，独立 ACP server 的节奏与版本都落后于 CLI）。
-     * 端口在这里仍保留：服务端一旦**声明** http:false，就不再发 session/new。
+     * Отказ только по **явному отрицанию**. ACP v1 не требует, чтобы agent объявлял
+     * `mcpCapabilities`, и официальный `agy acp` (Antigravity CLI 1.5.x) — именно такой случай:
+     * его initialize не содержит этого поля, но в session/new он нормально принимает http
+     * mcpServers — по результатам проверки сразу после регистрации он выполняет к мосту
+     * server/discover → initialize → tools/list.
+     * Считать «не объявлено» за «не поддерживается» сделало бы этот путь официального CLI
+     * полностью непригодным (официальная документация рекомендует подключать редакторы через
+     * `agy acp`, а самостоятельный ACP server отстаёт от CLI по темпу и версиям).
+     * Проверка здесь всё же остаётся: как только сервер **объявит** http:false, session/new
+     * больше не отправляется.
      */
     const mcpCapabilities = this.#initializeResponse?.agentCapabilities?.mcpCapabilities
     for (const server of request.mcpServers) {
       if ('type' in server && server.type === 'http' && mcpCapabilities?.http === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 HTTP MCP，无法安全接入 DSH 工具')
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'Сервер ACP объявил отсутствие поддержки HTTP MCP, безопасно подключить инструменты DSH невозможно')
       }
       if ('type' in server && server.type === 'sse' && mcpCapabilities?.sse === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 SSE MCP')
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'Сервер ACP объявил отсутствие поддержки SSE MCP')
       }
     }
     let response: NewSessionResponse
@@ -563,7 +589,7 @@ export class AgentLink {
     return response
   }
 
-  /** 给链路错误附加诊断文本；保留错误码、JSON-RPC 细节与原始 cause。 */
+  /** Прилагает диагностический текст к ошибке соединения; код, детали JSON-RPC и исходный cause сохраняются. */
   #withDiagnostics(error: unknown, signal: AbortSignal | undefined): unknown {
     if (!(error instanceof AgentLinkError) || signal?.aborted || !this.#diagnostics) return error
     let detail: string | undefined
@@ -573,33 +599,35 @@ export class AgentLink {
       return error
     }
     if (!detail) return error
-    return new AgentLinkError(error.code, `${error.message}（诊断：${detail}）`, { cause: error, jsonRpc: error.jsonRpc })
+    return new AgentLinkError(error.code, `${error.message} (диагностика: ${detail})`, { cause: error, jsonRpc: error.jsonRpc })
   }
 
-  /** 设置会话配置选项（configId/value 形状按 ACP v1 schema）。 */
+  /** Задаёт пункт конфигурации сессии (форма configId/value по schema ACP v1). */
   async setConfigOption(params: SetSessionConfigOptionRequest, options?: AgentLinkRequestOptions): Promise<SetSessionConfigOptionResponse> {
     this.#requireInitialized('session/set_config_option')
     return this.request<SetSessionConfigOptionResponse>('session/set_config_option', params, options)
   }
 
   /**
-   * 加载已有会话以恢复上一次对话（仅当 agent 声明 `loadSession` 时可用）。
+   * Загружает существующую сессию, чтобы восстановить прошлый диалог (доступно, только если
+   * agent объявил `loadSession`).
    *
-   * 注意：按 ACP 规范，agent 会把**整段历史**通过 `session/update` 重放回来；
-   * 调用方必须在这段时间抑制通知处理，否则回放内容会被当成新一轮输出。
-   * `LoadSessionResponse` 不含 sessionId，恢复后沿用请求里的 id。
+   * Замечание: по спецификации ACP agent переигрывает **всю историю** через `session/update`;
+   * вызывающий код обязан на это время подавить обработку уведомлений, иначе переигранное
+   * содержимое будет принято за новый вывод. `LoadSessionResponse` не содержит sessionId,
+   * поэтому после восстановления используется id из запроса.
    */
   async loadSession(request: LoadSessionRequest, options?: AgentLinkRequestOptions): Promise<LoadSessionResponse> {
     this.#requireInitialized('session/load')
     if (this.#initializeResponse?.agentCapabilities?.loadSession !== true) {
-      throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端未声明 loadSession，无法恢复已有会话')
+      throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'Сервер ACP не объявил loadSession, восстановить существующую сессию нельзя')
     }
     const response = await this.request<LoadSessionResponse>('session/load', request, options)
     this.#boundSessionId = request.sessionId
     return response
   }
 
-  /** 关闭一个会话，释放 agent 侧状态；失败原样抛给调用方决定是否忽略。 */
+  /** Закрывает сессию и освобождает состояние на стороне agent; ошибка отдаётся вызывающему коду, который решает, игнорировать ли её. */
   async closeSession(sessionId: string = this.#boundSessionId ?? '', options?: AgentLinkRequestOptions): Promise<void> {
     this.#requireInitialized('session/close')
     if (!sessionId) return
@@ -607,7 +635,7 @@ export class AgentLink {
     if (this.#boundSessionId === sessionId) this.#boundSessionId = undefined
   }
 
-  /** 发送一轮用户 prompt；响应只含 stopReason，流式内容走 session/update。 */
+  /** Отправляет ход пользовательского prompt; ответ содержит только stopReason, потоковое содержимое идёт через session/update. */
   async prompt(params: PromptRequest, options?: AgentLinkRequestOptions): Promise<PromptResponse> {
     this.#requireInitialized('session/prompt')
     const capabilities = this.#initializeResponse?.agentCapabilities?.promptCapabilities
@@ -616,18 +644,18 @@ export class AgentLink {
         : content.type === 'audio' ? capabilities?.audio !== true
           : content.type === 'resource' ? capabilities?.embeddedContext !== true : false
       if (unsupported) throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY,
-        `ACP 服务端未声明 ${content.type} 输入支持`)
+        `Сервер ACP не объявил поддержку входных данных ${content.type}`)
     }
     return this.request<PromptResponse>('session/prompt', params, options)
   }
 
-  /** 请求-响应版的权限询问（客户端代用户作答时使用）。 */
+  /** Запрос прав в режиме запрос-ответ (используется, когда клиент отвечает за пользователя). */
   async requestPermission(params: RequestPermissionRequest, options?: AgentLinkRequestOptions): Promise<RequestPermissionResponse> {
     this.#requireInitialized('session/request_permission')
     return this.request<RequestPermissionResponse>('session/request_permission', params, options)
   }
 
-  /** 取消会话当前回合（通知，无响应）。 */
+  /** Отменяет текущий ход сессии (уведомление, без ответа). */
   async cancel(sessionId: string = this.#boundSessionId ?? ''): Promise<void> {
     const payload: CancelNotification = { sessionId }
     await this.notify('session/cancel', payload)
@@ -635,12 +663,13 @@ export class AgentLink {
 
   #requireInitialized(operation: string): void {
     if (!this.#initialized) {
-      throw new AgentLinkError(AGY_LINK_ERROR.NOT_INITIALIZED, `调用 ${operation} 前必须先完成 initialize`)
+      throw new AgentLinkError(AGY_LINK_ERROR.NOT_INITIALIZED, `Перед вызовом ${operation} нужно завершить initialize`)
     }
   }
 
   /**
-   * 关闭链接：拒绝所有在途请求、关闭出站流、等待入站泵结束。幂等。
+   * Закрывает соединение: отклоняет все запросы в полёте, закрывает исходящий поток и ждёт
+   * завершения насоса входящих сообщений. Идемпотентно.
    */
   async close(): Promise<void> {
     this.#closePromise ??= this.#closeBounded()
@@ -649,7 +678,7 @@ export class AgentLink {
 
   async #closeBounded(): Promise<void> {
     this.#closed = true
-    this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭'))
+    this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Соединение ACP закрыто'))
     const closing = Promise.allSettled([
       this.#reader?.cancel(),
       this.#writer ? this.#writer.close() : this.#stream.writable.close(),
@@ -665,18 +694,21 @@ export class AgentLink {
 }
 
 /**
- * ACP 单帧上限（字节）。
+ * Предел одного кадра ACP (в байтах).
  *
- * 对端若吐出一条永远不换行的超长行（畸形输出、二进制垃圾、被劫持的 stdout），
- * SDK 的行缓冲没有上限，内存会一路涨到宿主被杀。这里设一个远大于任何合法
- * 消息的上限（对齐社区 magpie / agy bridge 的 64 MiB 口径），超限即按协议
- * 违规让链路失败——有界 + 可诊断，而不是静默无界增长。
+ * Если другая сторона выдаст бесконечно длинную строку без перевода строки (испорченный вывод,
+ * двоичный мусор, перехваченный stdout), буфер строк SDK ничем не ограничен и память будет расти,
+ * пока хост не убьют. Здесь задан предел, многократно превышающий любое допустимое сообщение
+ * (ориентир 64 MiB, принятый в сообществе magpie / agy bridge); при превышении соединение падает
+ * по нарушению протокола — ограниченно и диагностируемо, а не молчаливым безграничным ростом.
  */
 export const ACP_MAX_FRAME_BYTES = 64 * 1024 * 1024
 
 /**
- * 按 `\n` 统计当前未完成帧的累计长度，超限时让流报错（调用方据此关闭链路）。
- * `limitBytes` 可注入：生产用 {@link ACP_MAX_FRAME_BYTES}，测试用小上限验证边界。
+ * Считает по `\n` накопленную длину незавершённого кадра и при превышении заставляет поток выдать
+ * ошибку (вызывающий код по ней закрывает соединение).
+ * `limitBytes` можно внедрить: в работе используется {@link ACP_MAX_FRAME_BYTES}, в тестах —
+ * малый предел для проверки границы.
  */
 export function boundedFrameStream(source: ReadableStream<Uint8Array>, limitBytes: number = ACP_MAX_FRAME_BYTES): ReadableStream<Uint8Array> {
   let pending = 0
@@ -692,7 +724,7 @@ export function boundedFrameStream(source: ReadableStream<Uint8Array>, limitByte
       if (pending > limitBytes) {
         controller.error(new AgentLinkError(
           AGY_LINK_ERROR.PROTOCOL_VIOLATION,
-          `ACP 单帧超过上限（>${String(limitBytes)} 字节），判定协议违规并关闭链路`,
+          `Кадр ACP превысил предел (>${String(limitBytes)} байт), зафиксировано нарушение протокола и соединение закрыто`,
         ))
         return
       }
@@ -701,10 +733,10 @@ export function boundedFrameStream(source: ReadableStream<Uint8Array>, limitByte
   }))
 }
 
-/** 把由 ctx.subprocess 启动的子进程 stdio 包装成 ACP JSON-RPC 双向流。 */
+/** Оборачивает stdio подпроцесса, запущенного через ctx.subprocess, в двунаправленный поток ACP JSON-RPC. */
 export function agentStreamFromSubprocess(handle: SubprocessHandle): Stream {
   if (!handle.stdin || !handle.stdout) {
-    throw new AgentLinkError(AGY_LINK_ERROR.LAUNCH_FAILED, '子进程 stdio 不完整（需要 stdin/stdout 均为 pipe），无法建立 ACP 链路')
+    throw new AgentLinkError(AGY_LINK_ERROR.LAUNCH_FAILED, 'stdio подпроцесса неполон (нужны pipe для stdin и stdout), установить соединение ACP нельзя')
   }
   const stdinWeb = Writable.toWeb(handle.stdin) as WritableStream<Uint8Array>
   const stdoutWeb = boundedFrameStream(Readable.toWeb(handle.stdout) as ReadableStream<Uint8Array>)
@@ -712,14 +744,14 @@ export function agentStreamFromSubprocess(handle: SubprocessHandle): Stream {
 }
 
 /**
- * PyInstaller 冻结的官方 exe 需要可写 TEMP。DSH subprocess 会 scrub 父环境，
- * 只显式传入的键会保留；若不转发 TMP/TEMP，bootloader 报
- * `[PYI-…:ERROR] Could not create temporary directory!` 后立刻退出。
+ * Официальному exe, замороженному PyInstaller, нужен записываемый TEMP. DSH subprocess очищает
+ * родительское окружение, и остаются только явно переданные ключи; если не передать TMP/TEMP,
+ * bootloader выдаёт `[PYI-…:ERROR] Could not create temporary directory!` и сразу завершается.
  */
 export function officialAgentEnv(options: {
   binaryDir: string
   tmpDir: string
-  /** 出网代理；留空则不注入任何代理变量（官方进程直连）。 */
+  /** Прокси для выхода в сеть; пустое значение означает, что переменные прокси не внедряются (официальный процесс подключается напрямую). */
   proxy?: ProxySettings | undefined
   parent?: NodeJS.ProcessEnv
 }): NodeJS.ProcessEnv {
@@ -755,13 +787,14 @@ export function officialAgentEnv(options: {
     if (value) env[key] = value
   }
   if (!env.SystemRoot && process.platform === 'win32') env.SystemRoot = 'C:\\Windows'
-  // 代理放在最后合并：用户配置优先；未配置时转发宿主自身的代理环境，避免出现
-  // 「宿主走代理、官方进程直连」的分裂路由（本机直连 Google 不通）。
+  // Прокси объединяется последним: настройки пользователя в приоритете; без них передаётся
+  // прокси-окружение самого хоста, чтобы не возникло расщепления маршрута «хост через прокси,
+  // официальный процесс напрямую» (с этой машины прямое подключение к Google не работает).
   Object.assign(env, options.proxy ? buildProxyEnv(options.proxy) : ambientProxyEnv(parent))
   return env
 }
 
-/** 经 ctx.subprocess 启动官方 ACP server（本文件不触碰 child_process）。 */
+/** Запускает официальный ACP server через ctx.subprocess (этот файл child_process не трогает). */
 export function launchAcpAgent(
   subprocess: SubprocessRuntime,
   options: {
@@ -775,8 +808,9 @@ export function launchAcpAgent(
 ): SubprocessHandle {
   const executable = options.executable
   const binaryDir = dirname(executable)
-  // 官方 zip 带 sibling（如 localharness_external.exe）。cwd 必须是二进制目录，
-  // 否则 Windows 上进程立刻退出，stdout EOF，上层只会看到「ACP 链路已关闭」。
+  // В официальном zip есть соседние файлы (например localharness_external.exe). cwd должен быть
+  // каталогом бинарника, иначе в Windows процесс сразу завершается, stdout даёт EOF, и верхний
+  // уровень видит только «Соединение ACP закрыто».
   const cwd = options.cwd ?? binaryDir
   return subprocess.spawn({
     argv: [executable, ...(options.extraArgs ?? [])],

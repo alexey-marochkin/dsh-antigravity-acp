@@ -1,6 +1,6 @@
 /**
- * 可用性回归（全插件审查第二批）：代理 fetch、下载超时/取消、凭据换发回退与原子写、
- * 额度失败保留旧值、预中止的请求、客户端版本号。
+ * Регрессия удобства использования (вторая серия аудита плагина): проксируемый fetch, тайм-аут и отмена загрузки, резервное обновление учётных данных и атомарная запись,
+ * сохранение прошлого значения при сбое квоты, заранее прерванные запросы, версия клиента.
  */
 import { describe, expect, it } from 'vitest'
 import { join } from 'node:path'
@@ -39,7 +39,7 @@ describe('createProxiedFetch', () => {
     }
   }
 
-  it('配置了 http 代理：经 undici ProxyAgent 发出，且 agent 只建一次', async () => {
+  it('При настроенном http-прокси запрос идёт через undici ProxyAgent, и agent создаётся только один раз', async () => {
     const fake = fakeUndici()
     const direct: string[] = []
     const doFetch = createProxiedFetch(proxy, {
@@ -54,7 +54,7 @@ describe('createProxiedFetch', () => {
     expect(direct).toEqual([])
   })
 
-  it('只有未配置代理或显式排除才使用宿主出口；依赖失败不得直连', async () => {
+  it('Выход хоста используется только без прокси или при явном исключении; при сбое зависимости прямое подключение недопустимо', async () => {
     const direct: string[] = []
     const fallback = async (input: string | URL | Request): Promise<Response> => { direct.push(String(input)); return new Response('direct') }
     const fake = fakeUndici()
@@ -65,21 +65,21 @@ describe('createProxiedFetch', () => {
     expect(fake.calls).toEqual([])
   })
 
-  it('SOCKS5 和 SOCKS5H 都走代理，并保留 SOCKS 用户名密码', async () => {
+  it('SOCKS5 и SOCKS5H идут через прокси с сохранением имени и пароля SOCKS', async () => {
     const fake = fakeUndici()
     const doFetch = createProxiedFetch({ url: 'socks5h://alice:pass@127.0.0.1:1080', bypass: '' }, { loadUndici: async () => fake.undici, fallback: async () => { throw new Error('must not connect directly') } })
     await doFetch('https://example.com')
     expect(fake.agents).toEqual(['socks5://alice:pass@127.0.0.1:1080'])
     expect(fake.calls).toHaveLength(1)
     await doFetch.close()
-    await expect(doFetch('https://example.com')).rejects.toThrow(/已关闭/)
+    await expect(doFetch('https://example.com')).rejects.toThrow(/Передача через прокси закрыта/)
   })
 
-  it('不支持的 SOCKS4 在任何请求发出前失败', () => {
+  it('Неподдерживаемый SOCKS4 даёт сбой до любого запроса', () => {
     expect(() => createProxiedFetch({ url: 'socks4://localhost:1080', bypass: '' })).toThrow(/SOCKS4/)
   })
 
-  it('排除列表匹配：精确主机与通配后缀', () => {
+  it('Сопоставление списка исключений: точный хост и шаблонный суффикс', () => {
     expect(matchesBypass('localhost', 'localhost,127.0.0.1')).toBe(true)
     expect(matchesBypass('localhost', 'localhost:8080,127.0.0.1:7890')).toBe(true)
     expect(matchesBypass('127.0.0.1', '127.0.0.1:7890')).toBe(true)
@@ -91,21 +91,21 @@ describe('createProxiedFetch', () => {
   })
 })
 
-describe('downloadBinary 超时与取消', () => {
+describe('Тайм-аут и отмена downloadBinary', () => {
   const hang = (_url: string, init: { signal?: AbortSignal }): Promise<never> =>
     new Promise((_resolve, reject) => {
       init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
     })
 
-  it('网络挂住时按超时中止，而不是永远等待', async () => {
+  it('При зависании сети запрос прерывается по тайм-ауту, а не ждёт вечно', async () => {
     await expect(downloadBinary('https://dl.google.com/x.zip', { fetchImpl: hang, timeoutMs: 30 })).rejects.toBeDefined()
   })
 
-  it('调用方 signal（插件卸载）可立即取消下载', async () => {
+  it('Signal вызывающей стороны (выгрузка плагина) сразу отменяет загрузку', async () => {
     const controller = new AbortController()
     const pending = downloadBinary('https://dl.google.com/x.zip', { fetchImpl: hang, signal: controller.signal, timeoutMs: 60_000 })
-    controller.abort(new Error('插件已卸载'))
-    await expect(pending).rejects.toThrow('插件已卸载')
+    controller.abort(new Error('Плагин выгружен'))
+    await expect(pending).rejects.toThrow('Плагин выгружен')
   })
 })
 
@@ -124,7 +124,7 @@ const STALE_DOC = JSON.stringify({
   expiry: '2020-01-01T00:00:00.000Z',
 })
 
-describe('ensureAcpCredentials 换发回退', () => {
+describe('Резервное обновление в ensureAcpCredentials', () => {
   function setup() {
     const files = new Map<string, string>([
       [TOKEN_PATH, STALE_DOC],
@@ -150,7 +150,7 @@ describe('ensureAcpCredentials 换发回退', () => {
     }
   }
 
-  it('acp_token.json 里的 refresh_token 被撤销时，回退用 CLI 当前登录态换发', async () => {
+  it('Если refresh_token в acp_token.json отозван, обновление выполняется по текущему состоянию входа CLI', async () => {
     const { files, tried, deps } = setup()
     const result = await ensureAcpCredentials({
       ...deps,
@@ -165,23 +165,23 @@ describe('ensureAcpCredentials 换发回退', () => {
     expect(JSON.parse(files.get(TOKEN_PATH)!)).toMatchObject({ refresh_token: 'fresh-cli-token', token: 'new-access' })
   })
 
-  it('两条都失败时仍按既有降级走（磁盘上有可用凭据就算 ready）', async () => {
+  it('При сбое обоих путей действует прежняя деградация: пригодные учётные данные на диске означают ready', async () => {
     const { deps } = setup()
     const result = await ensureAcpCredentials({ ...deps, refresh: async () => { throw new Error('invalid_grant') } })
     expect(result.ready).toBe(true)
     expect(result.status).toBe('existing')
-    expect(result.note).toMatch(/换发 access token 失败/)
+    expect(result.note).toMatch(/Не удалось обновить access token/)
   })
 })
 
-describe('额度失败保留旧值', () => {
+describe('Сбой квоты сохраняет прошлое значение', () => {
   const CREDITS = JSON.stringify({ status: 'SUCCESS', num_turns: 0, command: { name: 'credits', data: { remaining_credits: 100 } } })
   const USAGE = JSON.stringify({
     status: 'SUCCESS',
     command: { name: 'usage', data: { groups: [{ name: 'Gemini', buckets: [{ name: '5h', window: '5h', remaining_fraction: 0.62 }] }] } },
   })
 
-  it('先成功后失败：读取保留陈旧快照，独立刷新可立刻恢复', async () => {
+  it('Сначала успех, затем сбой: чтение сохраняет устаревший снимок, а отдельное обновление сразу восстанавливает', async () => {
     let call = 0
     const run: CliRun = async (request) => {
       if (request.argv.includes('/credits')) return { exitCode: 0, stdout: CREDITS, stderr: '' }
@@ -197,7 +197,7 @@ describe('额度失败保留旧值', () => {
     expect((await service.refresh()).stale).toBeUndefined()
     const failed = await service.refresh()
     expect(failed).toMatchObject({ status: 'ok', stale: true })
-    expect(failed.staleReason).toMatch(/network down|退出码/)
+    expect(failed.staleReason).toMatch(/network down|код выхода/)
     expect(failed.groups).toHaveLength(1)
     expect((await service.read()).stale).toBe(true)
     expect(call).toBe(2)
@@ -206,9 +206,9 @@ describe('额度失败保留旧值', () => {
     expect(recovered.stale).toBeUndefined()
   })
 
-  it('HTTP 回退路径同样保留上次成功数据：刷新失败不退化为「额度读取失败」', async () => {
+  it('Резервный путь HTTP тоже сохраняет прошлые успешные данные: сбой обновления не превращается в «не удалось прочитать квоту»', async () => {
     let healthy = true
-    const SUMMARY = { groups: [{ displayName: 'Gemini 模型', buckets: [{ bucketId: '5h', displayName: '5 小时', window: '5h', remainingFraction: 0.625 }] }] }
+    const SUMMARY = { groups: [{ displayName: 'Модель Gemini', buckets: [{ bucketId: '5h', displayName: '5 часов', window: '5h', remainingFraction: 0.625 }] }] }
     const json = (value: unknown): Response => new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } })
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input)
@@ -221,8 +221,8 @@ describe('额度失败保留旧值', () => {
     }
     const deps = {
       homedir: () => HOME,
-      // 只提供 CLI 登录态（token 新鲜，不需要换发）；其余路径一律 ENOENT，
-      // 不触碰真实文件（包括本机真实存在的 agy.exe）。
+      // Предоставляется только состояние входа CLI (token свежий, обновление не нужно); все прочие пути дают ENOENT,
+      // реальные файлы не затрагиваются (включая реально существующий на машине agy.exe).
       readFileImpl: async (path: string) => {
         if (path.endsWith('antigravity-oauth-token')) {
           return JSON.stringify({ token: { access_token: 'A', expiry: '2099-01-01T00:00:00Z' } })
@@ -241,13 +241,13 @@ describe('额度失败保留旧值', () => {
     expect(first.groups).toHaveLength(1)
     healthy = false
     const failed = await service.refresh()
-    // 与 CLI 主路径同一条 stale 保留语义：显示旧数据 + stale 标记，而不是整页报错。
+    // Та же семантика сохранения stale, что и на основном пути CLI: показываются старые данные с меткой stale, а не ошибка на всю панель.
     expect(failed).toMatchObject({ status: 'ok', stale: true })
-    expect(failed.staleReason).toMatch(/HTTP 500|失败/)
+    expect(failed.staleReason).toMatch(/HTTP 500|ошибка/)
     expect(failed.groups).toHaveLength(1)
   })
 
-  it('同一 tick 的快照读取不拦截真正的上游刷新', async () => {
+  it('Чтение снимка в том же tick не блокирует настоящее обновление вышестоящей стороны', async () => {
     let call = 0
     const run: CliRun = async (request) => {
       if (request.argv.includes('/credits')) return { exitCode: 0, stdout: CREDITS, stderr: '' }
@@ -260,19 +260,19 @@ describe('额度失败保留旧值', () => {
     const service = ctx.get(AGY_QUOTA_SERVICE) as AgYQuotaService
     await service.refresh()
     const before = call
-    // 快照与上游分别走 read / refresh，两者可同时执行。
+    // Снимок и вышестоящая сторона работают через read / refresh, и оба могут выполняться одновременно.
     const cached = service.read()
     const forced = service.refresh()
     const [a, b] = await Promise.all([cached, forced])
     expect(a.groups).toHaveLength(1)
     expect(b.groups).toHaveLength(1)
-    // force 必须触发一次真实的 CLI 取数，而不是拿缓存在途读取的结果直接返回。
+    // force должен вызвать реальное получение данных через CLI, а не вернуть результат незавершённого чтения из кэша.
     expect(call).toBe(before + 1)
   })
 })
 
-describe('AgentLink 细节', () => {
-  it('signal 已中止时不发出请求', async () => {
+describe('Детали AgentLink', () => {
+  it('При уже прерванном signal запрос не отправляется', async () => {
     const written: AnyMessage[] = []
     const stream: Stream = {
       readable: new ReadableStream<AnyMessage>(),
@@ -280,14 +280,14 @@ describe('AgentLink 细节', () => {
     }
     const link = new AgentLink({ stream })
     const controller = new AbortController()
-    controller.abort(new Error('用户取消'))
+    controller.abort(new Error('Отменено пользователем'))
     await expect(link.request('session/prompt', {}, { signal: controller.signal })).rejects.toMatchObject({
       code: AGY_LINK_ERROR.REQUEST_TIMEOUT,
     })
     expect(written).toEqual([])
   })
 
-  it('clientInfo 版本取自 package.json，而不是硬编码的 0.1.0', async () => {
+  it('Версия clientInfo берётся из package.json, а не хардкодится как 0.1.0', async () => {
     const { readFileSync } = await import('node:fs')
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
     expect(AGY_CLIENT_INFO.version).toBe(pkg.version)

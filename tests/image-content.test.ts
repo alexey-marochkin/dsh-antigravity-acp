@@ -12,11 +12,11 @@ describe('host-owned native image transport', () => {
   it('sends verified image bytes as ACP image content, not a JSON replacement', async () => {
     const readImage = vi.fn(async () => ({ ref, data }))
     const result = await buildPromptWithImages(undefined, [createUserMessage({ content: [block], source: { kind: 'user' } })], [], { readImage, supported: true })
-    // 图片仍是原生字节块（跟随消息信封），不是 JSON 文本替换。
+    // Изображение остаётся нативным блоком байтов (следует за конвертом сообщения), а не заменой JSON-текста.
     expect(result.filter((item) => item.type === 'image')).toEqual([
       { type: 'image', mimeType: 'image/png', data: data.toString('base64') },
     ])
-    // 末尾是当前请求强调块：最新用户消息被明确标出，避免被历史注入块淹没。
+    // В конце идёт акцентный блок текущего запроса: последнее сообщение пользователя явно выделено, чтобы его не затопили внедрённые блоки истории.
     expect(result.at(-1)).toMatchObject({ type: 'text', text: expect.stringContaining('<dsh-current-request>') })
     expect(readImage).toHaveBeenCalledWith(ref, undefined)
     expect(result.filter((item) => item.type === 'text').some((item) => item.text.includes(data.toString('base64')))).toBe(false)
@@ -29,7 +29,7 @@ describe('host-owned native image transport', () => {
   it('offloaded image remains explicit text and is never read', async () => {
     const readImage = vi.fn()
     const result = await buildToolResultContent([{ ...block, offloaded: true }], { readImage, supported: false })
-    expect(result).toEqual([{ type: 'text', text: expect.stringContaining('没有发送图像像素') }])
+    expect(result).toEqual([{ type: 'text', text: expect.stringContaining('пиксели изображения в этот раз не отправлялись') }])
     expect(readImage).not.toHaveBeenCalled()
   })
   it('rejects unavailable capability and mismatched attachments', async () => {
@@ -46,16 +46,16 @@ describe('host-owned native image transport', () => {
     const readImage = vi.fn(async () => ({ ref, data }))
     const onHistoryTruncated = vi.fn()
     const oldWithImage = createUserMessage({ content: [{ type: 'text', text: 'old '.repeat(600) }, block], source: { kind: 'user' } })
-    const latest = createUserMessage({ content: [{ type: 'text', text: '继续执行最新任务' }], source: { kind: 'user' } })
+    const latest = createUserMessage({ content: [{ type: 'text', text: 'Продолжи выполнение последней задачи' }], source: { kind: 'user' } })
     const result = await buildPromptWithImages(undefined, [oldWithImage, latest], [], {
       readImage,
       supported: true,
-      maxPromptBytes: 4_000,
+      maxPromptBytes: 5_000,
       onHistoryTruncated,
     })
     expect(readImage).not.toHaveBeenCalled()
     expect(onHistoryTruncated).toHaveBeenCalledWith(expect.objectContaining({ omittedCount: 1 }))
-    expect(result.at(-1)).toMatchObject({ type: 'text', text: expect.stringContaining('继续执行最新任务') })
+    expect(result.at(-1)).toMatchObject({ type: 'text', text: expect.stringContaining('Продолжи выполнение последней задачи') })
   })
   it('rejects oversized delta prompts with AGY_PROMPT_TOO_LARGE', async () => {
     const huge = createUserMessage({ content: [{ type: 'text', text: 'x'.repeat(5_000) }], source: { kind: 'user' } })

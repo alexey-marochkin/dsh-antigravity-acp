@@ -1,4 +1,4 @@
-/** ACP 运行时的内存状态与耗时；读取不触发连接，不保存聊天或工具参数。 */
+/** Состояние ACP-рантайма в памяти и замеры времени; чтение не инициирует подключение и не сохраняет чат или аргументы инструментов. */
 import { redactSensitiveText } from './redact.js'
 
 export interface AcpLifecycleSnapshot {

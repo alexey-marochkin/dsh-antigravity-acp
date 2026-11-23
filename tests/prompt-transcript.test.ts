@@ -1,10 +1,10 @@
 /**
- * prompt 组装：历史重放说明 + 当前请求强调。
+ * Сборка prompt: описание повтора истории + акцент текущего запроса.
  *
- * 回归背景（2026-10-22，session-d7aa3ea4）：新用户回合仍然把整段 DSH 历史
- * （含上一轮大量工具轨迹）重放进同一条 ACP prompt，而用户消息之后还跟着
- * time-context / runtime-context / hindsight 等注入块。不声明边界时官方 agent
- * 会顺着历史里未完成的任务继续跑，表现为「用户后续的话没传过去」。
+ * Контекст регрессии (2026-10-22, session-d7aa3ea4): новый ход пользователя по-прежнему воспроизводил всю историю DSH
+ * (включая массу трасс инструментов прошлого раунда) в один prompt ACP, а после сообщения пользователя шли
+ * внедрённые блоки time-context / runtime-context / hindsight. Без объявления границ официальный agent
+ * продолжал незавершённые задачи из истории, что выглядело как «последующие слова пользователя не дошли».
  */
 import { describe, expect, it } from 'vitest'
 import { createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -28,7 +28,7 @@ function user(text: string): RequestMessage {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 }
 
-/** DSH 在用户消息之后追加的注入块：role 仍是 user，但 source.kind 不是 user。 */
+/** Внедрённый DSH блок после сообщения пользователя: role по-прежнему user, но source.kind не user. */
 function injected(text: string, kind: string): RequestMessage {
   return { role: 'user', content: [{ type: 'text', text }], source: { kind } } as unknown as RequestMessage
 }
@@ -37,24 +37,24 @@ function textOf(blocks: readonly ContentBlock[]): string[] {
   return blocks.flatMap((block) => (block.type === 'text' ? [block.text] : []))
 }
 
-describe('当前请求强调', () => {
-  it('取最新真实用户消息，而不是其后追加的时间/运行时注入块', () => {
+describe('Акцент текущего запроса', () => {
+  it('Берётся последнее реальное сообщение пользователя, а не добавленный после него блок времени/рантайма', () => {
     const messages = [
-      user('把 Google 那个改成 AI Studio'),
-      injected('准备第 8 轮、第 1 步时采样的时间：…', 'time-context'),
+      user('Поменяй тот Google на AI Studio'),
+      injected('Время, снятое при подготовке 8-го раунда, 1-го шага: …', 'time-context'),
       injected('Current runtime context. This snapshot supersedes…', 'runtime-context'),
     ]
-    expect(latestUserRequest(messages)?.content).toEqual([{ type: 'text', text: '把 Google 那个改成 AI Studio' }])
+    expect(latestUserRequest(messages)?.content).toEqual([{ type: 'text', text: 'Поменяй тот Google на AI Studio' }])
 
     const current = textOf(buildPromptContent(undefined, messages)).at(-1)
     expect(current?.startsWith('<dsh-current-request>')).toBe(true)
-    expect(current).toContain('把 Google 那个改成 AI Studio')
-    expect(current).not.toContain('准备第 8 轮')
+    expect(current).toContain('Поменяй тот Google на AI Studio')
+    expect(current).not.toContain('Подготовка 8-го раунда')
     expect(current).not.toContain('Current runtime context')
   })
 
-  it('当前请求块位于最后，历史说明块位于所有消息信封之前', () => {
-    const blocks = buildPromptContent(undefined, [user('第一问'), injected('快照', 'time-context')])
+  it('Блок текущего запроса идёт последним, блок описания истории — перед всеми конвертами сообщений', () => {
+    const blocks = buildPromptContent(undefined, [user('Первый вопрос'), injected('Снимок', 'time-context')])
     const texts = textOf(blocks)
     const historyIndex = texts.findIndex((text) => text.startsWith(HISTORY_OPEN))
     const currentIndex = texts.findIndex((text) => text.startsWith('<dsh-current-request>'))
@@ -64,21 +64,21 @@ describe('当前请求强调', () => {
     expect(currentIndex).toBe(texts.length - 1)
   })
 
-  it('两个说明块都不参与消息逆解析，当前请求不会重复计入 entries', () => {
+  it('Оба блока описания не участвуют в обратном разборе сообщений, текущий запрос не учитывается в entries дважды', () => {
     const messages: RequestMessage[] = [
-      user('第一问'),
-      createToolResultMessage({ callId: ToolCallId('call-a'), content: [{ type: 'text', text: '结果' }], isError: false }),
-      injected('第 2 轮时间快照', 'time-context'),
+      user('Первый вопрос'),
+      createToolResultMessage({ callId: ToolCallId('call-a'), content: [{ type: 'text', text: 'Результат' }], isError: false }),
+      injected('Снимок времени 2-го раунда', 'time-context'),
     ]
-    const blocks = buildPromptContent('系统提示', messages)
+    const blocks = buildPromptContent('Системный промпт', messages)
     const parsed = parsePromptTranscript(blocks)
-    expect(parsed.system).toBe('系统提示')
+    expect(parsed.system).toBe('Системный промпт')
     expect(parsed.entries.map((entry) => entry.role)).toEqual(['user', 'tool', 'user'])
-    expect(parsed.entries[0]?.content).toEqual([{ type: 'text', text: '第一问' }])
+    expect(parsed.entries[0]?.content).toEqual([{ type: 'text', text: 'Первый вопрос' }])
   })
 
-  it('注入块不会被误判成历史说明或策略块', () => {
-    const blocks = buildPromptContent(undefined, [user('问'), injected('时间快照', 'time-context')])
+  it('Внедрённый блок не принимается за описание истории или блок политики', () => {
+    const blocks = buildPromptContent(undefined, [user('Вопрос'), injected('Снимок времени', 'time-context')])
     const texts = textOf(blocks)
     expect(texts.some((text) => text.includes(TOOL_POLICY_TEXT))).toBe(true)
     expect(texts.filter((text) => text.startsWith(HISTORY_OPEN))).toHaveLength(1)
@@ -86,10 +86,10 @@ describe('当前请求强调', () => {
   })
 })
 
-describe('取不到用户请求的情形', () => {
-  it('只有工具结果时没有当前请求块，也没有历史说明', () => {
+describe('Случаи, когда запрос пользователя не извлечь', () => {
+  it('При одних только результатах инструментов нет ни блока текущего запроса, ни описания истории', () => {
     const messages: RequestMessage[] = [
-      createToolResultMessage({ callId: ToolCallId('call-a'), content: [{ type: 'text', text: '结果' }], isError: false }),
+      createToolResultMessage({ callId: ToolCallId('call-a'), content: [{ type: 'text', text: 'Результат' }], isError: false }),
     ]
     expect(currentRequestBlock(messages)).toBeUndefined()
     const texts = textOf(buildPromptContent(undefined, messages))
@@ -97,56 +97,56 @@ describe('取不到用户请求的情形', () => {
     expect(texts.some((text) => text.startsWith('<dsh-current-request>'))).toBe(false)
   })
 
-  it('消息为空时不产生历史说明与当前请求块', () => {
+  it('При пустых сообщениях не создаются ни описание истории, ни блок текущего запроса', () => {
     const texts = textOf(buildPromptContent(undefined, []))
     expect(texts.some((text) => text.startsWith(HISTORY_OPEN))).toBe(false)
     expect(texts.some((text) => text.startsWith('<dsh-current-request>'))).toBe(false)
   })
 
-  it('一次性用户输入（无 source）按当前请求处理', () => {
-    const oneShot = { role: 'user', content: [{ type: 'text', text: '一次性输入' }] } as unknown as RequestMessage
+  it('Разовый ввод пользователя (без source) обрабатывается как текущий запрос', () => {
+    const oneShot = { role: 'user', content: [{ type: 'text', text: 'Разовый ввод' }] } as unknown as RequestMessage
     expect(latestUserRequest([oneShot])).toBe(oneShot)
-    expect(textOf(buildPromptContent(undefined, [oneShot])).at(-1)).toContain('一次性输入')
+    expect(textOf(buildPromptContent(undefined, [oneShot])).at(-1)).toContain('Разовый ввод')
   })
 
-  it('图片请求在强调块里注明附件位置，不重复发送字节', () => {
+  it('Запрос изображения указывает положение вложения в акцентном блоке и не переотправляет байты', () => {
     const imageMessage = createUserMessage({
       content: [{ type: 'image', attachment: { attachmentId: 'sha256:x', mediaType: 'image/png', bytes: 1, width: 1, height: 1 } as unknown as ImageAttachmentRef }],
       source: { kind: 'user' },
     })
     const current = currentRequestBlock([imageMessage])
     expect(current?.type).toBe('text')
-    expect(current?.type === 'text' ? current.text : '').toContain('附带图片')
+    expect(current?.type === 'text' ? current.text : '').toContain('приложено изображение')
   })
 })
 
-describe('prompt 字节预算与头尾锚点', () => {
-  it('头部锚点位于历史说明之前，且不重复计入逆解析结果', () => {
-    const blocks = buildPromptContent(undefined, [user('第一问'), user('最新指令')])
+describe('Бюджет байтов prompt и якоря начала и конца', () => {
+  it('Якорь начала идёт перед описанием истории и не учитывается в обратном разборе дважды', () => {
+    const blocks = buildPromptContent(undefined, [user('Первый вопрос'), user('Последняя инструкция')])
     const texts = textOf(blocks)
     const anchorIndex = texts.findIndex((text) => text.startsWith(CURRENT_REQUEST_ANCHOR_OPEN))
     const historyIndex = texts.findIndex((text) => text.startsWith(HISTORY_OPEN))
     expect(anchorIndex).toBeGreaterThanOrEqual(0)
     expect(anchorIndex).toBeLessThan(historyIndex)
-    expect(texts[anchorIndex]).toContain('最新指令')
+    expect(texts[anchorIndex]).toContain('Последняя инструкция')
     expect(parsePromptTranscript(blocks).entries).toHaveLength(2)
   })
 
-  it('历史超出单次 prompt 字节预算时从最旧消息裁剪，完整保留最新消息与请求锚点', () => {
-    const oldTask = user(`UNIQUE_OLD_TASK_MARKER：${'x'.repeat(2_000)}`)
-    const middle = user(`中间步骤：${'y'.repeat(2_000)}`)
-    const latest = user('请你继续帮我测试归一化统计量')
-    const blocks = buildPromptContent('系统提示', [oldTask, middle, latest], [], 5_000)
+  it('Если история превышает бюджет байтов одного prompt, она обрезается с самых старых сообщений, а последние сообщения и якорь запроса сохраняются полностью', () => {
+    const oldTask = user(`UNIQUE_OLD_TASK_MARKER:${'x'.repeat(2_000)}`)
+    const middle = user(`Промежуточный шаг: ${'y'.repeat(2_000)}`)
+    const latest = user('Продолжай помогать мне тестировать нормированную статистику')
+    const blocks = buildPromptContent('Системный промпт', [oldTask, middle, latest], [], 5_000)
     const texts = textOf(blocks)
     expect(promptContentUtf8Bytes(blocks)).toBeLessThanOrEqual(5_000)
     expect(texts.some((text) => text.startsWith(HISTORY_TRUNCATED_OPEN))).toBe(true)
     expect(texts.some((text) => text.includes('UNIQUE_OLD_TASK_MARKER'))).toBe(false)
-    expect(texts.some((text) => text.includes('请你继续帮我测试归一化统计量'))).toBe(true)
-    expect(texts.at(-1)).toContain('请你继续帮我测试归一化统计量')
+    expect(texts.some((text) => text.includes('Продолжай помогать мне тестировать нормированную статистику'))).toBe(true)
+    expect(texts.at(-1)).toContain('Продолжай помогать мне тестировать нормированную статистику')
     expect(texts.some((text) => text.startsWith(CURRENT_REQUEST_ANCHOR_OPEN))).toBe(true)
   })
 
-  it('固定开销或单条消息本身超出预算时显式报 AGY_PROMPT_TOO_LARGE', () => {
+  it('Если фиксированные издержки или одно сообщение превышают бюджет, явно выдаётся AGY_PROMPT_TOO_LARGE', () => {
     const huge = buildPromptContent(undefined, [user('a'.repeat(5_000))], [])
     expect(() => assertPromptWithinBudget(huge, 1_000)).toThrowError(expect.objectContaining({ code: 'AGY_PROMPT_TOO_LARGE' }))
   })

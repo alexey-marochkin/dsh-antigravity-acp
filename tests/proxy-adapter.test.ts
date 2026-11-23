@@ -25,8 +25,8 @@ async function collect(stream: AsyncIterable<StreamChunk>) {
   return chunks
 }
 
-describe('代理模式流式工具与签名', () => {
-  it('设置页强制刷新绕过代理目录缓存，发现失败向设置页报告', async () => {
+describe('Потоковые инструменты и подписи режима прокси', () => {
+  it('Принудительное обновление страницы настроек обходит кэш каталога прокси, а сбой обнаружения сообщается странице', async () => {
     const request = vi.fn(async () => new Response(JSON.stringify({ models: { 'gemini-3.8-flash': {} } })))
     const instance = new AntigravityProxyAdapter({
       credential: { credential: async () => ({ accessToken: 'synthetic', source: 'login', updatedAt: 'x' }) },
@@ -40,7 +40,7 @@ describe('代理模式流式工具与签名', () => {
     request.mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
     await expect(instance.discoverModels(true)).rejects.toMatchObject({ code: 'UPSTREAM' })
   })
-  it.each([false, true])('省略 id 的并行调用保持独立，跨 SSE 帧=%s', async (separateFrames) => {
+  it.each([false, true])('Параллельные вызовы без id остаются независимыми, по разным кадрам SSE=%s', async (separateFrames) => {
     const parts = ['Paris', 'London'].map(city => ({ functionCall: { name: 'weather', args: { city } } }))
     const events = separateFrames ? parts.map(part => event([part], 'STOP')) : [event(parts, 'STOP')]
     const chunks = await collect(adapter(events).stream(options))
@@ -49,7 +49,7 @@ describe('代理模式流式工具与签名', () => {
     expect(new Set(calls.map(call => call.id)).size).toBe(2)
   })
 
-  it('不同 id 的完整调用和同 id 的字符串参数分片都可组装', async () => {
+  it('Собираются и полные вызовы с разными id, и фрагменты строковых параметров с одним id', async () => {
     const chunks = await collect(adapter([
       event([{ functionCall: { id: 'one', name: 'weather', args: '{"city":' } }]),
       event([{ functionCall: { id: 'one', args: '"Paris"}' } }]),
@@ -61,7 +61,7 @@ describe('代理模式流式工具与签名', () => {
     ])
   })
 
-  it('省略 args 的零参数并行调用独立，跨轮自动 id 不重用', async () => {
+  it('Параллельные вызовы без аргументов с опущенным args независимы, автоматический id не переиспользуется между ходами', async () => {
     const instance = adapter([event([{ functionCall: { name: 'ping' } }, { functionCall: { name: 'pong' } }], 'STOP')])
     const ids: string[] = []
     for (let round = 0; round < 2; round++) {
@@ -73,7 +73,7 @@ describe('代理模式流式工具与签名', () => {
     expect(new Set(ids).size).toBe(4)
   })
 
-  it.each(['reasoning', 'text'] as const)('%s 块的后到签名进入历史回放元数据', async (kind) => {
+  it.each(['reasoning', 'text'] as const)('Запоздалая подпись блока %s попадает в метаданные повтора истории', async (kind) => {
     const thought = kind === 'reasoning'
     const chunks = await collect(adapter([
       event([{ text: 'first', thought }]),
@@ -83,7 +83,7 @@ describe('代理模式流式工具与签名', () => {
     expect(finish?.replayState?.blocks).toEqual([{ kind, signature: 'late-signature' }])
   })
 
-  it('工具 STOP 结束为 tool-calls，真实宿主结果可回填续轮', async () => {
+  it('Остановка инструмента STOP завершается как tool-calls, реальный результат хоста можно передать обратно в продолжение', async () => {
     const chunks = await collect(adapter([event([
       { functionCall: { name: 'read', args: { path: 'a' } }, thoughtSignature: 'tool-signature' },
       { functionCall: { name: 'read', args: { path: 'b' } } },
@@ -104,7 +104,7 @@ describe('代理模式流式工具与签名', () => {
     ])
   })
 
-  it('无 thought 标记的后到 8KB 签名仍属于原 thinking 块', async () => {
+  it('Запоздалая подпись 8 КБ без метки thought всё равно относится к исходному блоку thinking', async () => {
     const signature = 's'.repeat(8192)
     const chunks = await collect(adapter([
       event([{ text: 'thinking', thought: true }]),
@@ -119,7 +119,7 @@ describe('代理模式流式工具与签名', () => {
     { status: 401, code: 'UNAUTHENTICATED' },
     { code: 401, status: 'UNAUTHENTICATED' },
     { code: 403, status: 'PERMISSION_DENIED' },
-  ])('SSE 鉴权错误换发一次并重试：%j', async error => {
+  ])('Ошибка аутентификации SSE: одно обновление и повтор: %j', async error => {
     const credential = vi.fn(async (_signal?: AbortSignal, _refresh?: { forceRefresh?: boolean }) => ({ accessToken: 'synthetic', source: 'login' as const, updatedAt: 'x' }))
     const request = vi.fn()
       .mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ error })}\n\n`))
@@ -131,7 +131,7 @@ describe('代理模式流式工具与签名', () => {
     expect(credential.mock.calls.map(call => call[1])).toEqual([undefined, { forceRefresh: true }])
   })
 
-  it('已出文本后鉴权失败不重新派发生成', async () => {
+  it('Сбой аутентификации после начавшегося текста не запускает генерацию заново', async () => {
     const request = vi.fn(async () => new Response([
       `data: ${JSON.stringify(event([{ text: 'partial' }]))}\n\n`,
       'data: {"error":{"code":401,"status":"UNAUTHENTICATED"}}\n\n',
@@ -141,31 +141,31 @@ describe('代理模式流式工具与签名', () => {
     expect(request).toHaveBeenCalledTimes(1)
   })
 
-  it('SSE 限流保留 HTTP 状态和 RATE_LIMIT 分类', async () => {
+  it('Ограничение SSE сохраняет HTTP-статус и категорию RATE_LIMIT', async () => {
     const chunks = await collect(adapter([{ error: { code: 429, status: 'RESOURCE_EXHAUSTED' } }]).stream(options))
     expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429 } } })
   })
 
-  it('HTTP 429 区分配额耗尽与普通限流文案，并脱敏上游原话', async () => {
+  it('HTTP 429 различает исчерпание квоты и обычное ограничение и обезличивает слова вышестоящего API', async () => {
     const respond = (body: string) => new AntigravityProxyAdapter({
       credential: { credential: async () => ({ accessToken: 'synthetic', source: 'login', updatedAt: 'x' }) },
       transport: { request: async () => new Response(body, { status: 429 }) },
     })
     await expect(collect(respond('Resource has been exhausted for this project').stream(options))).rejects.toMatchObject({
-      code: 'RATE_LIMIT', failure: { status: 429 }, message: expect.stringContaining('配额或容量已耗尽'),
+      code: 'RATE_LIMIT', failure: { status: 429 }, message: expect.stringContaining('квота или ёмкость исчерпаны'),
     })
     await expect(collect(respond('You have exhausted your capacity for today').stream(options))).rejects.toMatchObject({
-      code: 'RATE_LIMIT', message: expect.stringContaining('配额或容量已耗尽'),
+      code: 'RATE_LIMIT', message: expect.stringContaining('квота или ёмкость исчерпаны'),
     })
     const ordinary = await collect(respond('Slow down: too many requests. Bearer abcdefgh12345678').stream(options)).catch((error: unknown) => error)
     expect(ordinary).toMatchObject({ code: 'RATE_LIMIT', failure: { status: 429 } })
-    expect((ordinary as Error).message).toContain('代理模式请求被上游拒绝（429）')
+    expect((ordinary as Error).message).toContain('Запрос режима прокси отклонён вышестоящим API (429)')
     expect((ordinary as Error).message).toContain('Slow down')
-    expect((ordinary as Error).message).not.toContain('配额或容量已耗尽')
+    expect((ordinary as Error).message).not.toContain('квота или ёмкость исчерпаны')
     expect((ordinary as Error).message).not.toContain('abcdefgh12345678')
   })
 
-  it('文本已到但缺少完成标记时不伪装成功；DONE 可终止保持打开的 SSE', async () => {
+  it('Если текст пришёл без метки завершения, успех не подделывается; DONE может завершить открытый SSE', async () => {
     await expect(collect(adapter([event([{ text: 'partial' }])]).stream(options))).rejects.toMatchObject({ code: 'TRANSPORT' })
     const cancel = vi.fn()
     const instance = new AntigravityProxyAdapter({
@@ -179,7 +179,7 @@ describe('代理模式流式工具与签名', () => {
     expect(cancel).toHaveBeenCalled()
   })
 
-  it.each([0, 1])('Claude 中断的历史工具批次保留 %i 个已知结果，其他标记无结果', async (resultCount) => {
+  it.each([0, 1])('Прерванный пакет инструментов Claude сохраняет %i известных результатов, остальные помечаются без результата', async (resultCount) => {
     const claudeModel = 'antigravity-claude-sonnet-5-5'
     const assistant = createAssistantMessage({ content: [
       { type: 'tool-call', id: ToolCallId('call-a'), name: 'lookup_a', arguments: '{}' },
@@ -189,7 +189,7 @@ describe('代理模式流式工具与签名', () => {
     const historicalMessages: AdapterRequestOptions['messages'] = [assistant, ...(resultCount ? [result] : [])]
     const claude = { ...options, model: claudeModel, messages: historicalMessages }
     await expect(buildProxyGeneratePayload(claude, {}, createProxySessionStore(), 1))
-      .rejects.toMatchObject({ code: 'INVALID_ARGS', message: expect.stringContaining('工具批次结果不完整') })
+      .rejects.toMatchObject({ code: 'INVALID_ARGS', message: expect.stringContaining('пакета инструментов Claude неполны') })
     const messages: AdapterRequestOptions['messages'] = [...historicalMessages, { role: 'user', content: [{ type: 'text', text: 'next' }] }]
     const wire = await buildProxyGeneratePayload({ ...claude, messages }, {}, createProxySessionStore(), 1)
     expect(wire.request.contents).toMatchObject([
@@ -203,14 +203,14 @@ describe('代理模式流式工具与签名', () => {
     ])
   })
 
-  it('HTTP 拒绝显示状态但不转发原始响应正文', async () => {
+  it('HTTP-отказ показывает статус, но не передаёт исходное тело ответа', async () => {
     const request = vi.fn(async () => Response.json({ error: { message: 'private synthetic upstream data' } }, { status: 400 }))
     const instance = new AntigravityProxyAdapter({ credential: { credential: async () => ({ accessToken: 'synthetic', source: 'login', updatedAt: 'x' }) }, transport: { request } })
-    await expect(collect(instance.stream(options))).rejects.toMatchObject({ code: 'PROTOCOL_DRIFT', message: '上游返回了意外状态（HTTP 400）' })
+    await expect(collect(instance.stream(options))).rejects.toMatchObject({ code: 'PROTOCOL_DRIFT', message: 'Вышестоящий API вернул неожиданный статус (HTTP 400)' })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
-  it('HTTP 400 的 SSE 上下文错误进入压缩分类', async () => {
+  it('Ошибка контекста SSE с HTTP 400 попадает в категорию сжатия', async () => {
     const instance = new AntigravityProxyAdapter({
       credential: { credential: async () => ({ accessToken: 'synthetic', source: 'login', updatedAt: 'x' }) },
       transport: { request: async () => new Response('data: {"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"message":"too many tokens"}]}}\n\n', { status: 400 }) },
@@ -218,7 +218,7 @@ describe('代理模式流式工具与签名', () => {
     await expect(collect(instance.stream(options))).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED' })
   })
 
-  it('不可恢复的代理配置错误不做三轮网络重试', async () => {
+  it('Неисправимая ошибка конфигурации прокси не проходит три сетевых повтора', async () => {
     const request = vi.fn(async () => { throw new ProxyTransportError('proxy-unsupported', 'synthetic') })
     const instance = new AntigravityProxyAdapter({ credential: { credential: async () => ({ accessToken: 'synthetic', source: 'login', updatedAt: 'x' }) }, transport: { request } })
     await expect(collect(instance.stream(options))).rejects.toMatchObject({ code: 'AGY_INVALID_PROXY' })
@@ -226,8 +226,8 @@ describe('代理模式流式工具与签名', () => {
   })
 })
 
-describe('代理凭据取消', () => {
-  it('获取凭据时取消不被误报为 AUTH，也不等待不响应的后端', async () => {
+describe('Отмена учётных данных прокси', () => {
+  it('Отмена при получении учётных данных не выдаётся за AUTH и не ждёт неотвечающий бэкенд', async () => {
     const controller = new AbortController()
     const credential = vi.fn(async () => new Promise<never>(() => {}))
     const request = vi.fn()
@@ -239,8 +239,8 @@ describe('代理凭据取消', () => {
   })
 })
 
-describe('代理模型设置与调用准备', () => {
-  it('经 DSH Core 保留混合档位家族的图片，再按实际路由校验', async () => {
+describe('Настройки моделей прокси и подготовка вызова', () => {
+  it('DSH Core сохраняет изображения для семейств со смешанными уровнями, затем они проверяются по фактическому маршруту', async () => {
     const image = { attachmentId: 'test-image', mediaType: 'image/png', width: 1, height: 1, bytes: 3 } as ImageAttachmentRef
     const reader: ProxyAttachmentReader = { readImage: vi.fn(), readImageRequest: vi.fn(async () => ({ data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' })) }
     let attachments: ProxyAttachmentReader | undefined = reader
@@ -265,11 +265,11 @@ describe('代理模型设置与调用准备', () => {
       ctx.llm.registerAdapter([PROXY_PROVIDER_ID], instance)
       const ready = await ctx.llm.prepareCall({ provider: PROXY_PROVIDER_ID, model: neon, reasoningEffort: ReasoningEffortId('medium') })
       expect(ready).toMatchObject({ context: { contextWindow: 524288 }, inputModalities: ['text', 'image'] })
-      expect(ready.config.maxTokens).toBeUndefined() // output maximum is not a request default
+      expect(ready.config.maxTokens).toBeUndefined() // максимум вывода — не значение запроса по умолчанию
       await collect(ready.stream({ ...ready.config, messages }))
       expect(String(request.mock.lastCall?.[0].body)).toContain('"inlineData":{"mimeType":"image/png","data":"AQID"}')
       const rejected = await collect(ctx.llm.stream({ provider: PROXY_PROVIDER_ID, model: neon, messages, reasoningEffort: ReasoningEffortId('xhigh') }))
-      expect(rejected.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'UNSUPPORTED_MODALITY', message: expect.stringContaining('档位不支持图片') } } })
+      expect(rejected.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'UNSUPPORTED_MODALITY', message: expect.stringContaining('не поддерживают ввод изображений') } } })
     } finally { await fiber.dispose() }
     attachments = undefined
     expect((await instance.resolveModel(PROXY_PROVIDER_ID, hydrogen)).inputModalities).toEqual(['text'])
@@ -277,7 +277,7 @@ describe('代理模型设置与调用准备', () => {
     expect(request).toHaveBeenCalledTimes(2)
   })
 
-  it('设置目录公布已观测的 Hydrogen 和 Neon，派发精确档位 ID', async () => {
+  it('Каталог настроек объявляет наблюдённые Hydrogen и Neon и передаёт точный ID уровня', async () => {
     const request = vi.fn(async ({ url }: { url: string; body: string | Uint8Array }) => url.includes('fetchAvailableModels')
       ? Response.json({ models: {
         'gemini-4-hydrogen-medium': {}, 'gemini-4-hydrogen-xhigh': {},
@@ -303,7 +303,7 @@ describe('代理模型设置与调用准备', () => {
     expect(request).toHaveBeenCalledTimes(2)
   })
 
-  it('目录不再单独限 256 KiB，超过普通响应预算时报告目录错误', async () => {
+  it('Каталог больше не ограничен отдельно 256 КиБ; при превышении обычного бюджета ответа сообщается ошибка каталога', async () => {
     let metadataBytes = 300 * 1024
     const request = vi.fn(async () => Response.json({ models: {
       'gemini-3.8-flash-medium': { upstreamMetadata: 'x'.repeat(metadataBytes) },
@@ -315,13 +315,13 @@ describe('代理模型设置与调用准备', () => {
     expect((await instance.discoverModels()).map(row => row.id)).toEqual([model])
     metadataBytes = 8 * 1024 * 1024
     await expect(instance.discoverModels(true)).rejects.toMatchObject({
-      code: 'REQUEST_LIMIT', message: '读取代理模式模型目录失败：代理模式响应超出字节上限（8 MiB）',
+      code: 'REQUEST_LIMIT', message: 'Не удалось прочитать каталог моделей режима прокси: Ответ режима прокси превысил лимит байтов (8 MiB)',
     })
     expect((await instance.listModels(PROXY_PROVIDER_ID)).map(row => row.id)).toEqual([model])
     expect(request).toHaveBeenCalledTimes(2)
   })
 
-  it('目录排除停用模型与档位，准备与派发只使用观测到的档位', async () => {
+  it('Каталог исключает отключённые модели и уровни; подготовка и передача используют только наблюдённые уровни', async () => {
     const request = vi.fn(async ({ url }: { url: string }) => url.includes('fetchAvailableModels')
       ? Response.json({ models: {
         'publishers/google/models/gemini-3.8-flash-high': { disabled: true },
@@ -343,7 +343,7 @@ describe('代理模型设置与调用准备', () => {
     expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ body: expect.stringContaining('"model":"gemini-3.8-flash-medium"') }))
   })
 
-  it('只观测到家族 ID 时不虚构档位，也不把本账户快照用于另一个账户', async () => {
+  it('Если наблюдён только ID семейства, уровни не выдумываются, и снимок этого аккаунта не используется для другого', async () => {
     let email = 'first@example.invalid'
     const request = vi.fn(async () => Response.json({ models: { 'gemini-3.8-flash-tiered': {} } }))
     const instance = new AntigravityProxyAdapter({
@@ -358,7 +358,7 @@ describe('代理模型设置与调用准备', () => {
     expect(request).toHaveBeenCalledOnce()
   })
 
-  it('目录失败只保留同账户已观测结果，不回退未观测的审计快照', async () => {
+  it('При сбое каталога сохраняются только наблюдённые результаты того же аккаунта, без отката к ненаблюдённому аудит-снимку', async () => {
     let account = 'a'
     const request = vi.fn(async () => new Response('unavailable', { status: 503 }))
     const instance = new AntigravityProxyAdapter({
@@ -374,7 +374,7 @@ describe('代理模型设置与调用准备', () => {
     await expect(instance.listModels(PROXY_PROVIDER_ID)).rejects.toMatchObject({ code: 'UPSTREAM' })
   })
 
-  it('注销后的在途旧目录不写回缓存，也不向调用方返回旧账户结果', async () => {
+  it('Незавершённое чтение старого каталога после выхода не пишется в кэш и не возвращается вызывающей стороне', async () => {
     let release: ((response: Response) => void) | undefined
     const request = vi.fn(() => new Promise<Response>(resolve => { release = resolve }))
     const instance = new AntigravityProxyAdapter({
@@ -390,7 +390,7 @@ describe('代理模型设置与调用准备', () => {
     await expect(instance.listModels(PROXY_PROVIDER_ID)).rejects.toMatchObject({ code: 'UPSTREAM' })
   })
 
-  it('target 读取目标能力；未知映射保守声明文本并省略容量', async () => {
+  it('target читает возможности цели; неизвестное сопоставление консервативно объявляет только текст и опускает ёмкость', async () => {
     let target = 'claude-opus-5-5-low'
     const instance = new AntigravityProxyAdapter({
       readSettings: () => ({ modelOverrides: { [model]: { target } } }),
@@ -411,10 +411,10 @@ describe('代理模型设置与调用准备', () => {
     await expect(instance.resolveModel(PROXY_PROVIDER_ID, model)).rejects.toMatchObject({ code: 'INVALID_MODEL' })
   })
 
-  it('Gemini 3.5 默认档位与 core 默认 medium 保持一致', async () => {
+  it('Уровень по умолчанию Gemini 3.5 согласован со значением core по умолчанию medium', async () => {
     expect(await adapter([]).resolveModel(PROXY_PROVIDER_ID, 'antigravity-gemini-3.5-flash')).toMatchObject({ reasoning: { defaultEffort: 'medium' } })
   })
-  it('隐藏仅影响选择目录，名称/默认档位仍可解析，显式档位优先且 target 最优先', async () => {
+  it('Скрытие влияет только на каталог выбора: имя и уровень по умолчанию по-прежнему разрешаются, явный уровень приоритетен, а target — наивысший приоритет', async () => {
     let settings: Pick<AntigravityHostConfig, 'modelOverrides'> = { modelOverrides: { [model]: { enabled: false, name: 'My Flash', effort: 'high' } } }
     const bodies: Array<{ model: string }> = []
     const instance = new AntigravityProxyAdapter({
@@ -436,7 +436,7 @@ describe('代理模型设置与调用准备', () => {
     expect(bodies.map(body => body.model)).toEqual(['gemini-3.8-flash-high', 'gemini-3.8-flash-low', 'claude-opus-5-5-low'])
   })
 
-  it('准备与派发复用同代设置/附件能力，下一次准备读取新设置', async () => {
+  it('Подготовка и передача используют одни и те же поколения настроек и возможностей вложений, а следующая подготовка читает новые настройки', async () => {
     const image = { attachmentId: 'synthetic-image', mediaType: 'image/png', width: 4000, height: 4000, bytes: 3 } as ImageAttachmentRef
     let settings: Pick<AntigravityHostConfig, 'modelOverrides'> = { modelOverrides: { [model]: { effort: 'low', name: 'before' } } }
     const reader: ProxyAttachmentReader = { readImage: vi.fn(), readImageRequest: vi.fn(async () => ({ data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' })) }

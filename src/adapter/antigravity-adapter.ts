@@ -1,12 +1,15 @@
 /**
- * Antigravity ACP 的 LlmAdapter 实现。
+ * Реализация LlmAdapter для Antigravity ACP.
  *
- * 形态：官方 ACP server（Gemini 主模型）走 stdio，工具留在 DSH 侧，经插件
- * 进程内的私有 loopback MCP 桥暴露给 agent（见 ../bridge/mcp-bridge.ts）。
+ * Устройство: официальный ACP server (основная модель Gemini) работает по stdio, инструменты
+ * остаются на стороне DSH и выставляются agent через частный мост loopback MCP внутри процесса
+ * плагина (см. ../bridge/mcp-bridge.ts).
  *
- * DSH 是历史权威：只有输入前缀、上轮实际交付输出与路由一致才复用会话；
- * 不一致时完整重建。工具结果在同一个 ACP prompt 内经 MCP 回填。
- * 可选磁盘映射只保存 ID、计数与指纹，不存消息正文。
+ * Историей владеет DSH: сессия переиспользуется, только если совпадают префикс ввода, фактически
+ * доставленный вывод прошлого хода и маршрут; при расхождении сессия строится заново. Результаты
+ * инструментов возвращаются через MCP внутри того же prompt ACP.
+ * Необязательное отображение на диске хранит только идентификаторы, счётчики и отпечатки, без
+ * тела сообщений.
  */
 import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { llmError } from '../runtime/llm-error.js'
@@ -48,140 +51,154 @@ import { SessionMapStore } from '../runtime/session-map.js'
 import type { SessionMapEntry } from '../runtime/session-map.js'
 import type { ModelOverride } from '../settings.js'
 
-/** DSH 侧 provider 标识符；与 cordis.patch.yml 的 id 及文档保持一致。 */
+/** Идентификатор провайдера на стороне DSH; совпадает с id в cordis.patch.yml и с документацией. */
 export const AGY_PROVIDER_ID = 'antigravity-acp'
 
 /**
- * 旧会话里可能留下的占位路由 id（`server-default`）。
+ * Заглушка маршрута, которая может остаться в старых сессиях (`server-default`).
  *
- * 现在**不再广告**这条目录项：未观测到官方目录时目录可以为空（见
- * docs/reference.md），真实条目只在观测到 ACP 会话或 CLI 清单后出现。保留该
- * 常量只为了识别历史会话/旧配置里的这个 id：命中且没有显式映射时不调用
- * session/set_config_option，沿用官方会话默认模型。
+ * Теперь эта запись каталога **больше не объявляется**: пока официальный каталог не наблюдался,
+ * каталог может быть пустым (см. docs/reference.md), а реальные записи появляются только после
+ * наблюдения сессии ACP или списка CLI. Константа сохранена лишь для распознавания этого id в
+ * исторических сессиях и старых конфигурациях: при совпадении без явного сопоставления
+ * session/set_config_option не вызывается и используется модель официальной сессии по умолчанию.
  */
 export const AGY_PLACEHOLDER_MODEL_ID = 'server-default'
 
 /**
- * @deprecated 兼容旧导出的错误码；temperature / stop 现在只警告并忽略，不再抛此码。
+ * @deprecated Код ошибки сохранён для совместимости старых экспортов; temperature / stop теперь
+ * только вызывают предупреждение и игнорируются, этот код больше не выбрасывается.
  */
 export const AGY_UNSUPPORTED_OPTION = 'UNSUPPORTED_OPTION'
 
-/** 本 adapter 的其余原创错误码（AGY_* 体系）。 */
+/** Остальные собственные коды ошибок adapter (семейство AGY_*). */
 export const AGY_ADAPTER_ERROR = {
-  /** 同一时刻已有活跃回合，且当前请求不是它的续轮。 */
+  /** В этот момент уже есть активный ход, и текущий запрос не является его продолжением. */
   BUSY: 'AGY_BUSY',
-  /** 回合需要一个模型选择器，但 ACP 会话未声明任何 model 类 configOption。 */
+  /** Ходу нужен селектор модели, но сессия ACP не объявила ни одного configOption категории model. */
   NO_MODEL_SELECTOR: 'AGY_NO_MODEL_SELECTOR',
-  /** agent 应答选模却没有确认请求的型号，不能静默使用其他模型。 */
+  /** agent ответил на выбор модели, но не подтвердил запрошенную модель; молча подставлять другую нельзя. */
   MODEL_SELECTION_MISMATCH: 'AGY_MODEL_SELECTION_MISMATCH',
-  /** 单次 session/prompt 体积超出 agy 192 KB 安全预算，拒绝发送以避免静默截断。 */
+  /** Объём одного session/prompt превышает безопасный бюджет agy в 192 KB; отправка отклоняется, чтобы избежать молчаливого усечения. */
   PROMPT_TOO_LARGE: 'AGY_PROMPT_TOO_LARGE',
 } as const
 
-/** MCP 桥与回合的可调参数（由 index.ts 从插件配置注入）。 */
+/** Настраиваемые параметры моста MCP и хода (index.ts внедряет их из конфигурации плагина). */
 export interface AntigravityAcpAdapterOptions {
   lifecycle?: AcpLifecycle
   /**
-   * 惰性启动工厂：返回完成 initialize + authenticate 的 AgentLink。传入的
-   * handlers 必须在整个 adapter 生命周期内保持**同一对象**——index.ts 会把
-   * 首个 handler 集合固化到被缓存的 AgentLink 上，后续回合只更换其内部状态。
+   * Фабрика ленивого запуска: возвращает AgentLink, прошедший initialize + authenticate.
+   * Переданные handlers должны оставаться **одним и тем же объектом** на всём жизненном цикле
+   * adapter — index.ts закрепляет первый набор handler в кэшированном AgentLink, а последующие
+   * ходы меняют только его внутреннее состояние.
    */
   getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal, purpose?: 'warmup') => Promise<AgentLink>
-  /** 回收指定连接及其受管子进程；完成前禁止开启下一个回合。 */
+  /** Пересоздаёт указанное соединение и его управляемый подпроцесс; до завершения новый ход не начинается. */
   recycleLink: (link: AgentLink) => Promise<void>
-  /** 登记桥的关闭钩子（index.ts 把它挂到 ActiveAcpRuntime.bridgeTeardown）。 */
+  /** Регистрирует хук закрытия моста (index.ts привязывает его к ActiveAcpRuntime.bridgeTeardown). */
   registerBridgeTeardown: (teardown: () => Promise<void>) => void
-  /** session/prompt 等待上限（毫秒）。 */
+  /** Предел ожидания session/prompt (мс). */
   promptTimeoutMs?: number
-  /** 并发 MCP park 的聚合窗口（毫秒）。 */
+  /** Окно агрегации одновременных park MCP (мс). */
   parkSettleMs?: number
-  /** session/new 使用的工作目录；缺省为进程 cwd。 */
+  /** Рабочий каталог для session/new; по умолчанию cwd процесса. */
   cwd?: string
   /**
-   * 按模型 ID 的目录设置：显示开关、默认思考档位、显示名与官方模型 ID 映射。
-   * 只作用于目录中已存在的条目，不新增自造模型。
+   * Настройки каталога по ID модели: видимость, уровень рассуждений по умолчанию, отображаемое
+   * имя и сопоставление с официальным ID модели. Действуют только на существующие записи каталога
+   * и не добавляют собственных моделей.
    */
   modelOverrides?: Record<string, ModelOverride>
   /**
-   * 冷启动目录读取（磁盘缓存）。返回 undefined 表示没有可用缓存；**不得**抛错。
-   * 元数据方法不得触网，因此这里只能读本地文件。
+   * Чтение каталога при холодном старте (кэш на диске). undefined означает, что кэша нет;
+   * **запрещено** выбрасывать ошибку.
+   * Методы метаданных не должны обращаться к сети, поэтому здесь допускается чтение только
+   * локальных файлов.
    */
   loadCachedCatalog?: () => Promise<CachedModel[] | undefined>
-  /** 观测到真实目录后的落盘回调；失败由实现方自行吞掉。 */
+  /** Обратный вызов записи на диск после наблюдения реального каталога; сбой глушит реализация. */
   saveCatalog?: (models: readonly CachedModel[]) => Promise<void> | void
   /** Metadata only, for sharing catalog/context observations across isolated workers. */
   onMetadataChanged?: (metadata: AdapterMetadata) => void
   readImage?: ImageReader
   canReadImages?: () => boolean
   /**
-   * 官方 CLI 模型清单（`agy models` 的只读取数，2026-10-16 授权仅限只读取数
-   * 用途）。用于补齐会话观测之外的官方型号；失败由 adapter 吞掉。
+   * Список моделей официального CLI (только чтение данных `agy models`; разрешение от 2026-10-16
+   * ограничено использованием только для чтения). Дополняет официальные модели, не попавшие в
+   * наблюдение сессии; сбой глушит adapter.
    */
   loadCliCatalog?: () => Promise<readonly { id: string; name: string }[]>
   /**
-   * 宿主日志（index.ts 接 `ctx.logger`）。仅用于**自诊断**：模型路由决策与
-   * `session/set_config_option` 失败原因。缺省时不产任何日志。
+   * Журнал хоста (index.ts подключает `ctx.logger`). Используется только для **самодиагностики**:
+   * решения маршрутизации моделей и причины сбоя `session/set_config_option`. По умолчанию
+   * журналирование не ведётся.
    */
   log?: AdapterLog
   /**
-   * 复用同一个 ACP 会话（默认 true）：同一 DSH 对话的后续回合只发送新增消息，
-   * 不再每轮 `session/new` 并重放全部历史。历史被压缩/回退、路由或工具目录
-   * 变化时仍会受控重建。关闭后回到旧的「每轮新会话 + 全量重放」。
+   * Переиспользовать одну и ту же сессию ACP (по умолчанию true): последующие ходы того же
+   * диалога DSH отправляют только новые сообщения, без `session/new` каждый ход и без переигровки
+   * всей истории. При компактификации или откате истории, смене маршрута или каталога инструментов
+   * сессия по-прежнему пересоздаётся контролируемо. При отключении возвращается прежний режим
+   * «новая сессия на каждый ход + полная переигровка».
    */
   reuseSessions?: boolean
   /**
-   * 跨进程恢复 ACP 会话（默认 false）：重启后若存在会话映射，尝试
-   * `session/load` 恢复而不是从零重建。需要提供 loadSessionMap / saveSessionMap。
+   * Восстанавливать сессию ACP между процессами (по умолчанию false): если после перезапуска
+   * есть отображение сессий, вместо построения с нуля выполняется попытка `session/load`.
+   * Требует loadSessionMap / saveSessionMap.
    */
   resumeSessions?: boolean
   /**
-   * 用户取消后是否保留官方进程（默认 false：立即回收，下一轮要冷启动）。
-   * 开启后先等 `cancelGraceMs` 让 agent 确认停止；确认了就只丢弃会话、保留进程。
+   * Сохранять ли официальный процесс после отмены пользователем (по умолчанию false: сразу
+   * пересоздаётся, и следующий ход требует холодного старта). При включении сначала ожидается
+   * `cancelGraceMs`, чтобы agent подтвердил остановку; после подтверждения сессия отбрасывается,
+   * а процесс сохраняется.
    */
   keepProcessAfterCancel?: boolean
-  /** 取消后的确认宽限（毫秒）；0 表示不等待、立即回收，绝不复用未确认连接。 */
+  /** Ожидание подтверждения после отмены (мс); 0 означает «не ждать, сразу пересоздать» и никогда не переиспользовать неподтверждённое соединение. */
   cancelGraceMs?: number
-  /** 保留进程的最长空闲时间（毫秒），超时回收；0 表示不设上限。 */
+  /** Максимальное время простоя сохранённого процесса (мс), после которого он пересоздаётся; 0 — без предела. */
   idleRecycleMs?: number
-  /** 所有 worker 共享的映射存储（含键所有权与串行提交）。 */
+  /** Общее для всех воркеров хранилище отображений (с владением ключами и последовательной фиксацией). */
   sessionStore?: SessionMapStore
   /** Capture live preferences only between ACP turns, never during tool continuation. */
   readSettings?: () => Pick<AntigravityAcpAdapterOptions, 'modelOverrides' | 'reuseSessions' | 'resumeSessions' | 'keepProcessAfterCancel' | 'cancelGraceMs' | 'idleRecycleMs' | 'sessionStore'>
-  /** 独立 adapter 的兼容读取回调；连接池必须改用共享 sessionStore。 */
+  /** Совместимый обратный вызов чтения для одиночного adapter; пул обязан использовать общий sessionStore. */
   loadSessionMap?: () => Promise<Record<string, SessionMapEntry>>
-  /** 保存 ACP 会话映射；失败由实现方吞掉。 */
+  /** Сохраняет отображение сессий ACP; сбой глушит реализация. */
   saveSessionMap?: (entries: Record<string, SessionMapEntry>) => Promise<void> | void
 }
 
-/** 适配器可用的最小日志面（与 cordis 的 `ctx.logger` 结构兼容）。 */
+/** Минимальный журнальный интерфейс адаптера (совместим по структуре с `ctx.logger` из cordis). */
 export interface AdapterLog {
   info(message: string): void
   warn(message: string, error?: unknown): void
 }
 
-/** 目录缓存条目（只含模型元数据，不含任何凭据）。 */
+/** Запись кэша каталога (только метаданные модели, без каких-либо учётных данных). */
 export interface CachedModel {
   id: string
   name: string
   description?: string
-  /** 实测上下文容量（usage_update.size）；官方目录不报告，故可缺省。 */
+  /** Измеренная ёмкость контекста (usage_update.size); официальный каталог её не сообщает, поэтому поле необязательно. */
   contextWindow?: number
 }
 
 export interface AdapterMetadata {
   catalog: CachedModel[]
   contextWindows: Array<[string, number]>
-  /** 区分真实 ACP 档位观测与 CLI 家族兜底，避免弱快照覆盖完整目录。 */
+  /** Различает наблюдение реальных уровней ACP и откат по семейству CLI, чтобы слабый снимок не перекрыл полный каталог. */
   catalogSource: 'acp' | 'fallback'
   imageSupported?: boolean
 }
 
 /**
- * 一个可复用的 ACP 会话。
+ * Переиспользуемая сессия ACP.
  *
- * `sentCount` / `sentHash` 记录「哪些 DSH 消息已经在这个 ACP 会话里体现过」：
- * 新轮只发送其后的新增消息；历史被压缩、回退或编辑导致前缀不再匹配时，
- * 记录作废并受控重建。
+ * `sentCount` / `sentHash` фиксируют, «какие сообщения DSH уже отражены в этой сессии ACP»:
+ * новый ход отправляет только последующие новые сообщения; если из-за компактификации, отката или
+ * правки истории префикс перестал совпадать, запись аннулируется и сессия контролируемо
+ * пересоздаётся.
  */
 interface ReusedSession {
   key: string
@@ -190,28 +207,32 @@ interface ReusedSession {
   sentCount: number
   sentHash: string
   route: string
-  /** 上一步实际交付输出的指纹；尚未完成的回合不能恢复。 */
+  /** Отпечаток фактически доставленного вывода прошлого шага; незавершённый ход восстановить нельзя. */
   outputHash?: string
-  /** 该会话是否注册过 MCP 工具；只有这类会话依赖桥的 token 归属。 */
+  /** Регистрировались ли в этой сессии инструменты MCP; только такие сессии зависят от принадлежности токена моста. */
   usesTools: boolean
 }
 
 /*
- * 关于失败重试：**刻意不 override `providerRetryPolicy`**。
+ * О повторах при сбоях: `providerRetryPolicy` **намеренно не переопределяется**.
  *
- * 宿主若消费该策略（可选的 dsh-llm-retry 插件）在 failed-step 上会**整步重放**
- * `stream()`。而本 adapter 的每一类失败都不可安全重放：
- * - 握手失败 / 链路断开 → 重放等于重新 spawn 一条官方进程；
- * - 认证超时（`AGY_AUTH_TIMEOUT`）→ 重放等于重新弹一次 Google 登录；
- * - `session/prompt` 超时（`AGY_REQUEST_TIMEOUT`）→ 官方 agent 可能已经产出内容或
- *   已发起工具调用，重放会新建会话并重放全部历史，造成重复内容与重复工具调用。
+ * Если хост учитывает эту политику (необязательный плагин dsh-llm-retry), на failed-step он
+ * выполняет **повтор всего шага** `stream()`. А каждый вид сбоя в этом adapter безопасно
+ * повторить нельзя:
+ * - сбой рукопожатия / обрыв соединения → повтор означает новый spawn официального процесса;
+ * - таймаут аутентификации (`AGY_AUTH_TIMEOUT`) → повтор означает новое окно входа Google;
+ * - таймаут `session/prompt` (`AGY_REQUEST_TIMEOUT`) → официальный agent мог уже выдать
+ *   содержимое или начать вызовы инструментов, и повтор создаст новую сессию с переигровкой всей
+ *   истории, что даст дубли содержимого и вызовов инструментов.
  *
- * 默认词表（`EMPTY_RESPONSE` / `RATE_LIMIT` / `SERVER` / `TIMEOUT` / `TRANSPORT`）
- * 本 adapter 一个都不会抛：宿主在 `providerRetryPolicy() ?? resolveRetryPolicy(undefined)`
- * 处装上的默认政策因此对本 provider 不生效。这里的前提是「我们抛的码一律带
- * `AGY_` 前缀」，该前提由 `tests/acp-adapter.test.ts` 的「失败码与宿主默认重试
- * 词表无交集」用例锁住——若将来 dsh-llm 把某个 AGY_ 码加进默认词表，测试会红。
- * 真正需要重试语义时，应针对单类失败单独引入可证明幂等的路径，而不是整步重放。
+ * Из словаря по умолчанию (`EMPTY_RESPONSE` / `RATE_LIMIT` / `SERVER` / `TIMEOUT` / `TRANSPORT`)
+ * этот adapter не выбрасывает ни одного кода: поэтому политика по умолчанию, которую хост ставит
+ * в `providerRetryPolicy() ?? resolveRetryPolicy(undefined)`, на этого провайдера не действует.
+ * Предпосылка здесь — «все наши коды имеют префикс `AGY_`», и её закрепляет тест-случай
+ * «коды сбоев не пересекаются со словарём повторов хоста по умолчанию» в
+ * `tests/acp-adapter.test.ts`: если в будущем dsh-llm добавит какой-то код AGY_ в словарь по
+ * умолчанию, тест покраснеет. Когда понадобится семантика повторов, следует вводить отдельный
+ * доказуемо идемпотентный путь для конкретного вида сбоя, а не повторять весь шаг.
  */
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
@@ -223,15 +244,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #recycleLink: AntigravityAcpAdapterOptions['recycleLink']
   #cleanup: Promise<void> = Promise.resolve()
   /**
-   * 回收未成功的连接。回收失败（旧进程暂时没退干净）时屏障仍然挡住新回合，但不能
-   * 永久中毒：下一轮会对**同一条连接**重试回收，旧进程之后退出了就自动恢复。
+   * Соединение, которое не удалось пересоздать. Пока пересоздание не удалось (старый процесс ещё
+   * не завершился), барьер по-прежнему не пускает новые ходы, но это не должно отравлять adapter
+   * навсегда: следующий ход повторит пересоздание **того же соединения**, и после выхода старого
+   * процесса состояние восстановится автоматически.
    */
   #unrecycledLink: AgentLink | undefined
   readonly #registerBridgeTeardown: AntigravityAcpAdapterOptions['registerBridgeTeardown']
   readonly #promptTimeoutMs: number
   readonly #parkSettleMs: number
   readonly #cwd: string
-  /** 用户模型设置的只读快照；每次读取设置时整体替换。 */
+  /** Снимок пользовательских настроек моделей только для чтения; при каждом чтении настроек заменяется целиком. */
   #modelSettings: ReadonlyMap<string, ModelSetting> = new Map()
   readonly #readSettings?: AntigravityAcpAdapterOptions['readSettings']
   readonly #loadCachedCatalog?: AntigravityAcpAdapterOptions['loadCachedCatalog']
@@ -243,16 +266,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   #resumeSessions: boolean
   #sessionStore?: SessionMapStore
   readonly #sessionOwner = Symbol('acp-worker')
-  /** 同一 DSH 对话（普通聊天轮）→ 可复用的 ACP 会话，最多 64 个。 */
+  /** Тот же диалог DSH (обычный чат-ход) → переиспользуемая сессия ACP, не более 64. */
   readonly #sessions = new Map<string, ReusedSession>()
-  /** >0 时丢弃入站 session/update：`session/load` 会把整段历史重放回来。 */
+  /** При значении >0 входящие session/update отбрасываются: `session/load` переигрывает всю историю. */
   #suppressUpdates = 0
   #keepProcessAfterCancel: boolean
   #cancelGraceMs: number
   #idleRecycleMs: number
-  /** 取消后的确认定时器；agent 先确认停止就取消回收。 */
+  /** Таймер подтверждения после отмены; если agent подтвердил остановку раньше, пересоздание отменяется. */
   #cancelGrace: { timer: ReturnType<typeof setTimeout>; link: AgentLink; turn: PromptTurn; pending: Promise<void>; resolve(): void } | undefined
-  /** 保留进程的空闲回收定时器；有新回合就撤销。 */
+  /** Таймер пересоздания по простою для сохранённого процесса; при новом ходе отменяется. */
   #idleRecycle: { timer: ReturnType<typeof setTimeout>; link: AgentLink } | undefined
   #currentLink: AgentLink | undefined
   readonly #ephemeral = new Map<PromptTurn, AgentLink>()
@@ -261,63 +284,70 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #readImage?: ImageReader
   readonly #canReadImages?: () => boolean
   #imageSupported: boolean | undefined
-  /** 当前目录来源：ACP 原始档位观测优先于 CLI 家族兜底。 */
+  /** Источник текущего каталога: наблюдение уровней ACP приоритетнее отката по семейству CLI. */
   #catalogSource: 'acp' | 'fallback' = 'fallback'
-  /** 仅其它 worker 的 CLI 家族目录，不能冒充当前 worker 的 ACP 观测。 */
+  /** Каталог по семействам CLI только от других воркеров; он не может выдавать себя за наблюдение ACP текущего воркера. */
   #fallbackCatalog: LlmModelInfo[] = []
-  /** 官方 CLI 清单的在途读取；完成即释放，底层负责缓存和后台刷新。 */
+  /** Чтение списка официального CLI в полёте; освобождается по завершении, кэш и фоновое обновление — задача нижнего слоя. */
   #cliCatalog?: Promise<readonly { id: string; name: string }[]>
-  /** 家族 → 支持的思考强度档位（由目录折叠得到）。 */
+  /** Семейство → поддерживаемые уровни рассуждений (получено свёрткой каталога). */
   #familyTiers = new Map<string, ReadonlySet<AgyModelTier>>()
-  /** 防止异步 CLI 读取后的旧折叠结果覆盖较新的会话目录。 */
+  /** Не даёт устаревшему результату свёртки после асинхронного чтения CLI перекрыть более новый каталог сессии. */
   #catalogFoldGeneration = 0
   /**
-   * 最近一次家族折叠的结果（id → 折叠后的条目）。供 `resolveModel` 同步取
-   * 显示名：DSH 的路由键是折叠后的家族 id，而 `#catalog` 只含 ACP 的档位 id。
+   * Результат последней свёртки семейств (id → свёрнутая запись). Нужен `resolveModel` для
+   * синхронного получения отображаемого имени: ключ маршрутизации DSH — id свёрнутого семейства,
+   * а `#catalog` содержит только id уровней ACP.
    */
   #foldedFamilies = new Map<string, { id: string; name: string; description?: string }>()
   readonly #bridge: McpToolBridge
-  /** 身份稳定的 ACP 事件处理器：AgentLink 只在构造时取一次 handlers。 */
+  /** Обработчики событий ACP с устойчивой идентичностью: AgentLink берёт handlers только один раз, при создании. */
   readonly #handlers: AgentLinkHandlers
   #turn: PromptTurn | undefined
-  /** 在首次 await 前占位，避免并发首轮同时通过 #turn 尚未建立的窗口。 */
+  /** Занимает место до первого await, чтобы одновременные первые ходы не проскочили в окно, когда #turn ещё не создан. */
   #streamActive = false
   #disposed = false
   #turnOwner: AdapterRequestOwner | undefined
   readonly #accessWaiters = new Set<() => void>()
   /**
-   * 当前 ACP 回合的 park 订阅。生命周期是**回合**而不是单次 `stream` 调用：
-   * 首轮以 `finish(tool-calls)` 收尾时 ACP prompt 仍然活着（agent 挂起等回喂），
-   * 此时退订会让回喂后 agent 发起的下一批 tools/call 无人接管、MCP 请求永久
-   * 挂起（见 #subscribeTurn 的注释）。
+   * Подписка на park текущего хода ACP. Её жизненный цикл — **ход**, а не один вызов `stream`:
+   * когда первый ход завершается через `finish(tool-calls)`, prompt ACP ещё жив (agent ждёт
+   * обратной передачи), и отписка в этот момент оставила бы следующую порцию tools/call,
+   * инициированную agent после обратной передачи, без обработчика, а запросы MCP повисли бы
+   * навсегда (см. комментарий к #subscribeTurn).
    */
   #turnSubscription: { turn: PromptTurn; unsubscribe: () => void } | undefined
   #catalog: LlmModelInfo[] = []
   #modelSelector: ModelSelector | undefined
   /**
-   * 已经为某个 ACP 会话确认写入过的模型值。`#modelSelector.currentValue` 是
-   * **连接级**缓存（可能来自别的会话、也可能来自上一次 `session/new`），新会话
-   * 省略 configOptions 时它不代表本会话的实际模型；用它短路会让新会话静默跑在
-   * agent 默认模型上。短路只认本会话自己确认过的值。
+   * Значения модели, запись которых уже подтверждена для конкретной сессии ACP.
+   * `#modelSelector.currentValue` — кэш **уровня соединения** (может прийти из другой сессии или
+   * из прошлого `session/new`), и когда новая сессия опускает configOptions, он не отражает
+   * фактическую модель этой сессии; короткое замыкание по нему молча оставило бы новую сессию на
+   * модели agent по умолчанию. Замыкание допускается только по значению, подтверждённому самой
+   * сессией.
    */
   #sessionModelValues = new Map<string, string>()
   /**
-   * 建立时**自己声明过** model 选择器的会话。只有这种会话才能用
-   * `#modelSelector.currentValue` 短路：会话省略 configOptions 时选择器仍留着
-   * 上一个会话的值，拿它短路会让新会话跑在 agent 默认模型上。
+   * Сессии, которые при создании **сами объявили** селектор модели. Только для них допустимо
+   * короткое замыкание по `#modelSelector.currentValue`: когда сессия опускает configOptions,
+   * в селекторе остаётся значение прошлой сессии, и замыкание по нему оставило бы новую сессию на
+   * модели agent по умолчанию.
    */
   #sessionModelDeclared = new Set<string>()
-  /** 模型目录的观察来源，用于列表页在真实会话之前就能给出缓存目录。 */
+  /** Источник наблюдения каталога моделей: страница списка получает кэшированный каталог ещё до реальной сессии. */
   #catalogObserved = false
-  /** 目录缓存的惰性读取结果（只读一次）。 */
+  /** Результат ленивого чтения кэша каталога (читается один раз). */
   #cacheLoad?: Promise<LlmModelInfo[]>
   /**
-   * 各 DSH 路由键（`AdapterRequestOptions.model`）实测到的上下文容量，来自官方
-   * `usage_update.size`（ACP 对 `size` 的定义即 total context window size）。
-   * 有了它压缩引擎才能量化上下文，而不是每步报「no context capacity」。
+   * Измеренная ёмкость контекста для каждого ключа маршрутизации DSH
+   * (`AdapterRequestOptions.model`), взятая из официального `usage_update.size` (в ACP `size`
+   * означает total context window size).
+   * Только с ней движок компактификации может измерять контекст, а не сообщать на каждом шаге
+   * «no context capacity».
    */
   #contextWindows = new Map<string, number>()
-  /** 当前 ACP 会话对应的 DSH 路由键，用于把 usage_update 归属到具体模型。 */
+  /** Ключ маршрутизации DSH текущей сессии ACP: по нему usage_update относится к конкретной модели. */
   #routeModelId: string | undefined
 
   constructor(options: AntigravityAcpAdapterOptions) {
@@ -340,7 +370,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#resumeSessions = options.resumeSessions ?? false
     this.#sessionStore = options.sessionStore ?? (options.loadSessionMap && options.saveSessionMap
       ? new SessionMapStore({ load: options.loadSessionMap, save: options.saveSessionMap,
-        onError: () => this.#log?.warn('antigravity-acp: 会话映射读写失败，跨进程恢复可能不可用') })
+        onError: () => this.#log?.warn('antigravity-acp: не удалось прочитать или записать отображение сессий; восстановление между процессами может быть недоступно') })
       : undefined)
     this.#keepProcessAfterCancel = options.keepProcessAfterCancel ?? false
     this.#cancelGraceMs = Math.max(0, options.cancelGraceMs ?? 30_000)
@@ -349,16 +379,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#canReadImages = options.canReadImages
     this.#bridge = new McpToolBridge({
       onArgumentsNormalized: (tool, renamed) => this.#log?.info(
-        `antigravity-acp: 工具参数别名已修正 tool=${tool} ${renamed.map(({ from, to }) => `${from}->${to}`).join(',')}（仅键名）`,
+        `antigravity-acp: псевдонимы параметров инструмента исправлены tool=${tool} ${renamed.map(({ from, to }) => `${from}->${to}`).join(',')} (только имена ключей)`,
       ),
     })
     this.#registerBridgeTeardown(async () => {
       this.#disposed = true
       this.#wakeAccessWaiters()
-      if (this.#turn && !this.#isTurnClosed(this.#turn)) this.#turn.abort('adapter 卸载')
+      if (this.#turn && !this.#isTurnClosed(this.#turn)) this.#turn.abort('adapter выгружен')
       this.#turn?.dispose()
       this.#releaseTurnSubscription()
-      this.#dropAllSessions('adapter 卸载')
+      this.#dropAllSessions('adapter выгружен')
       for (const [turn, link] of this.#ephemeral) this.#closeSession(link, turn.sessionId)
       this.#ephemeral.clear()
       this.#clearCancelGrace()
@@ -370,7 +400,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     })
     this.#handlers = {
       onSessionUpdate: (notification) => {
-        // session/load 会把整段历史重放回来；那不是本轮输出，必须丢弃。
+        // session/load переигрывает всю историю; это не вывод текущего хода, и его нужно отбрасывать.
         if (this.#disposed || this.#suppressUpdates > 0) return
         this.#observeUsageUpdate(notification)
         return this.#turn?.handleSessionUpdate(notification)
@@ -379,11 +409,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         ?? { outcome: { outcome: 'cancelled' } },
       onUnexpectedAgentRequest: (method, request) => this.#handleUnexpectedRequest(method, request),
       onProtocolViolation: (detail) =>
-        this.#log?.warn(`antigravity-acp: 已丢弃无法路由的 JSON-RPC 帧（链路与在途请求不受影响）：${detail}`),
+        this.#log?.warn(`antigravity-acp: отброшен немаршрутизируемый кадр JSON-RPC (соединение и запросы в полёте не затронуты): ${detail}`),
     }
   }
 
-  /** 设置页连接不能与正在进行的对话/工具回合竞争同一登录态。 */
+  /** Подключение со страницы настроек не должно конкурировать с идущим диалогом или ходом инструментов за одно состояние входа. */
   get busy(): boolean {
     return this.#streamActive || Boolean(this.#cancelGrace) || Boolean(this.#turn && !this.#isTurnClosed(this.#turn))
   }
@@ -396,8 +426,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   exportMetadata(): AdapterMetadata {
     return {
-      // 同步原始档位条目：仅传折叠后的家族会丢掉其他 worker 尚未列出的
-      // low/high 变体，导致模型名称与 reasoning 档位在不同 worker 间漂移。
+      // Передаём исходные записи уровней: если передать только свёрнутые семейства, потеряются
+      // варианты low/high, ещё не перечисленные другими воркерами, и имена моделей с уровнями
+      // рассуждений разойдутся между воркерами.
       catalog: this.#catalog.length ? this.#catalog.map(({ id, name, description }) => ({ id, name, ...(description === undefined ? {} : { description }) }))
         : [...this.#foldedFamilies.values()].map(({ id, name, description }) => ({ id, name, ...(description === undefined ? {} : { description }) })),
       catalogSource: this.#catalogSource,
@@ -427,8 +458,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 当前用户模型设置。目录与路由都可能先于下一次预热读取（例如宿主刚保存
-   * 设置就刷新目录），因此这里按需从 live 引用取最新值，而不是只用构造时的快照。
+   * Текущие пользовательские настройки моделей. Каталог и маршрут могут прочитаться раньше
+   * следующего прогрева (например, хост только что сохранил настройки и сразу обновляет каталог),
+   * поэтому здесь по требованию берётся свежее значение из live-ссылки, а не только снимок,
+   * сделанный при создании.
    */
   #modelSettingsSnapshot(): ReadonlyMap<string, ModelSetting> {
     const settings = this.#readSettings?.()
@@ -451,8 +484,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   /** Explicit discovery is allowed to authenticate, but never sends a model prompt. */
   async discoverModels(signal?: AbortSignal, interactive = true): Promise<readonly LlmModelInfo[]> {
-    if (this.busy) throw llmError('ACP 正在处理对话，请在空闲时连接并读取模型目录', AGY_ADAPTER_ERROR.BUSY)
-    if (this.#disposed) throw llmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.busy) throw llmError('ACP занят обработкой диалога; подключитесь и прочитайте каталог моделей, когда он освободится', AGY_ADAPTER_ERROR.BUSY)
+    if (this.#disposed) throw llmError('Antigravity ACP adapter выгружен', 'AGY_LINK_CLOSED')
     this.#refreshSettings()
     this.#streamActive = true
     this.#clearIdleRecycle()
@@ -469,7 +502,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }, { signal })
       discoverySession = session.sessionId
       throwIfAborted(signal)
-      if (!findModelSelector(session.configOptions)) throw llmError('ACP 会话未提供模型目录', AGY_ADAPTER_ERROR.NO_MODEL_SELECTOR)
+      if (!findModelSelector(session.configOptions)) throw llmError('Сессия ACP не предоставила каталог моделей', AGY_ADAPTER_ERROR.NO_MODEL_SELECTOR)
       this.observeSessionConfigOptions(session.configOptions)
       return await this.listModels(AGY_PROVIDER_ID)
     } catch (error) {
@@ -483,10 +516,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  /** 预热复用聊天的同一组 handlers 和运行时；不建临时会话、不消耗模型请求。 */
+  /** Прогревает те же handlers и рантайм, что используются в чате; временная сессия не создаётся и модельные запросы не тратятся. */
   async warmup(signal?: AbortSignal, interactive = false): Promise<void> {
-    if (this.#disposed) throw llmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
-    if (this.busy) throw llmError('ACP 正在处理对话，无需再次预热', AGY_ADAPTER_ERROR.BUSY)
+    if (this.#disposed) throw llmError('Antigravity ACP adapter выгружен', 'AGY_LINK_CLOSED')
+    if (this.busy) throw llmError('ACP уже обрабатывает диалог, повторный прогрев не нужен', AGY_ADAPTER_ERROR.BUSY)
     this.#refreshSettings()
     this.#streamActive = true
     this.#clearIdleRecycle()
@@ -516,19 +549,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       signal,
       onHistoryTruncated: (info: { omittedCount: number; omittedBytes: number; totalBytes: number }) =>
         this.#log?.warn(
-          `antigravity-acp: 全量重放超出单次 prompt 字节预算，已自动裁剪最早的 ${info.omittedCount} 条历史消息（约 ${Math.ceil(info.omittedBytes / 1024)} KB），保留最近上下文与当前请求（最终 ${info.totalBytes} 字节）`,
+          `antigravity-acp: полная переигровка превысила байтовый бюджет одного prompt; автоматически отсечены самые ранние сообщения истории (${info.omittedCount} шт., около ${Math.ceil(info.omittedBytes / 1024)} KB), сохранены недавний контекст и текущий запрос (итого ${info.totalBytes} байт)`,
         ),
     }
   }
 
   #inputModalities(): readonly ('text' | 'image')[] | undefined {
     if (!this.#readImage || !(this.#canReadImages?.() ?? true)) return ['text']
-    // 尚未握手时能力是未知，而不是确定只支持文本；准备调用会协商。
+    // До рукопожатия возможность неизвестна, а не «только текст»; согласование выполнит подготовка вызова.
     if (this.#imageSupported === undefined) return undefined
     return this.#imageSupported ? ['text', 'image'] : ['text']
   }
 
-  /** 私有 MCP 桥（诊断与测试可见；agent 侧只经 ACP mcpServers 访问它）。 */
+  /** Частный мост MCP (виден диагностике и тестам; agent обращается к нему только через ACP mcpServers). */
   get bridge(): McpToolBridge {
     return this.#bridge
   }
@@ -538,29 +571,34 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 模型目录：只读**已观测**的 ACP 会话配置，绝不为了列目录而启动运行时。
+   * Каталог моделей: читается только **уже наблюдённая** конфигурация сессии ACP, и рантайм
+   * ради перечисления каталога не запускается никогда.
    *
-   * 依据已安装 SDK 1.4.0 的 d.ts：`InitializeResponse` 只有 protocolVersion /
-   * agentCapabilities / authMethods / agentInfo，**没有 configOptions**；模型
-   * 选择器出现在 `session/new` 响应、`session/set_config_option` 响应或
-   * `session/update(config_option_update)` 里。也就是说，ACP v1 没有任何
-   * 「无副作用即可读到模型目录」的方法；而启动运行时必然走
-   * `authenticate`（官方进程会自行弹浏览器）。
+   * По d.ts установленного SDK 1.4.0: у `InitializeResponse` есть только protocolVersion /
+   * agentCapabilities / authMethods / agentInfo и **нет configOptions**; селектор модели
+   * появляется в ответе `session/new`, в ответе `session/set_config_option` или в
+   * `session/update(config_option_update)`. Иначе говоря, в ACP v1 нет метода, позволяющего
+   * прочитать каталог моделей без побочных эффектов, а запуск рантайма неизбежно проходит через
+   * `authenticate` (официальный процесс сам открывает браузер).
    *
-   * 无真实目录时不再广告首次登录占位项；可在设置页显式连接 ACP 或拉取 CLI
-   * 目录。真实目录经 `observeSessionConfigOptions` 观测并缓存。
+   * Без реального каталога заглушка первого входа больше не объявляется; на странице настроек
+   * можно явно подключиться к ACP или запросить каталог CLI. Реальный каталог наблюдается через
+   * `observeSessionConfigOptions` и кэшируется.
    */
   /**
-   * 本 provider 的模型目录：官方**家族**条目与用户配置的自定义 ID。
+   * Каталог моделей этого провайдера: официальные записи **семейств** и пользовательские
+   * собственные ID.
    *
-   * 家族折叠（2026-10-16 用户指示）：官方把思考强度编码进模型 id
-   * （`claude-opus-5-5-{low,medium,high}`），但模型选择只出家族一行，强度由
-   * 思考强度菜单路由（见 #applyModelSelection）。会话观测目录与官方 CLI 清单
-   * 一并折叠，同 id 去重；被排除的家族（gpt-oss-120b 临近下架）不出现。
+   * Свёртка семейств (указание пользователя от 2026-10-16): официальная сторона кодирует уровень
+   * рассуждений в id модели (`claude-opus-5-5-{low,medium,high}`), но в выборе моделей выводится
+   * только одна строка семейства, а уровень маршрутизируется меню уровня рассуждений (см.
+   * #applyModelSelection). Наблюдённый каталог сессии и список официального CLI сворачиваются
+   * вместе, одинаковые id дедуплицируются; исключённые семейства (gpt-oss-120b на грани снятия)
+   * не показываются.
    */
   override async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
     const folded = await this.#foldCatalog(_provider)
-    // 用户设置只作用于已观测到的条目：停用的不列入选择器，显示名可覆盖。
+    // Пользовательские настройки действуют только на наблюдаемые записи: отключённые не попадают в селектор, отображаемое имя может быть переопределено.
     const models = applyModelSettings(this.#modelSettingsSnapshot(), folded.models)
     return [
       ...models.map((model) => ({
@@ -575,16 +613,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 折叠家族档位表：会话观测目录（或磁盘缓存）+ 官方 CLI 清单。
-   * listModels 与模型路由共用；占位 id 不进家族表。
+   * Свёртка таблицы уровней семейств: наблюдённый каталог сессии (или кэш на диске) + список
+   * официального CLI. Общая для listModels и маршрутизации моделей; заглушка id в таблицу
+   * семейств не попадает.
    */
   async #foldCatalog(provider: string): Promise<{
     models: Array<{ id: string; name: string; description?: string }>
     tiers: Map<string, ReadonlySet<AgyModelTier>>
   }> {
     const generation = ++this.#catalogFoldGeneration
-    // 未观测到真实目录时用磁盘缓存兜住选择器空窗。
-    // 磁盘缓存来自 ACP 原始档位观测，优先于其它 worker 的 CLI 家族兜底。
+    // Пока реальный каталог не наблюдался, пустое окно селектора закрывает кэш на диске.
+    // Кэш на диске получен из наблюдения исходных уровней ACP и приоритетнее отката по семействам
+    // CLI от других воркеров.
     const cached = this.#catalog.length > 0 ? this.#catalog : await this.#cachedModels(provider)
     const source = cached.length > 0 ? cached : [...this.#fallbackCatalog]
     const folded = foldAgyModelFamilies([
@@ -597,7 +637,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         })),
       ...await this.#cliRawRows(),
     ])
-    // 目录可能在 CLI 缓存读取期间更新；旧折叠结果不能覆盖新观测。
+    // Каталог мог обновиться за время чтения кэша CLI; устаревший результат свёртки не должен перекрыть новое наблюдение.
     if (generation === this.#catalogFoldGeneration) {
       this.#familyTiers = folded.tiers
       this.#foldedFamilies = new Map(folded.models.map((model) => [model.id, model]))
@@ -606,8 +646,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 官方 CLI 模型清单的原始行（并发 single-flight；失败返回空）。
-   * 每次读取底层缓存的最新快照，不永久记忆非空旧结果，后台刷新才能可见。
+   * Исходные строки списка моделей официального CLI (одновременные вызовы объединяются в один;
+   * при сбое возвращается пустой список).
+   * Каждый раз читается свежий снимок кэша нижнего слоя, и непустой устаревший результат не
+   * запоминается навсегда, чтобы обновление в фоне было заметно.
    */
   async #cliRawRows(): Promise<readonly { id: string; name: string }[]> {
     const load = this.#loadCliCatalog
@@ -623,12 +665,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       return await inflight
     } finally {
-      // 只合并并发读取；底层目录可能已完成后台刷新，不能永久记住旧快照。
+      // Объединяются только одновременные чтения; каталог нижнего слоя мог уже обновиться в фоне, поэтому старый снимок не запоминается навсегда.
       if (this.#cliCatalog === inflight) this.#cliCatalog = undefined
     }
   }
 
-  /** 读一次目录缓存（结果记忆在实例上，避免每次列目录都碰文件系统）。 */
+  /** Читает кэш каталога один раз (результат запоминается в экземпляре, чтобы не обращаться к файловой системе при каждом перечислении). */
   async #cachedModels(provider: string): Promise<LlmModelInfo[]> {
     this.#cacheLoad ??= (async () => {
       if (!this.#loadCachedCatalog) return []
@@ -636,7 +678,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const rows = await this.#loadCachedCatalog()
         if (!rows || rows.length === 0) return []
         return rows.map((row) => {
-          // 缓存里若带实测上下文容量，重启后压缩引擎无需等下一次 usage_update。
+          // Если в кэше есть измеренная ёмкость контекста, после перезапуска движку компактификации не нужно ждать следующего usage_update.
           if (typeof row.contextWindow === 'number' && Number.isFinite(row.contextWindow) && row.contextWindow > 0) {
             this.#rememberContextWindow(row.id, row.contextWindow)
           }
@@ -644,7 +686,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           return row.description === undefined ? entry : { ...entry, description: row.description }
         })
       } catch {
-        // 缓存读不出来不是错误，退回占位即可。
+        // Неудача чтения кэша не ошибка: достаточно вернуться к заглушке.
         return []
       }
     })()
@@ -652,41 +694,47 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 本 provider **不声明**任何可重试失败码：宿主若整步重放 `stream()`，握手失败会
-   * 重复 spawn、认证超时会重复弹登录、prompt 超时会重放全部历史与工具调用。详见
-   * 文件里「关于失败重试」的说明。
+   * Этот провайдер **не объявляет** ни одного повторяемого кода сбоя: при повторе всего шага
+   * `stream()` сбой рукопожатия повторит spawn, таймаут аутентификации снова откроет окно входа,
+   * а таймаут prompt переиграет всю историю и вызовы инструментов. Подробности — в комментарии
+   * «О повторах при сбоях» в этом файле.
    *
-   * 注意返回 `undefined` 会让宿主装上自己的默认政策；它对本 provider 不生效的
-   * 前提（我们只抛 `AGY_` 前缀码）由测试锁住，不是靠这里的注释维持。
+   * Заметьте: возврат `undefined` заставляет хост включить свою политику по умолчанию; то, что на
+   * этого провайдера она не действует (мы выбрасываем только коды с префиксом `AGY_`), закреплено
+   * тестами, а не этим комментарием.
    */
   override providerRetryPolicy(_provider: string) {
     return undefined
   }
 
   /**
-   * 精确模型解析。按 dsh-llm 的目录语义，目录成员资格是**建议性**的
-   * （catalog membership remains advisory），因此这里不因未登记的 id 报错；
-   * 真正的能力拒绝发生在 ACP 会话侧（模型不存在时 agent 自行报错）。
+   * Точное разрешение модели. По семантике каталога в dsh-llm принадлежность каталогу
+   * **рекомендательна** (catalog membership remains advisory), поэтому незарегистрированный id
+   * здесь не вызывает ошибку; фактический отказ по возможности происходит на стороне сессии ACP
+   * (при отсутствии модели agent сам сообщает об ошибке).
    */
   override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
-    // 显示名与档位不能只依赖此前是否有人列过目录；跨 worker 导入目录后
-    // 也要走同一份折叠结果。这里仅读缓存，不启动 ACP 连接。
+    // Отображаемое имя и уровни не должны зависеть от того, кто и когда перечислял каталог;
+    // после импорта каталога между воркерами используется тот же результат свёртки. Здесь только
+    // читается кэш, соединение ACP не открывается.
     const folded = await withAbort(this.#foldCatalog(provider), signal)
     throwIfAborted(signal)
     const families = new Map(folded.models.map((entry) => [entry.id, entry]))
     const tiers = folded.tiers
-    // DSH 的路由键是折叠后的家族 id（`claude-opus-5-5`），而 `#catalog` 只含
-    // ACP 声明的档位 id（`…-high`）。查不到时用最近一次折叠结果补上显示名，
-    // 不要退化成裸 id。
+    // Ключ маршрутизации DSH — id свёрнутого семейства (`claude-opus-5-5`), а `#catalog` содержит
+    // только id уровней, объявленных ACP (`…-high`). Если в нём ничего не нашлось, отображаемое
+    // имя берётся из последнего результата свёртки, а не вырождается в голый id.
     const known = this.#catalog.find((entry) => entry.id === model)
       ?? families.get(model)
-    // 显示名覆盖对已知与未知路由键都生效：用户在设置页改了名字，选择器与
-    // 会话标题都要一致，不能只在 listModels 里生效。
+    // Переопределение отображаемого имени действует и для известных, и для неизвестных ключей
+    // маршрутизации: если пользователь изменил имя на странице настроек, оно должно совпадать
+    // и в селекторе, и в заголовке сессии, а не только в listModels.
     const displayName = modelDisplayName(this.#modelSettingsSnapshot(), model, known?.name ?? model)
-    // 上下文容量只在**实测**过（usage_update.size）或缓存过时才声明；官方目录
-    // 不报告容量，绝不填猜测值。缺省时不带 context，压缩引擎按未知处理。
+    // Ёмкость контекста объявляется, только если она **измерена** (usage_update.size) или была
+    // в кэше; официальный каталог её не сообщает, и выдуманное значение не подставляется никогда.
+    // По умолчанию context не передаётся, и движок компактификации считает её неизвестной.
     const contextWindow = this.#contextWindows.get(model)
-    // 没有档位变体的模型必须省略 reasoning（宿主拒绝空 efforts）。
+    // У модели без вариантов уровней поле reasoning должно отсутствовать (хост отклоняет пустой efforts).
     const reasoning = this.#reasoningInfo(model, tiers)
     return {
       provider,
@@ -695,21 +743,24 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       ...(this.#inputModalities() === undefined ? {} : { inputModalities: this.#inputModalities() }),
       ...(known?.description === undefined ? {} : { description: known.description }),
       ...(contextWindow === undefined ? {} : { context: { contextWindow } }),
-      // 思考强度菜单：官方把强度编码进模型 id 后缀，本 provider 只出家族条目，
-      // 由菜单选择路由到对应档位（2026-10-16 用户指示）。
+      // Меню уровня рассуждений: официальная сторона кодирует уровень в суффиксе id модели, а этот
+      // провайдер выводит только записи семейств, и выбор в меню маршрутизируется на нужный уровень
+      // (указание пользователя от 2026-10-16).
       ...(reasoning === undefined ? {} : { reasoning }),
     }
   }
 
   /**
-   * 该路由可选的思考强度（low/medium/high，弱→强）；缺省档位为 medium。
-   * 返回 undefined 表示「此模型没有思考强度菜单」；宿主把 `efforts: []` 判为
-   * 非法元数据（INVALID_MODEL_REASONING）并使该模型不可用，所以不支持档位的
-   * 模型必须**省略 reasoning 字段**，不能给空数组。
+   * Доступные уровни рассуждений для этого маршрута (low/medium/high, от слабого к сильному);
+   * уровень по умолчанию — medium.
+   * undefined означает «у этой модели нет меню уровня рассуждений»; хост считает `efforts: []`
+   * недопустимыми метаданными (INVALID_MODEL_REASONING) и делает модель непригодной, поэтому
+   * у модели без поддержки уровней поле **reasoning должно отсутствовать**, пустой массив не
+   * передаётся.
    */
   #reasoningInfo(model: string, familyTiers = this.#familyTiers): LlmModelReasoningInfo | undefined {
     const tiers = familyTiers.get(modelFamilyId(model))
-    // 已知该 id 没有档位变体（目录里的普通 id）：强度菜单不适用，不声明 reasoning。
+    // Известно, что у этого id нет вариантов уровней (обычный id из каталога): меню уровней неприменимо, reasoning не объявляется.
     if (tiers !== undefined && tiers.size === 0) return undefined
     const efforts = AGY_REASONING_EFFORTS
       .filter((effort) => tiers === undefined || tiers.has(effort))
@@ -717,15 +768,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         id: ReasoningEffortId(effort),
         name: AGY_REASONING_EFFORT_NAMES[effort],
       }))
-    // 默认档位：用户为该模型配置的档位优先，其次官方默认（medium）。
-    // 配置的档位未被官方声明时退回官方默认，不指向不存在的选项。
+    // Уровень по умолчанию: сначала настроенный пользователем для этой модели, затем официальный
+    // (medium). Если настроенный уровень не объявлен официальной стороной, берётся официальный,
+    // а не несуществующий пункт.
     const preferred = modelSettingFor(this.#modelSettingsSnapshot(), modelFamilyId(model)).effort
     const fallback = (preferred === undefined ? undefined : efforts.find((entry) => entry.id === ReasoningEffortId(preferred)))
       ?? efforts.find((entry) => entry.id === ReasoningEffortId(DEFAULT_AGY_REASONING_EFFORT))
     return { efforts, ...(fallback ? { defaultEffort: fallback.id } : {}) }
   }
 
-  /** 池已选定 worker 后，为该连接协商图片能力；不建会话、不发送 prompt。 */
+  /** После того как пул выбрал воркер, согласует для этого соединения поддержку изображений; сессия не создаётся и prompt не отправляется. */
   async prepareImages(signal?: AbortSignal): Promise<void> {
     if (this.#readImage && (this.#canReadImages?.() ?? true) && this.#imageSupported === undefined) await this.warmup(signal, true)
   }
@@ -742,24 +794,28 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 一次模型调用的 chunk 流。
+   * Поток chunk одного вызова модели.
    *
-   * 判定「续轮 vs 新轮」：messages 尾部的连续 tool 结果消息与当前回合 park
-   * 的 MCP 调用**按顺序一一匹配**且该回合的 ACP prompt 尚未应答 → 续轮；
-   * 否则按新轮重建（放弃旧回合、新建 ACP session、重放完整 messages）。
-   * 并发防御：主对话与标题/压缩请求可以同时进入同一个 adapter；从首个 await
-   * 之前串行化 stream。工具 park 保留回合所有权，辅助请求等待而不是抢占主回合。
+   * Определение «продолжение против нового хода»: если идущие подряд в конце messages сообщения
+   * с результатами инструментов **по порядку по одному** совпадают с park-вызовами MCP текущего
+   * хода и prompt ACP этого хода ещё не ответил → продолжение; иначе ход строится заново
+   * (старый ход отбрасывается, создаётся новая сессия ACP, messages переигрываются целиком).
+   * Защита от параллельности: основной диалог и запросы заголовка или компактификации могут
+   * одновременно войти в один adapter, поэтому stream сериализуется ещё до первого await.
+   * Park инструментов сохраняет владение ходом: вспомогательный запрос ждёт, а не захватывает
+   * основной ход.
    */
   override async *stream(options: AdapterRequestOptions): AsyncIterable<StreamChunk> {
-    // temperature / stop 在 ACP v1 没有会话通道：不因它们拒绝整个请求（否则宿主里
-    // 任何携带这两个字段的流程都会整单失败），只明确告知「值不生效」。
+    // У temperature / stop в ACP v1 нет канала сессии: отклонять из-за них весь запрос нельзя
+    // (иначе любой поток в хосте, несущий эти поля, падал бы целиком), поэтому явно сообщается
+    // только о том, что значения не действуют.
     const unsupported = unsupportedOptions(options)
     if (unsupported.length > 0) {
-      this.#log?.warn(`antigravity-acp: 忽略不支持的请求项 ${unsupported.join('、')}（ACP v1 无对应会话通道，值不会生效）`)
+      this.#log?.warn(`antigravity-acp: не поддерживаемые параметры запроса проигнорированы ${unsupported.join(', ')} (в ACP v1 нет соответствующего канала сессии, значения не применяются)`)
     }
     if (options.signal?.aborted) {
       yield { type: 'finish', reason: { kind: 'aborted', failure: {
-        code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求在发起前已取消',
+        code: AGY_TURN_ERROR.ABORTED, message: 'Запрос Antigravity ACP отменён до отправки',
       } } }
       return
     }
@@ -770,13 +826,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       for await (const chunk of this.#streamExclusive(options)) {
         if (chunk.type === 'block-end') this.#continuationState?.emitted(chunk.block)
-        // 消费者在收到 finish 后 return 是合法的（尤其是工具续轮）。
+        // Потребитель вправе выйти из цикла после получения finish (особенно при продолжении после инструментов).
         if (chunk.type === 'finish') handedOff = true
         yield chunk
       }
     } finally {
       if (!handedOff && this.#turn && !this.#isTurnClosed(this.#turn)) {
-        this.#abandonTurn('消费者提前关闭流，取消未完成回合')
+        this.#abandonTurn('потребитель закрыл поток раньше времени, незавершённый ход отменён')
       }
       this.#streamActive = false
       this.#maybeIdle()
@@ -784,9 +840,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  /* ── ACP 会话复用 ─────────────────────────────────────────────────── */
+  /* ── Переиспользование сессии ACP ─────────────────────────────────── */
 
-  /** 只把真正影响官方路由的覆盖项纳入指纹，改名和显示开关不触发无谓重建。 */
+  /** В отпечаток входят только переопределения, реально влияющие на официальный маршрут; переименование и видимость не вызывают лишних пересозданий. */
   #sessionRouteFingerprint(options: AdapterRequestOptions): string {
     const setting = modelSettingFor(this.#modelSettingsSnapshot(), options.model)
     const override = setting.target !== undefined
@@ -798,25 +854,28 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 跨进程恢复：重启后若磁盘上还留着该对话的 ACP 会话映射，尝试 `session/load`。
-   * 只信任「路由一致 + 历史仍以已发送前缀开头」；其余情况回退重建，不猜测。
+   * Восстановление между процессами: если после перезапуска на диске осталось отображение сессии
+   * ACP этого диалога, выполняется попытка `session/load`.
+   * Доверяем только паре «маршрут совпадает + история по-прежнему начинается с отправленного
+   * префикса»; в остальных случаях сессия строится заново, без догадок.
    */
   async #resumeSession(options: AdapterRequestOptions, key: string, entry?: SessionMapEntry): Promise<ReusedSession | undefined> {
     if (!this.#reuseSessions || !this.#resumeSessions || !entry) return undefined
     const discard = (reason: string): undefined => {
-      this.#log?.info(`antigravity-acp: 放弃恢复 ACP 会话（${reason}）`)
+      this.#log?.info(`antigravity-acp: восстановление сессии ACP отменено (${reason})`)
       this.#sessionStore?.delete(key, this.#sessionOwner)
       return undefined
     }
-    if (entry.cwd !== this.#cwd) return discard('会话工作目录与当前不一致')
-    if (entry.route !== this.#sessionRouteFingerprint(options)) return discard('模型、系统提示或工具目录已变化')
-    if (options.messages.length <= entry.sentCount) return discard('没有新增消息')
-    if (!prefixMatches(options.messages, entry.sentCount, entry.sentHash)) return discard('历史不是已发送前缀的追加')
-    if (!outputMatches(options.messages.slice(entry.sentCount), entry.outputHash)) return discard('上一轮输出已变化或来自其他会话')
-    if (options.messages.slice(entry.sentCount).some((message) => message.role === 'tool')) return discard('新增消息包含工具结果')
-    if (incrementalMessages(options.messages, entry.sentCount).length === 0) return discard('没有可发送的增量，按完整历史重建')
-    // 启动失败/取消时不能把 claim 留在本 worker 名下：条目内容本身没被否定
-    // （只是这次没能起进程），下一个 worker 仍可以尝试接管它。
+    if (entry.cwd !== this.#cwd) return discard('рабочий каталог сессии не совпадает с текущим')
+    if (entry.route !== this.#sessionRouteFingerprint(options)) return discard('модель, системная подсказка или каталог инструментов изменились')
+    if (options.messages.length <= entry.sentCount) return discard('нет новых сообщений')
+    if (!prefixMatches(options.messages, entry.sentCount, entry.sentHash)) return discard('история не является добавлением к отправленному префиксу')
+    if (!outputMatches(options.messages.slice(entry.sentCount), entry.outputHash)) return discard('вывод прошлого хода изменился или пришёл из другой сессии')
+    if (options.messages.slice(entry.sentCount).some((message) => message.role === 'tool')) return discard('новые сообщения содержат результаты инструментов')
+    if (incrementalMessages(options.messages, entry.sentCount).length === 0) return discard('нет инкремента для отправки, сессия строится по полной истории')
+    // При сбое запуска или отмене claim нельзя оставлять за этим воркером: содержимое записи не
+    // опровергнуто (просто процесс на этот раз не поднялся), и следующий воркер может попытаться
+    // её забрать.
     let link: AgentLink
     try {
       link = await this.#getLink(this.#handlers, options.signal)
@@ -845,13 +904,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       await this.#applyModelSelection(link, entry.sessionId, options.model, options.reasoningEffort, options.signal)
       throwIfAborted(options.signal)
     } catch (error) {
-      this.#log?.warn(`antigravity-acp: session/load 恢复失败，按新轮重建 session=${entry.sessionId}`, error)
-      // 恢复失败可能仍有迟到回放；重建前回收连接。
-      this.#bridge.invalidateRound('恢复失败')
+      this.#log?.warn(`antigravity-acp: восстановление через session/load не удалось, сессия пересоздаётся как новый ход session=${entry.sessionId}`, error)
+      // При сбое восстановления возможна запоздавшая переигровка; перед пересозданием соединение закрывается.
+      this.#bridge.invalidateRound('сбой восстановления')
       this.#scheduleRecycle(link)
       await this.#settleRecycle()
       throwIfAborted(options.signal)
-      return discard('session/load 失败')
+      return discard('сбой session/load')
     } finally {
       this.#suppressUpdates -= 1
     }
@@ -867,59 +926,60 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     this.#sessions.set(key, record)
     this.#evictSessions()
-    this.#log?.info(`antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} 已发送消息=${entry.sentCount}`)
+    this.#log?.info(`antigravity-acp: сессия ACP восстановлена session=${entry.sessionId} отправлено сообщений=${entry.sentCount}`)
     return record
   }
 
-  /** 找到可复用的会话；记录失效时顺手丢弃（关闭对端会话，下一轮重建）。 */
+  /** Находит переиспользуемую сессию; недействительная запись попутно отбрасывается (сессия на другой стороне закрывается, следующий ход строит новую). */
   #findReusableSession(options: AdapterRequestOptions, key: string): ReusedSession | undefined {
     if (!this.#reuseSessions) return undefined
     const record = this.#sessions.get(key)
     if (!record) return undefined
     if (this.#resumeSessions && this.#sessionStore && !this.#sessionStore.owns(key, this.#sessionOwner)) {
-      this.#dropSession(record, '会话已迁移到其他 worker')
+      this.#dropSession(record, 'сессия перешла к другому воркеру')
       return undefined
     }
-    // 进程崩溃/被回收后链接已关闭：记录不可用，按新轮重建。
+    // После падения процесса или его пересоздания соединение закрыто: запись непригодна, ход строится заново.
     if (record.link.closed) {
-      this.#dropSession(record, 'ACP 链接已关闭')
+      this.#dropSession(record, 'соединение ACP закрыто')
       return undefined
     }
     if (record.route !== this.#sessionRouteFingerprint(options)) {
-      this.#dropSession(record, '模型、系统提示或工具目录已变化')
+      this.#dropSession(record, 'модель, системная подсказка или каталог инструментов изменились')
       return undefined
     }
-    // 用过工具的会话依赖桥的授权代次：桥被另一个对话接管后它的 MCP 连接
-    // 持有旧 token，沿用只会让工具调用被拒；直接重建。
+    // Сессия, использовавшая инструменты, зависит от поколения авторизации моста: после перехода
+    // моста к другому диалогу её соединение MCP держит старый token, и продолжение приведёт лишь к
+    // отказу в вызовах инструментов; сессия строится заново.
     if (record.usesTools && this.#bridge.owner !== record.key) {
-      this.#dropSession(record, 'MCP 桥已被其他对话接管')
+      this.#dropSession(record, 'мост MCP перешёл к другому диалогу')
       return undefined
     }
     if (options.messages.length <= record.sentCount) {
-      this.#dropSession(record, '没有严格追加的新输入')
+      this.#dropSession(record, 'нет строго добавленного нового ввода')
       return undefined
     }
     if (!prefixMatches(options.messages, record.sentCount, record.sentHash)) {
-      this.#dropSession(record, '历史已不是已发送前缀的追加（压缩、回退或编辑）')
+      this.#dropSession(record, 'история больше не является добавлением к отправленному префиксу (компактификация, откат или правка)')
       return undefined
     }
     if (!outputMatches(options.messages.slice(record.sentCount), record.outputHash)) {
-      this.#dropSession(record, '上一轮输出已变化或来自其他会话')
+      this.#dropSession(record, 'вывод прошлого хода изменился или пришёл из другой сессии')
       return undefined
     }
-    // 新增部分若含工具结果，只能走 MCP 回喂，不能当 prompt 文本重发。
+    // Если в добавленной части есть результаты инструментов, их можно передать только обратно через MCP, а не пересылать как текст prompt.
     if (options.messages.slice(record.sentCount).some((message) => message.role === 'tool')) {
-      this.#dropSession(record, '新增消息包含工具结果')
+      this.#dropSession(record, 'новые сообщения содержат результаты инструментов')
       return undefined
     }
     if (incrementalMessages(options.messages, record.sentCount).length === 0) {
-      this.#dropSession(record, '没有可发送的增量，按完整历史重建')
+      this.#dropSession(record, 'нет инкремента для отправки, сессия строится по полной истории')
       return undefined
     }
     return record
   }
 
-  /** 记录一个刚建立会话 / 刚完成全量发送的 ACP 会话。 */
+  /** Записывает сессию ACP, только что созданную или только что получившую полную отправку. */
   #rememberSession(options: AdapterRequestOptions, key: string, link: AgentLink, sessionId: string): ReusedSession {
     const record: ReusedSession = {
       key,
@@ -935,16 +995,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     return record
   }
 
-  /** 会话表容量淘汰：恢复与新建共用同一 64 项上限，超出时淘汰最早的一条。 */
+  /** Вытеснение по ёмкости таблицы сессий: восстановление и создание делят один предел в 64 записи; при превышении вытесняется самая старая. */
   #evictSessions(): void {
     while (this.#sessions.size > 64) {
       const oldest = this.#sessions.values().next().value
       if (!oldest) break
-      this.#dropSession(oldest, '内存会话 LRU 淘汰')
+      this.#dropSession(oldest, 'вытеснение сессии из памяти по LRU')
     }
   }
 
-  /** 在 finish 对外可见之前提交输入与实际交付输出，消费者可立即 return。 */
+  /** Фиксирует ввод и фактически доставленный вывод до того, как finish станет виден снаружи, чтобы потребитель мог сразу выйти. */
   #advanceSession(record: ReusedSession, options: AdapterRequestOptions, blocks: readonly ContentBlock[], settled: boolean): void {
     if (this.#sessions.get(record.key) !== record) return
     record.sentCount = options.messages.length
@@ -960,8 +1020,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 记录某 ACP 会话已确认写入的模型值。上限与会话复用表一致（64），
-   * Map 保持插入序，超出时淘汰最早的一条，避免长进程里无界增长。
+   * Запоминает подтверждённое значение модели для сессии ACP. Предел тот же, что у таблицы
+   * переиспользования (64); Map сохраняет порядок вставки, при превышении вытесняется самая
+   * старая запись, чтобы в долгоживущем процессе не было безграничного роста.
    */
   #rememberSessionModelValue(sessionId: string, value: string): void {
     this.#sessionModelValues.delete(sessionId)
@@ -974,8 +1035,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 记录「本会话自己声明过 model 选择器」。与会话复用表同一上限，超出时淘汰
-   * 最早的一条并连带清掉它的模型值记录。
+   * Запоминает, что «эта сессия сама объявила селектор модели». Предел тот же, что у таблицы
+   * переиспользования; при превышении вытесняется самая старая запись вместе с её значением модели.
    */
   #rememberSessionModelSelector(sessionId: string): void {
     this.#sessionModelDeclared.delete(sessionId)
@@ -988,14 +1049,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  /** 丢弃会话记录并关闭对端会话；失败忽略——记录本来就已经不可信。 */
+  /** Отбрасывает запись сессии и закрывает сессию на другой стороне; сбой игнорируется — запись и так уже недостоверна. */
   #dropSession(record: ReusedSession, reason: string): void {
     if (this.#sessions.get(record.key) !== record) return
     this.#sessions.delete(record.key)
     this.#sessionStore?.delete(record.key, this.#sessionOwner)
     this.#sessionModelValues.delete(record.sessionId)
     this.#sessionModelDeclared.delete(record.sessionId)
-    this.#log?.info(`antigravity-acp: 放弃 ACP 会话复用（${reason}）`)
+    this.#log?.info(`antigravity-acp: переиспользование сессии ACP отменено (${reason})`)
     this.#closeSession(record.link, record.sessionId)
   }
 
@@ -1012,8 +1073,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 卸载时关闭所有对端会话，但**保留**磁盘映射：那正是下次启动 `session/load`
-   * 恢复的依据。真正失效的会话在 #dropSession 里连同映射一起删掉。
+   * При выгрузке закрывает все сессии на другой стороне, но **сохраняет** отображение на диске:
+   * именно по нему следующий запуск восстановит сессию через `session/load`. Действительно
+   * недействительные сессии удаляются вместе с отображением в #dropSession.
    */
   #dropAllSessions(reason: string, link?: AgentLink): void {
     for (const record of [...this.#sessions.values()]) {
@@ -1021,15 +1083,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#sessions.delete(record.key)
       this.#sessionModelValues.delete(record.sessionId)
       this.#sessionModelDeclared.delete(record.sessionId)
-      this.#log?.info(`antigravity-acp: 关闭 ACP 会话（${reason}）`)
+      this.#log?.info(`antigravity-acp: сессия ACP закрыта (${reason})`)
       this.#closeSession(record.link, record.sessionId)
     }
   }
 
-  /** 跟踪尽力关闭请求，卸载时等待它们结束；错误不影响当前对话。 */
+  /** Отслеживает запросы закрытия «по возможности» и при выгрузке ждёт их завершения; ошибки не влияют на текущий диалог. */
   #closeSession(link: AgentLink, sessionId: string): void {
     const pending = link.closeSession(sessionId).catch(() => {
-      if (!link.closed) this.#log?.warn('antigravity-acp: session/close 失败，会话由进程退出清理')
+      if (!link.closed) this.#log?.warn('antigravity-acp: session/close не удался, сессию освободит завершение процесса')
     }).finally(() => this.#sessionCloses.delete(pending))
     this.#sessionCloses.add(pending)
   }
@@ -1040,7 +1102,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#scheduleIdleRecycle(link)
   }
 
-  /** 只有没有活动请求、工具 park 或取消排空时才启动空闲计时。 */
+  /** Отсчёт простоя запускается, только когда нет активных запросов, park инструментов и вытеснения после отмены. */
   #scheduleIdleRecycle(link: AgentLink): void {
     this.#clearIdleRecycle()
     if (this.#idleRecycleMs <= 0 || this.#disposed || this.busy || link.closed) return
@@ -1048,7 +1110,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (this.#idleRecycle?.timer !== timer) return
       this.#idleRecycle = undefined
       if (this.busy || this.#disposed || this.#currentLink !== link || link.closed) return
-      this.#log?.info(`antigravity-acp: 进程空闲 ${this.#idleRecycleMs}ms 无新消息，回收`)
+      this.#log?.info(`antigravity-acp: процесс простаивал ${this.#idleRecycleMs} мс без новых сообщений, пересоздаётся`)
       this.#scheduleRecycle(link, true)
     }, this.#idleRecycleMs)
     timer.unref?.()
@@ -1063,11 +1125,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 等待取消排空与回收。普通聊天保留旧语义：上一次回收失败先报告给本轮，
-   * 同时在后台重试；显式预热/目录刷新则等待本次补试，不无限自旋。
+   * Ждёт вытеснения после отмены и пересоздания. В обычном чате сохраняется прежняя семантика:
+   * сбой предыдущего пересоздания сначала сообщается текущему ходу, а повтор идёт в фоне;
+   * при явном прогреве или обновлении каталога ожидается эта повторная попытка без бесконечного
+   * прокручивания.
    */
   async #settleRecycle(retryFailed = false): Promise<void> {
-    // 本地 aborted 不是停止证明；新回合不能撤销旧回合的排空屏障。
+    // Локальный aborted не доказывает остановку; новый ход не может отменить барьер вытеснения прошлого хода.
     await this.#cancelGrace?.pending
     try {
       await this.#cleanup
@@ -1085,13 +1149,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 取消后的宽限：等 agent 应答 `cancelled` 再决定是否回收进程。
+   * Ожидание после отмены: пока agent не ответит `cancelled`, решение о пересоздании процесса
+   * не принимается.
    *
-   * 官方 `session/cancel` 是通知，不代表执行已停止；直接保留进程可能让它继续
-   * 跑旧会话。因此默认仍立即回收；开启 keepProcessAfterCancel 后：
-   * - 宽限内收到 prompt 应答（取消生效）→ 只丢弃会话，保留进程；
-   * - 超时未应答 → 按原策略回收；
-   * - cancelGraceMs = 0 → 不等待，立即回收。
+   * Официальный `session/cancel` — уведомление и не означает, что исполнение остановлено;
+   * сохранение процесса сразу может оставить его работать со старой сессией. Поэтому по умолчанию
+   * процесс всё равно пересоздаётся сразу; при включённом keepProcessAfterCancel:
+   * - в пределах ожидания пришёл ответ на prompt (отмена сработала) → сессия отбрасывается,
+   *   процесс сохраняется;
+   * - ожидание истекло без ответа → пересоздание по прежней политике;
+   * - cancelGraceMs = 0 → без ожидания, немедленное пересоздание.
    */
   #scheduleCancelGrace(link: AgentLink, turn: PromptTurn): void {
     this.#clearCancelGrace()
@@ -1102,20 +1169,20 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let resolve!: () => void
     const pending = new Promise<void>(done => { resolve = done })
     const timer = setTimeout(() => {
-      this.#log?.warn(`antigravity-acp: 取消后 ${this.#cancelGraceMs}ms 内未收到 agent 确认，回收进程`)
+      this.#log?.warn(`antigravity-acp: за ${this.#cancelGraceMs} мс после отмены подтверждение от agent не получено, процесс пересоздаётся`)
       this.#scheduleRecycle(link)
     }, this.#cancelGraceMs)
     timer.unref?.()
     this.#cancelGrace = { timer, link, turn, pending, resolve }
-    this.#log?.info(`antigravity-acp: 取消后保留进程，最多等待 ${this.#cancelGraceMs}ms 供 agent 停止`)
+    this.#log?.info(`antigravity-acp: процесс сохранён после отмены, ожидание остановки agent — не более ${this.#cancelGraceMs} мс`)
   }
 
-  /** agent 已应答（取消生效）：撤销回收，只丢弃会话。 */
+  /** agent ответил (отмена сработала): пересоздание отменяется, отбрасывается только сессия. */
   #confirmCancelGrace(turn: PromptTurn): void {
     const grace = this.#cancelGrace
     if (!grace || grace.turn !== turn) return
     this.#clearCancelGrace()
-    this.#log?.info('antigravity-acp: agent 已确认停止，保留 ACP 进程')
+    this.#log?.info('antigravity-acp: agent подтвердил остановку, процесс ACP сохраняется')
     this.#maybeIdle()
     this.#wakeAccessWaiters()
   }
@@ -1128,12 +1195,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     grace.resolve()
   }
 
-  /** 先允许当前拒绝响应出站，再回收；同一连接的接管/取消不得重复覆盖屏障。 */
+  /** Сначала даёт текущему ответу с отказом уйти, затем пересоздаёт; перехват или отмена того же соединения не должны повторно перекрывать барьер. */
   #scheduleRecycle(link: AgentLink, preserveMapping = false): void {
     this.#clearCancelGrace()
     this.#clearIdleRecycle()
-    if (preserveMapping) this.#dropAllSessions('空闲回收，保留恢复映射', link)
-    else this.#dropSessionsForLink(link, 'ACP 链接回收')
+    if (preserveMapping) this.#dropAllSessions('пересоздание по простою, отображение восстановления сохраняется', link)
+    else this.#dropSessionsForLink(link, 'пересоздание соединения ACP')
     if (this.#currentLink === link) this.#currentLink = undefined
     if (this.#unrecycledLink === link) return
     this.#unrecycledLink = link
@@ -1142,29 +1209,31 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       .then(() => {
         if (this.#unrecycledLink === link) this.#unrecycledLink = undefined
       })
-    void this.#cleanup.catch((error: unknown) => this.#log?.warn('antigravity-acp: 回合回收失败', error))
+    void this.#cleanup.catch((error: unknown) => this.#log?.warn('antigravity-acp: не удалось пересоздать соединение хода', error))
   }
 
-  /** 同一时刻只有一个 stream 能创建/切换会话或消费回合队列。 */
+  /** В один момент только один stream может создавать или переключать сессию и читать очередь хода. */
   async *#streamExclusive(options: AdapterRequestOptions): AsyncGenerator<StreamChunk> {
     const tail = trailingToolResults(options.messages)
     let turn = this.#turn
     if (turn?.awaitingToolResults) {
-      // 能续轮的前提有两个：ACP prompt 尚未应答（同一 prompt 内才能继续
-      // 产出），且尾部 tool 结果与 park 表按调用 id 一一匹配。
+      // Для продолжения нужны два условия: prompt ACP ещё не ответил (продолжать выдачу можно
+      // только в том же prompt), и результаты инструментов в хвосте по порядку совпадают с
+      // таблицей park по id вызова.
       if (!turn.promptSettled && matchesParkedCalls(turn, tail, this.#bridge) && this.#continuationState?.accepts(options, tail.length)) {
         this.#continuationState = new ContinuationState(options)
         yield* this.#runContinuation(turn, options, tail)
         return
       }
-      // 不匹配（或 agent 已经收尾）→ 按 brief 的兜底规则放弃旧回合、回到
-      // W4 的「重建新 prompt」路径；历史权威仍是 DSH 的完整 messages。
-      this.#abandonTurn('续轮条件不满足（工具结果、路由、上下文或工具定义已变化，或 ACP prompt 已应答），按新轮重建')
+      // Не совпало (или agent уже закрыл ход) → по резервному правилу из brief старый ход
+      // отбрасывается и используется путь W4 «пересобрать новый prompt»; историей по-прежнему
+      // владеет полный messages от DSH.
+      this.#abandonTurn('условия продолжения не выполнены (изменились результаты инструментов, маршрут, контекст или определения инструментов, либо prompt ACP уже ответил), ход строится заново')
       turn = undefined
     }
     if (turn && !this.#isTurnClosed(turn)) {
       throw llmError(
-        'Antigravity ACP 同一时刻只允许一路活跃 stream：当前回合仍在进行中，本请求既不是其续轮，也无法安全抢占',
+        'Antigravity ACP допускает только один активный stream одновременно: текущий ход ещё идёт, а этот запрос не является его продолжением и не может безопасно его перехватить',
         AGY_ADAPTER_ERROR.BUSY,
       )
     }
@@ -1183,10 +1252,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   async #acquireStream(options: AdapterRequestOptions): Promise<void> {
     for (;;) {
-      if (this.#disposed) throw llmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
-      if (options.signal?.aborted) throw llmError('Antigravity ACP 请求在等待调度时被取消', AGY_TURN_ERROR.ABORTED)
-      // 压缩由主循环在下一步之前同步等待，不能排在它自己尚未回喂的工具回合后面；
-      // 同会话压缩沿用下方的 abandon + 完整历史重建兜底，标题等后台请求则必须等待。
+      if (this.#disposed) throw llmError('Antigravity ACP adapter выгружен', 'AGY_LINK_CLOSED')
+      if (options.signal?.aborted) throw llmError('Запрос Antigravity ACP отменён во время ожидания планирования', AGY_TURN_ERROR.ABORTED)
+      // Компактификацию основной цикл синхронно ждёт перед следующим шагом, поэтому её нельзя
+      // ставить в очередь за её же ходом инструментов без обратной передачи; для компактификации
+      // той же сессии ниже остаётся резервный путь abandon + построение по полной истории,
+      // а фоновые запросы вроде заголовка обязаны ждать.
       const inlineCompaction = options.purpose === 'compaction' && this.#turnOwner?.sessionId === options.sessionId
       const foreignPark = this.#turn?.awaitingToolResults && !this.#sameTurnOwner(options) && !inlineCompaction
       if (!this.#streamActive && !foreignPark) {
@@ -1201,7 +1272,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const wake = (): void => { cleanup(); resolve() }
         const onAbort = (): void => {
           cleanup()
-          reject(llmError('Antigravity ACP 请求在等待调度时被取消', AGY_TURN_ERROR.ABORTED))
+          reject(llmError('Запрос Antigravity ACP отменён во время ожидания планирования', AGY_TURN_ERROR.ABORTED))
         }
         this.#accessWaiters.add(wake)
         options.signal?.addEventListener('abort', onAbort, { once: true })
@@ -1210,11 +1281,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  /** 启动阶段也响应取消；迟到资源先回收，后续回合不能越过清理屏障。 */
+  /** Отмена учитывается и на этапе запуска; запоздавшие ресурсы сначала пересоздаются, и следующие ходы не проходят мимо барьера очистки. */
   async #prepareRound(options: AdapterRequestOptions, owner?: string) {
     let link: AgentLink | undefined
     const check = (): void => {
-      if (this.#disposed) throw llmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+      if (this.#disposed) throw llmError('Antigravity ACP adapter выгружен', 'AGY_LINK_CLOSED')
       throwIfAborted(options.signal)
     }
     const setup = (async () => {
@@ -1224,16 +1295,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       check()
       const tools = options.tools ?? []
       let mcpServers: AcpMcpServer[] = []
-      // 复用会话时无工具的一次性请求（标题、压缩）不接管桥：轮换 token 会让同一
-      // worker 上仍在复用的 ACP 会话失去工具连接。关闭复用时恢复旧的每轮清桥。
+      // При переиспользовании сессии разовый запрос без инструментов (заголовок, компактификация)
+      // мост не перехватывает: ротация token лишила бы инструментов ещё переиспользуемую сессию ACP
+      // на том же воркере. При выключенном переиспользовании возвращается прежняя очистка моста
+      // каждый ход.
       if (tools.length > 0 || !this.#reuseSessions) this.#bridge.beginRound(tools, owner)
       if (tools.length > 0) {
         if (!this.#bridge.listening) await this.#bridge.start()
         check()
         mcpServers = this.#bridge.acpRegistration()
       }
-      // 官方 1.4.0 tool_filter.py / mcp_servers.py 的会话扩展：禁用内置工具
-      // （仅关闭 ACP clientCapabilities 不够），直接向模型加载完整 MCP schema。
+      // Расширение сессии официальной версии 1.4.0 (tool_filter.py / mcp_servers.py): встроенные
+      // инструменты отключаются (одного отключения ACP clientCapabilities недостаточно), а полная
+      // схема MCP загружается модели напрямую.
       this.#lifecycle?.roundPhase('session')
       const session = await link.newSession({
         cwd: this.#cwd,
@@ -1252,7 +1326,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       return await withAbort(setup, options.signal)
     } catch (error) {
       if (options.signal?.aborted || this.#disposed) {
-        this.#bridge.invalidateRound('启动阶段取消')
+        this.#bridge.invalidateRound('отмена на этапе запуска')
         this.#cleanup = setup.catch(() => undefined).then(async () => {
           if (!link) return
           this.#unrecycledLink = link
@@ -1261,7 +1335,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         })
         void this.#cleanup.catch(() => undefined)
       } else {
-        this.#bridge.invalidateRound('ACP 回合准备失败')
+        this.#bridge.invalidateRound('сбой подготовки хода ACP')
         if (link) this.#scheduleRecycle(link)
       }
       throwIfAborted(options.signal)
@@ -1272,33 +1346,33 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async *#runNewRound(options: AdapterRequestOptions): AsyncGenerator<StreamChunk> {
     this.#clearIdleRecycle()
     await withAbort(this.#settleRecycle(), options.signal)
-    if (this.#disposed) throw llmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw llmError('Antigravity ACP adapter выгружен', 'AGY_LINK_CLOSED')
     this.#turnOwner = {
       ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
       ...(options.purpose === undefined ? {} : { purpose: options.purpose }),
     }
     this.#continuationState = new ContinuationState(options)
-    // usage_update 的上下文容量归属到本次请求的 DSH 路由键。
+    // Ёмкость контекста из usage_update привязывается к ключу маршрутизации DSH этого запроса.
     this.#routeModelId = options.model
     this.#lifecycle?.beginRound(options.model)
     const key = reusableSessionKey(options)
     const hadMemoryRecord = key !== undefined && this.#sessions.has(key)
-    // 必须先检查旧 owner，再 claim；反过来会把刚接回的陈旧内存记录误认为仍归自己。
+    // Сначала проверяется прежний owner и только потом делается claim; в обратном порядке только что подобранная устаревшая запись в памяти была бы признана своей.
     let reused = key === undefined ? undefined : this.#findReusableSession(options, key)
     const entry = key !== undefined && this.#reuseSessions && this.#resumeSessions
       ? await withAbort(this.#sessionStore?.claim(key, this.#sessionOwner) ?? Promise.resolve(undefined), options.signal) : undefined
-    // 内存里没有记录时（插件刚重启），只有 resume 开启才尝试从磁盘映射恢复。
+    // Когда в памяти записи нет (плагин только что перезапущен), восстановление из отображения на диске выполняется, только если включён resume.
     if (!reused && key !== undefined && !hadMemoryRecord) reused = await this.#resumeSession(options, key, entry)
     const tools = options.tools ?? []
     let link: AgentLink
     let sessionId: string
     if (reused) {
-      // 复用：同一 ACP 会话已有原生历史，只发本轮新增消息。
+      // Переиспользование: в той же сессии ACP уже есть собственная история, отправляются только новые сообщения хода.
       link = reused.link
       sessionId = reused.sessionId
       this.#log?.info(
-        `antigravity-acp: 复用 ACP 会话 session=${sessionId} 已发送消息=${reused.sentCount}` +
-          ` 本轮新增=${options.messages.length - reused.sentCount}`,
+        `antigravity-acp: сессия ACP переиспользуется session=${sessionId} отправлено сообщений=${reused.sentCount}` +
+          ` новых в этом ходе=${options.messages.length - reused.sentCount}`,
       )
     } else {
       try {
@@ -1306,9 +1380,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         link = prepared.link
         sessionId = prepared.session.sessionId
       } catch (error) {
-        // 认领成功但本轮没走到 prompt 在途：磁盘条目的 claim 必须归还，否则它
-        // 会一直挂在本 worker 名下直到卸载（跨 worker 会覆盖旧 owner，但 owner
-        // 映射本身会残留）。条目内容是否仍然有效由恢复校验决定，这里不动它。
+        // claim прошёл успешно, но ход не дошёл до отправки prompt: claim записи на диске нужно
+        // вернуть, иначе он останется за этим воркером до выгрузки (при переходе между воркерами
+        // прежний owner перекрывается, но само отображение owner остаётся). Остаётся ли запись
+        // действительной, решает проверка восстановления — здесь она не меняется.
         if (key !== undefined) this.#sessionStore?.unclaim(key, this.#sessionOwner)
         this.#lifecycle?.failed(error)
         throw error
@@ -1320,7 +1395,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       bridge: this.#bridge,
       promptTimeoutMs: purposeTimeoutMs(options.purpose, this.#promptTimeoutMs),
       parkSettleMs: this.#parkSettleMs,
-      // 标题生成与压缩这类一次性请求的调用方只消费 chunk，不会回喂工具结果。
+      // Вызывающий код разовых запросов вроде генерации заголовка и компактификации только читает chunk и не возвращает результаты инструментов.
       oneShot: options.purpose !== undefined,
       onPromptSettled: (settledTurn, response) => {
         if (this.#cancelGrace?.turn === settledTurn) {
@@ -1332,73 +1407,78 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       onTerminate: (reason, info) => {
         if (this.#disposed) {
           this.#bridge.invalidateRound(reason)
-          this.#dropSessionsForTurn(turn.sessionId, '卸载时终止未完成回合')
+          this.#dropSessionsForTurn(turn.sessionId, 'незавершённый ход прекращён при выгрузке')
           this.#wakeAccessWaiters()
           return
         }
         this.#lifecycle?.failed(reason)
         this.#releaseTurnSubscription(turn)
-        // 干净失败（refusal / 空回复）不算异常：agent 已应答、状态自洽，桥与会话
-        // 都保留（含带工具的会话），下一次仍可复用。
+        // «Чистый» сбой (refusal / пустой ответ) не считается исключительным: agent ответил,
+        // состояние согласовано, мост и сессия сохраняются (включая сессии с инструментами),
+        // и следующий ход может их переиспользовать.
         if (info?.clean !== true) {
           this.#bridge.invalidateRound(reason)
-          this.#dropSessionsForLink(link, '回合异常终止')
+          this.#dropSessionsForLink(link, 'аварийное завершение хода')
         }
         if (info?.clean === true) {
-          // prompt 已正常应答的干净失败（refusal / 空回复等）：agent 状态自洽，
-          // 链接可复用——不为下一次对话重新 spawn 官方进程、不重弹登录。
-          // 只清未回喂的 park，不轮换 token/owner（否则带工具的会话无法复用）。
+          // «Чистый» сбой, когда prompt нормально ответил (refusal / пустой ответ и т.п.): состояние
+          // agent согласовано, соединение можно переиспользовать — официальный процесс не
+          // запускается заново и окно входа не появляется снова.
+          // Сбрасываются только park без обратной передачи, token/owner не ротируются (иначе
+          // сессии с инструментами нельзя было бы переиспользовать).
           this.#bridge.resetPending(reason)
           this.#wakeAccessWaiters()
           return
         }
-        // 用户取消且开启保留进程：先等 agent 确认停止；确认了就只丢会话、不回收。
+        // Пользователь отменил ход и включено сохранение процесса: сначала ожидается подтверждение остановки от agent; после подтверждения отбрасывается только сессия, процесс не пересоздаётся.
         if (info?.aborted === true && this.#keepProcessAfterCancel && turn.promptStarted) {
           this.#scheduleCancelGrace(link, turn)
           this.#wakeAccessWaiters()
           return
         }
-        // 让本次入站权限/fs 请求先完成拒绝响应，再拆连接；下一回合必须等回收。
+        // Входящий запрос прав или fs сначала получает ответ с отказом, и только затем соединение разбирается; следующий ход обязан ждать пересоздания.
         this.#scheduleRecycle(link)
         this.#wakeAccessWaiters()
       },
       onBridgePermission: (tool) => this.#log?.info(
-        `antigravity-acp: 已允许私有 MCP 桥单次调用 tool=${tool}；执行与审批仍由 DSH 负责，复用当前 ACP prompt`,
+        `antigravity-acp: частному мосту MCP разрешён один вызов tool=${tool}; исполнение и подтверждение по-прежнему за DSH, используется текущий prompt ACP`,
       ),
       onArgumentIssues: (info) =>
         this.#log?.warn(
-          `antigravity-acp: 转交的工具调用参数与 schema 不符 tool=${info.tool}` +
-            `（缺少必填=[${info.missing.join(',')}] 未声明键=${info.unknownCount}个[${info.unknown.join(',')}]；仅键名，入桥后修正别名并预检）`,
+          `antigravity-acp: аргументы переданного вызова инструмента не соответствуют схеме tool=${info.tool}` +
+            ` (отсутствуют обязательные=[${info.missing.join(',')}] необъявленных ключей=${info.unknownCount}[${info.unknown.join(',')}]; только имена ключей, при входе в мост псевдонимы исправляются и выполняется предварительная проверка)`,
         ),
       onConfigOptions: (observed) => this.observeSessionConfigOptions(observed),
       onPermissionDiagnostic: (diagnostic) =>
-        this.#log?.warn(`antigravity-acp: 权限请求结构（仅诊断，不代表授权） ${JSON.stringify(diagnostic)}`),
+        this.#log?.warn(`antigravity-acp: структура запроса прав (только диагностика, не означает авторизацию) ${JSON.stringify(diagnostic)}`),
       onNativeRefusal: (info) =>
         this.#log?.warn(
-          `antigravity-acp: 已拒绝${info.kind === 'permission' ? ' ACP 工具权限申请' : '原生客户端请求'}` +
-            `（${info.detail}，本回合第 ${info.count} 次；来源=ACP插件，尚未转交DSH工具审批）`,
+          `antigravity-acp: отклонено${info.kind === 'permission' ? ' ACP-запрос прав на инструмент' : ' нативный клиентский запрос'}` +
+            ` (${info.detail}, ${info.count}-й раз в этом ходе; источник=плагин ACP, в подтверждение инструментов DSH ещё не передавалось)`,
         ),
     })
     this.#turn = turn
     if (key === undefined || !this.#reuseSessions) this.#ephemeral.set(turn, link)
     this.#subscribeTurn(turn)
-    // 回合生命周期打点：选具体型号后「没有反应」这类问题，只靠这条能分清是
-    // 「prompt 没送出去」「送出去了但没有块回来」还是「块回来了但没被消费」。
+    // Отметка жизненного цикла хода: только по ней в проблеме «после выбора модели нет реакции»
+    // можно различить «prompt не ушёл», «ушёл, но блоки не вернулись» и «блоки вернулись, но не
+    // были прочитаны потребителем».
     this.#log?.info(
-      `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}` +
+      `antigravity-acp: ход начат model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}` +
         `${options.reasoningEffort === undefined ? '' : ` effort=${String(options.reasoningEffort)}`}` +
         `${reused ? ' reused=true' : ''}`,
     )
-    // 复用会话只发增量；否则全量重建（含 system、工具策略与历史强调块）。
+    // При переиспользовании сессии отправляется только инкремент; иначе всё строится заново (с system, политикой инструментов и блоком акцента истории).
     let content: Awaited<ReturnType<typeof buildPromptWithImages>>
     try {
       content = reused
         ? await buildPromptDeltaWithImages(incrementalMessages(options.messages, reused.sentCount), this.#imageOptions(options.signal))
         : await buildPromptWithImages(options.system, options.messages, tools, this.#imageOptions(options.signal))
     } catch (error) {
-      // prompt 还没发出去就失败（图片不可用 / 被取消 / 内容不支持）：刚建立的
-      // ACP 会话与磁盘 claim 必须当场回收，不能只靠空闲回收兜底。
-      this.#bridge.invalidateRound('prompt 构造失败')
+      // Сбой до отправки prompt (изображение недоступно / отмена / содержимое не поддерживается):
+      // только что созданная сессия ACP и claim на диске должны быть освобождены сразу, а не
+      // оставлены на пересоздание по простою.
+      this.#bridge.invalidateRound('сбой построения prompt')
       this.#releaseTurnSubscription(turn)
       if (this.#turn === turn) this.#turn = undefined
       const ephemeral = this.#ephemeral.get(turn)
@@ -1406,24 +1486,24 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#ephemeral.delete(turn)
         this.#closeSession(ephemeral, turn.sessionId)
       }
-      if (reused) this.#dropSession(reused, 'prompt 构造失败')
+      if (reused) this.#dropSession(reused, 'сбой построения prompt')
       else if (key !== undefined) this.#sessionStore?.unclaim(key, this.#sessionOwner)
       this.#lifecycle?.failed(error)
       throw error
     }
     this.#lifecycle?.promptSent()
-    // 全量重建后先把「已发送」记到本轮完整历史，之后才有资格复用。
+    // После полного пересоздания сначала фиксируется «отправлено» для полной истории хода, и только потом сессия становится пригодной к переиспользованию.
     const record = reused ?? (key !== undefined && this.#reuseSessions
       ? this.#rememberSession(options, key, link, sessionId)
       : undefined)
-    // 在新 prompt 在途期间，不把上一轮的旧游标继续当作可恢复状态。
+    // Пока новый prompt в полёте, старый курсор прошлого хода не считается пригодным состоянием для восстановления.
     if (record) {
       this.#sessionStore?.delete(record.key, this.#sessionOwner)
       if (this.#sessionStore) await withAbort(this.#sessionStore.flush(), options.signal)
     }
     if (this.#disposed) {
-      turn.abort('adapter 已卸载')
-      throw llmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+      turn.abort('adapter выгружен')
+      throw llmError('Antigravity ACP adapter выгружен', 'AGY_LINK_CLOSED')
     }
     turn.startPrompt(content, options.signal)
     try {
@@ -1440,25 +1520,26 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           finish = chunk.reason.kind
           if (record) this.#advanceSession(record, options, emitted, turn.promptSettled)
         }
-        if (chunks === 0) this.#log?.info(`antigravity-acp: 回合首块到达（type=${chunk.type}）`)
+        if (chunks === 0) this.#log?.info(`antigravity-acp: первый блок хода получен (type=${chunk.type})`)
         if (chunk.type !== 'finish') this.#lifecycle?.firstOutput(chunk.type === 'block-end' && chunk.block.type === 'tool-call')
         else this.#lifecycle?.finish(chunk.reason.kind)
         chunks += 1
         yield chunk
       }
       this.#log?.info(
-        `antigravity-acp: 回合结束 model=${options.model} purpose=${options.purpose ?? 'chat'}` +
-          ` 块数=${chunks} textChars=${textChars} reasoningChars=${reasoningChars} finish=${finish}`,
+        `antigravity-acp: ход завершён model=${options.model} purpose=${options.purpose ?? 'chat'}` +
+          ` блоков=${chunks} textChars=${textChars} reasoningChars=${reasoningChars} finish=${finish}`,
       )
       const timing = this.#lifecycle?.read().round
-      if (timing) this.#log?.info(`antigravity-acp: 回合计时 elapsedMs=${Math.round(timing.elapsedMs)} firstChunkMs=${timing.firstChunkMs === undefined ? '-' : Math.round(timing.firstChunkMs)} firstToolMs=${timing.firstToolMs === undefined ? '-' : Math.round(timing.firstToolMs)} setup=${JSON.stringify(timing.timings)}`)
+      if (timing) this.#log?.info(`antigravity-acp: время хода elapsedMs=${Math.round(timing.elapsedMs)} firstChunkMs=${timing.firstChunkMs === undefined ? '-' : Math.round(timing.firstChunkMs)} firstToolMs=${timing.firstToolMs === undefined ? '-' : Math.round(timing.firstToolMs)} setup=${JSON.stringify(timing.timings)}`)
     } catch (error) {
-      this.#log?.warn(`antigravity-acp: 回合失败 model=${options.model}`, error)
-      if (record) this.#dropSession(record, '回合异常')
+      this.#log?.warn(`antigravity-acp: ход завершился сбоем model=${options.model}`, error)
+      if (record) this.#dropSession(record, 'сбой хода')
       throw error
     } finally {
-      // 只有该 ACP prompt **真正结束**（已应答且不再等待回喂）才退订；
-      // finish(tool-calls) 之后 prompt 还活着，订阅必须留给续轮。
+      // Отписка выполняется, только когда prompt ACP **действительно завершён** (ответил и больше
+      // не ждёт обратной передачи); после finish(tool-calls) prompt ещё жив, и подписка должна
+      // остаться для продолжения.
       this.#releaseTurnSubscriptionIfClosed(turn)
     }
   }
@@ -1466,21 +1547,23 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async *#runContinuation(turn: PromptTurn, options: AdapterRequestOptions, tail: readonly RequestMessage[]): AsyncGenerator<StreamChunk> {
     this.#bridge.publishTools(options.tools ?? [])
     if (turn.terminated) {
-      // 终止的回合不会再有生产者。必须**先于 resume()** 判定：resume 会把
-      // producerDone 复位，之后 drainTurn 会因无人生产而永久挂起。
+      // У завершённого хода источника больше не будет. Проверка должна идти **до resume()**:
+      // resume сбросит producerDone, и drainTurn после этого повиснет навсегда, так как выдачу
+      // никто не возобновит.
       yield { type: 'finish', reason: { kind: 'aborted', failure: {
-        code: AGY_TURN_ERROR.ABORTED, message: '续轮目标回合已被终止，按取消处理',
+        code: AGY_TURN_ERROR.ABORTED, message: 'целевой ход продолжения уже завершён, обрабатывается как отмена',
       } } }
       return
     }
     turn.resume(options.signal)
     this.#lifecycle?.continuing()
-    // 续轮仍在同一个 ACP prompt 内：先确保 park 订阅在位——回喂之后 agent
-    // 可能马上发起第二批 tools/call，若此处没有订阅，那些 MCP 请求会永久挂起。
-    // 同回合重复调用是幂等的，不会叠加监听器。
+    // Продолжение идёт в том же prompt ACP: сначала нужно убедиться, что подписка на park на
+    // месте — после обратной передачи agent может сразу выдать вторую порцию tools/call, и без
+    // подписки эти запросы MCP повисли бы навсегда.
+    // Повторный вызов для того же хода идемпотентен и слушатели не наслаивает.
     this.#subscribeTurn(turn)
     const results: BridgeToolResult[] = await Promise.all(tail.map(async (message) => {
-      if (message.role !== 'tool') throw llmError('续轮内部错误：非 tool 角色进入工具回喂', AGY_ADAPTER_ERROR.BUSY)
+      if (message.role !== 'tool') throw llmError('внутренняя ошибка продолжения: в обратную передачу инструментов попала роль не tool', AGY_ADAPTER_ERROR.BUSY)
       return {
         callId: message.toolCallId,
         text: '',
@@ -1489,14 +1572,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
     }))
     try {
-      // 续轮不重发 prompt：结果交给桥 resolve 上轮 park 的 MCP 调用，agent 在
-      // **同一个 ACP prompt** 内继续产出后续 session/update。
+      // Продолжение не пересылает prompt: результаты передаются мосту для resolve park-вызовов MCP
+      // прошлого хода, и agent продолжает выдавать session/update в **том же prompt ACP**.
       try {
         await turn.deliverToolResults(results)
       } catch (error) {
-        // 回喂期间回合被并发终止（如权限拒绝超限触发 resetPending）时，回合自身
-        // 的失败才是主因：改为 drain 出它的 finish，而不是让回喂的次要错误
-        // （AGY_NO_PENDING_TOOL_CALL）掩盖原始失败。
+        // Если во время обратной передачи ход был завершён параллельно (например, из-за
+        // превышения отказов в правах сработал resetPending), главная причина — сбой самого хода:
+        // нужно drain-ить его finish, а не давать второстепенной ошибке обратной передачи
+        // (AGY_NO_PENDING_TOOL_CALL) скрыть исходный сбой.
         if (!turn.terminated) throw error
       }
       const emitted: ContentBlock[] = []
@@ -1512,16 +1596,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         yield chunk
       }
     } finally {
-      // 续轮带来的 assistant/tool 消息已经在 ACP 会话里体现过：成功时推进游标，
-      // 让下一次用户轮只发送真正的新消息；回合被终止则作废该会话。
-      if (turn.terminated) this.#dropSessionsForTurn(turn.sessionId, '续轮目标回合已终止')
+      // Сообщения assistant/tool, пришедшие с продолжением, уже отражены в сессии ACP: при успехе
+      // курсор продвигается, чтобы следующий ход пользователя отправлял только действительно новые
+      // сообщения; при завершении хода сессия аннулируется.
+      if (turn.terminated) this.#dropSessionsForTurn(turn.sessionId, 'целевой ход продолжения завершён')
       this.#releaseTurnSubscriptionIfClosed(turn)
     }
   }
 
   /**
-   * 确保该回合已订阅桥的 park 事件（幂等）。订阅按**回合**建立：一次 stream
-   * 调用的结束不等于 ACP prompt 的结束，而 park 可能在任何时刻到达。
+   * Гарантирует подписку хода на события park моста (идемпотентно). Подписка привязана к
+   * **ходу**: завершение одного вызова stream не равно завершению prompt ACP, а park может
+   * прийти в любой момент.
    */
   #subscribeTurn(turn: PromptTurn): void {
     if (this.#turnSubscription?.turn === turn) return
@@ -1532,7 +1618,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  /** 释放 park 订阅；给了 turn 时只释放属于该回合的那一条。幂等。 */
+  /** Освобождает подписку на park; при переданном turn освобождается только подписка этого хода. Идемпотентно. */
   #releaseTurnSubscription(turn?: PromptTurn): void {
     const subscription = this.#turnSubscription
     if (!subscription) return
@@ -1541,7 +1627,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     subscription.unsubscribe()
   }
 
-  /** 回合已收尾（prompt 已应答且不再等待回喂）时才退订。 */
+  /** Отписка выполняется, только когда ход закрыт (prompt ответил и обратной передачи больше не ждётся). */
   #releaseTurnSubscriptionIfClosed(turn: PromptTurn): void {
     if (!this.#isTurnClosed(turn)) return
     this.#releaseTurnSubscription(turn)
@@ -1550,12 +1636,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#ephemeral.delete(turn)
       this.#closeSession(link, turn.sessionId)
     }
-    // 复用会话时不再 invalidateRound：轮换 token 会让 agent 手里的 MCP 连接
-    // 立即失效。关闭复用时恢复旧行为（每轮结束清桥）。
-    if (!this.#reuseSessions && this.#turn === turn) this.#bridge.invalidateRound('ACP 回合已结束')
+    // При переиспользовании сессии invalidateRound больше не вызывается: ротация token сразу
+    // делает недействительным соединение MCP в руках agent. При выключенном переиспользовании
+    // возвращается прежнее поведение (очистка моста в конце каждого хода).
+    if (!this.#reuseSessions && this.#turn === turn) this.#bridge.invalidateRound('ход ACP завершён')
   }
 
-  /** 放弃当前回合：取消 ACP 会话、封口 chunk 队列、清空 bridge 的 park。 */
+  /** Отказывается от текущего хода: отменяет сессию ACP, закрывает очередь chunk и очищает park моста. */
   #abandonTurn(reason: string): void {
     const turn = this.#turn
     this.#turn = undefined
@@ -1565,13 +1652,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     turn.finishRound()
     turn.dispose()
     this.#bridge.resetPending(reason)
-    // 续轮条件被放弃说明这个 ACP 会话已不可信，下一次按新轮重建。
+    // Отказ от условий продолжения означает, что сессии ACP больше нельзя доверять; следующий ход строит новую.
     this.#dropSessionsForTurn(turn.sessionId, reason)
     this.#releaseTurnSubscriptionIfClosed(turn)
   }
 
   #isTurnClosed(turn: PromptTurn): boolean {
-    // finished 的判定：回合已结束且不再等待工具结果。
+    // Признак finished: ход завершён и результаты инструментов больше не ожидаются.
     return turn.terminated || (turn.promptSettled && !turn.awaitingToolResults)
   }
 
@@ -1583,15 +1670,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 从 `usage_update` 观察上下文容量：ACP 对 `size` 的定义是
-   * 「Total context window size in tokens」，正好填 `LlmResolvedModelInfo.context`。
-   * 归属到当前回合的 DSH 路由键（`#routeModelId`）；只认正的有限数。
+   * Наблюдает ёмкость контекста из `usage_update`: в ACP `size` определён как
+   * «Total context window size in tokens» и прямо заполняет `LlmResolvedModelInfo.context`.
+   * Значение привязывается к ключу маршрутизации DSH текущего хода (`#routeModelId`);
+   * принимаются только положительные конечные числа.
    */
   #observeUsageUpdate(notification: SessionNotification): void {
     const update = notification.update
     if (update.sessionUpdate !== 'usage_update') return
-    // 只认当前回合的 ACP 会话：被放弃的旧会话仍可能继续发通知，不能把它的
-    // 容量记到新回合的路由键上。
+    // Принимается только сессия ACP текущего хода: отброшенная старая сессия может продолжать
+    // присылать уведомления, и её ёмкость нельзя записывать на ключ маршрута нового хода.
     const turn = this.#turn
     if (!turn || turn.terminated || notification.sessionId !== turn.sessionId) return
     const size = update.size
@@ -1601,15 +1689,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (this.#contextWindows.get(model) === size) return
     this.#contextWindows.set(model, size)
     this.#onMetadataChanged?.(this.exportMetadata())
-    // 容量随目录一起落盘，重启后压缩引擎不必等下一次 usage_update。
+    // Ёмкость сохраняется на диск вместе с каталогом, чтобы после перезапуска движку компактификации не ждать следующего usage_update.
     this.#persistCatalog()
   }
 
   /**
-   * 记一条实测容量，并同时挂到它的家族 id 上。
+   * Запоминает измеренную ёмкость и одновременно привязывает её к id семейства.
    *
-   * `usage_update` 归属的是 DSH 路由键（家族 id），而目录/缓存里的条目是 ACP
-   * 的档位 id；两个 key 都写，落盘与重启后读回才能对得上。
+   * `usage_update` привязан к ключу маршрутизации DSH (id семейства), а записи каталога и кэша
+   * используют id уровней ACP; записываются оба ключа, чтобы данные на диске и прочитанные после
+   * перезапуска совпадали.
    */
   #rememberContextWindow(id: string, size: number): void {
     this.#contextWindows.set(id, size)
@@ -1620,34 +1709,37 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /**
-   * 观察一次 ACP 会话配置：刷新模型目录缓存与 model 选择器。
-   * `session/new`、`session/set_config_option` 与 `config_option_update` 共用。
+   * Наблюдает конфигурацию сессии ACP один раз: обновляет кэш каталога моделей и селектор модели.
+   * Общая для `session/new`, `session/set_config_option` и `config_option_update`.
    */
   observeSessionConfigOptions(configOptions: readonly SessionConfigOption[] | null | undefined): void {
     ++this.#catalogFoldGeneration
     const selector = findModelSelector(configOptions)
     this.#catalogObserved = true
-    // session/new 与 session/load 允许省略 configOptions。一次不完整观测
-    // 不能抹掉已知目录或选择器，否则后续会话会无故失去模型路由能力。
+    // session/new и session/load могут опускать configOptions. Неполное наблюдение не должно
+    // стирать известный каталог или селектор, иначе последующие сессии без причины потеряют
+    // возможность маршрутизации моделей.
     if (selector) {
       this.#modelSelector = selector
       this.#catalog = toModelCatalog(AGY_PROVIDER_ID, selector)
       this.#catalogSource = 'acp'
       this.#onMetadataChanged?.(this.exportMetadata())
     }
-    // 观测到真实目录后缓存不再参与 listModels，避免配置变更后仍读到旧磁盘目录。
+    // После наблюдения реального каталога кэш больше не участвует в listModels, чтобы после изменения конфигурации не читался старый каталог с диска.
     this.#cacheLoad = undefined
-    // 真实目录只在会话建立后才能观测到；落盘后重启不必退化成占位模型。
-    // 写入失败与并发写冲突都无所谓：缓存是优化，不是功能。
+    // Реальный каталог наблюдается только после создания сессии; после записи на диск перезапуск
+    // не обязан откатываться к модели-заглушке.
+    // Сбой записи и конфликты одновременных записей не важны: кэш — оптимизация, а не функция.
     if (selector) this.#persistCatalog()
   }
 
-  /** 把当前目录（含实测上下文容量）落盘；写失败不影响功能。 */
+  /** Записывает текущий каталог (с измеренной ёмкостью контекста) на диск; сбой записи не влияет на работу. */
   #persistCatalog(): void {
     if (!this.#saveCatalog || this.#catalog.length === 0) return
     const payload = this.#catalog.map((model) => {
-      // `usage_update` 归属的是 DSH 路由键（家族 id），而目录条目是 ACP 的档位
-      // id；按家族 id 兜底查询，否则折叠目录永远落盘不到 contextWindow。
+      // `usage_update` привязан к ключу маршрутизации DSH (id семейства), а записи каталога
+      // используют id уровней ACP; резервный поиск идёт по id семейства, иначе свёрнутый каталог
+      // никогда не сохранил бы contextWindow на диск.
       const contextWindow = this.#contextWindows.get(model.id)
         ?? this.#contextWindows.get(modelFamilyId(model.id))
       return {
@@ -1660,23 +1752,24 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     void Promise.resolve().then(() => this.#saveCatalog?.(payload)).catch(() => undefined)
   }
 
-  /** 是否已经从真实 ACP 会话观测到过配置（listModels 空目录时的诊断依据）。 */
+  /** Наблюдалась ли когда-либо конфигурация реальной сессии ACP (основание для диагностики пустого каталога в listModels). */
   get catalogObserved(): boolean {
     return this.#catalogObserved
   }
 
   /**
-   * 把 DSH 选定的模型写进 ACP 会话配置。
+   * Записывает выбранную в DSH модель в конфигурацию сессии ACP.
    *
-   * ACP v1 的 `session/set_config_option` 需要既有 sessionId，因此顺序是
-   * `session/new` → `set_config_option` → `session/prompt`（initialize 响应
-   * 不携带 configOptions，没有「new 之前设置」的通道）。
+   * `session/set_config_option` в ACP v1 требует уже существующий sessionId, поэтому порядок
+   * такой: `session/new` → `set_config_option` → `session/prompt` (ответ initialize не несёт
+   * configOptions, канала «настроить до new» нет).
    *
-   * **优先级**：设置页的官方模型 ID 映射（`modelOverrides[id].target`）→ 家族 +
-   * 思考强度路由。模型选择只出家族（`claude-opus-5-5`），思考强度菜单
-   * （low/medium/high）决定路由到哪个官方档位模型（`claude-opus-5-5-high`）；
-   * 未选强度时用该模型的默认档位，再退回官方默认（medium）。显式钉住档位 id
-   * 时尊重该 id。
+   * **Приоритет**: сопоставление официального ID модели со страницы настроек
+   * (`modelOverrides[id].target`) → маршрутизация по семейству и уровню рассуждений. В выборе
+   * моделей выводится только семейство (`claude-opus-5-5`), а меню уровня рассуждений
+   * (low/medium/high) решает, на какую официальную модель уровня маршрутизировать
+   * (`claude-opus-5-5-high`); без выбранного уровня берётся уровень модели по умолчанию, затем
+   * официальный по умолчанию (medium). Явно заданный id уровня уважается.
    */
   async #applyModelSelection(
     link: AgentLink,
@@ -1685,11 +1778,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     effort?: { toString(): string },
     signal?: AbortSignal,
   ): Promise<void> {
-    // 档位表可能尚未建立（API 直调时选择器还没列过目录）：先折叠一次再路由。
+    // Таблица уровней может быть ещё не построена (при прямом вызове API каталог ещё не перечислялся): сначала выполняется свёртка, затем маршрутизация.
     await withAbort(this.#foldCatalog(AGY_PROVIDER_ID), signal)
     throwIfAborted(signal)
     const settings = this.#modelSettingsSnapshot()
-    // 旧会话的占位路由：只按显式映射处理，没有映射就沿用官方会话默认模型。
+    // Заглушка маршрута из старой сессии: обрабатывается только по явному сопоставлению, без него остаётся модель официальной сессии по умолчанию.
     if (model === AGY_PLACEHOLDER_MODEL_ID && modelSettingFor(settings, model).target === undefined) return
     const family = modelFamilyId(model)
     const pinnedTier = tierForModelId(model)
@@ -1710,51 +1803,55 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const selector = this.#modelSelector
     if (!selector) {
       throw llmError(
-        'Antigravity ACP 会话未声明任何 model 类配置选项（select + category/name 匹配 model），无法为该 provider 选择模型',
+        'Сессия Antigravity ACP не объявила ни одного пункта конфигурации категории model (select с совпадением category/name с model); выбрать модель для этого провайдера нельзя',
         AGY_ADAPTER_ERROR.NO_MODEL_SELECTOR,
       )
     }
-    // 两种短路都只认本会话自己的证据：已确认写入过的值，或本会话建立时自己
-    // 声明的选择器当前值。连接级选择器可能来自别的会话，不能用。
+    // Оба коротких замыкания опираются только на свидетельства самой сессии: подтверждённое
+    // значение записи или текущее значение селектора, объявленного этой же сессией при создании.
+    // Селектор уровня соединения мог прийти из другой сессии и не подходит.
     if (this.#sessionModelValues.get(sessionId) === requested) return
     if (this.#sessionModelDeclared.has(sessionId) && selector.currentValue === requested) return
-    // 自诊断：把路由结果落进宿主日志（模型选择出问题时，这是唯一能看到「DSH
-    // 给的 id → 我们发出去的 configId/value」的地方）。
+    // Самодиагностика: результат маршрутизации пишется в журнал хоста (при проблемах с выбором
+    // модели это единственное место, где видно «id от DSH → отправленные нами configId/value»).
     this.#log?.info(
-      `antigravity-acp: 模型路由 dsh=${model} → configId=${selector.configId} value=${requested}` +
-        `（family=${family}${effortTier ? ` effort=${effortTier}` : ''}${pinnedTier ? ' 档位已钉住' : ''}` +
-        `${modelSettingFor(settings, model).target === undefined ? '' : ' 已按映射改写'}）`,
+      `antigravity-acp: маршрут модели dsh=${model} → configId=${selector.configId} value=${requested}` +
+        ` (family=${family}${effortTier ? ` effort=${effortTier}` : ''}${pinnedTier ? ' уровень закреплён' : ''}` +
+        `${modelSettingFor(settings, model).target === undefined ? '' : ' переписано по сопоставлению'})`,
     )
-    // 目录成员资格按 dsh-llm 语义是建议性的：未登记的 id 仍然照发，由 ACP
-    // agent 自己判定是否接受，而不是在这里静默改写成别的模型。
+    // Принадлежность каталогу по семантике dsh-llm рекомендательна: незарегистрированный id всё
+    // равно отправляется, и принимает ли его agent ACP, решает он сам, а не молчаливая подмена на
+    // другую модель здесь.
     let response: { configOptions?: readonly SessionConfigOption[] }
     try {
       response = await link.setConfigOption({ sessionId, configId: selector.configId, value: requested }, { signal })
     } catch (error) {
       this.#log?.warn(
-        `antigravity-acp: session/set_config_option 失败（configId=${selector.configId} value=${requested}）`,
+        `antigravity-acp: session/set_config_option не удался (configId=${selector.configId} value=${requested})`,
         error,
       )
       throw error
     }
-    // RPC 成功即接受选模；服务端可归一化模型 ID，不再额外要求回显逐字一致。
-    // 缺少模型配置时保留现有目录，后续 config_option_update 仍可更新它。
+    // Успех RPC означает, что выбор модели принят; сервер может нормализовать ID модели, поэтому
+    // дословного совпадения в ответе не требуется.
+    // При отсутствии конфигурации модели текущий каталог сохраняется, и последующий
+    // config_option_update всё ещё может его обновить.
     this.#rememberSessionModelValue(sessionId, requested)
     if (findModelSelector(response.configOptions)) this.observeSessionConfigOptions(response.configOptions)
   }
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw llmError('Antigravity ACP 请求已取消', AGY_TURN_ERROR.ABORTED)
+  if (signal?.aborted) throw llmError('Запрос Antigravity ACP отменён', AGY_TURN_ERROR.ABORTED)
 }
 
-/** 不丢失原 promise 的拒绝处理；取消只停止等待，资源所有者负责清理。 */
+/** Обработка отказа без потери исходного promise; отмена только прекращает ожидание, очисткой занимается владелец ресурсов. */
 function withAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return pending
   return new Promise<T>((resolve, reject) => {
     const onAbort = (): void => {
       signal.removeEventListener('abort', onAbort)
-      reject(llmError('Antigravity ACP 请求已取消', AGY_TURN_ERROR.ABORTED))
+      reject(llmError('Запрос Antigravity ACP отменён', AGY_TURN_ERROR.ABORTED))
     }
     signal.addEventListener('abort', onAbort, { once: true })
     pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
@@ -1762,7 +1859,7 @@ function withAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
   })
 }
 
-/** 把回合的 chunk 队列逐个交给调用方；undefined 表示本轮已取尽。 */
+/** Выдаёт очередь chunk хода вызывающему коду по одному; undefined означает, что ход исчерпан. */
 async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {
   for (;;) {
     const chunk = await turn.nextChunk()
@@ -1772,8 +1869,9 @@ async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {
 }
 
 /**
- * 按用途收紧等待上限：标题生成与压缩都是一次性请求，挂住会占住 worker 并拖慢
- * 聊天；给它们各自更短的上限，而不是沿用聊天的 30 分钟。
+ * Ужесточает предел ожидания по назначению: генерация заголовка и компактификация — разовые
+ * запросы, и их зависание занимает воркер и замедляет чат; для них заданы более короткие пределы
+ * вместо 30 минут чата.
  */
 function purposeTimeoutMs(purpose: string | undefined, fallback: number): number {
   if (purpose === 'session-title') return Math.min(fallback, 90_000)
@@ -1781,19 +1879,21 @@ function purposeTimeoutMs(purpose: string | undefined, fallback: number): number
   return fallback
 }
 
-/** 把 DSH 传来的思考强度归一到官方档位；无法识别时返回 undefined（走默认档位）。 */
+/** Приводит уровень рассуждений от DSH к официальному уровню; при нераспознавании возвращает undefined (используется уровень по умолчанию). */
 function normalizeEffort(effort?: { toString(): string }): AgyReasoningEffort | undefined {
   const raw = effort === undefined ? undefined : effort.toString().toLowerCase()
   return AGY_REASONING_EFFORTS.find((candidate) => candidate === raw)
 }
 
 /**
- * 不支持项检查。temperature / stop 没有 ACP 对应通道，记录警告并忽略。
+ * Проверка неподдерживаемых параметров. У temperature / stop нет соответствующего канала ACP,
+ * поэтому выводится предупреждение и значение игнорируется.
  *
- * `reasoningEffort` **不是**不支持项：它现在是家族 → 档位模型的路由键
- * （2026-10-16 用户指示「菜单选择思考强度自动路由到对应模型」），见
- * `#applyModelSelection`。`maxTokens` 同样静默忽略（宿主会话标题等流程固定
- * 携带它，硬拒绝会让这些功能永久失败）。
+ * `reasoningEffort` **не** относится к неподдерживаемым: теперь это ключ маршрутизации
+ * «семейство → модель уровня» (указание пользователя от 2026-10-16 «выбор уровня рассуждений в
+ * меню автоматически маршрутизирует на соответствующую модель»), см. `#applyModelSelection`.
+ * `maxTokens` тоже молча игнорируется (такие потоки хоста, как заголовок сессии, передают его
+ * постоянно, и жёсткий отказ навсегда сломал бы эти функции).
  */
 function unsupportedOptions(options: AdapterRequestOptions): string[] {
   const unsupported: string[] = []
@@ -1802,7 +1902,7 @@ function unsupportedOptions(options: AdapterRequestOptions): string[] {
   return unsupported
 }
 
-/** 取 messages 尾部连续的 tool 结果消息（按原顺序）。 */
+/** Берёт идущие подряд в конце messages сообщения с результатами инструментов (в исходном порядке). */
 function trailingToolResults(messages: readonly RequestMessage[]): RequestMessage[] {
   const tail: RequestMessage[] = []
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -1814,12 +1914,14 @@ function trailingToolResults(messages: readonly RequestMessage[]): RequestMessag
 }
 
 /**
- * 续轮匹配：尾部 tool 结果与**仍在等待回喂**的 park 调用按 id 一一对应。
- * 并行工具的完成顺序可以与发起顺序不同。
+ * Сопоставление продолжения: результаты инструментов в хвосте по одному соответствуют park-вызовам,
+ * которые **всё ещё ждут обратной передачи**, по id.
+ * Порядок завершения параллельных инструментов может отличаться от порядка запуска.
  *
- * 只统计尚未回喂的 park：同一个 ACP prompt 内可以有多批工具调用，早先批次
- * 交付后仍留在 `parkedCalls` 里作为回合账本；若把它们一并计入长度比较，
- * 第二批之后的续轮永远匹配不上，会被迫放弃回合、重建会话。
+ * Учитываются только park без обратной передачи: в одном prompt ACP может быть несколько порций
+ * вызовов инструментов, и прежние порции после передачи остаются в `parkedCalls` как реестр хода;
+ * если включать их в сравнение длин, продолжение после второй порции никогда не совпадёт и
+ * придётся отказываться от хода и пересоздавать сессию.
  */
 function matchesParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[], bridge: McpToolBridge): boolean {
   if (tail.length === 0) return false

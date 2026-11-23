@@ -1,13 +1,13 @@
 /**
- * ensureAcpRuntime 生命周期回归测试（原创）。
+ * Регрессионные тесты жизненного цикла ensureAcpRuntime (оригинальные).
  *
- * S2：initialize / authenticate 失败（异常或超时）后，active 上不得残留半残的
- * link/handle——否则下一次调用会因 `if (active.link) return active.link` 复用
- * 死链、永久不可重试；且 authenticate 必须走独立的更长超时，不被普通请求超时
- * （约 30s 量级）掐断。
+ * S2: после сбоя initialize / authenticate (исключение или тайм-аут) в active не должно оставаться недоделанных
+ * link/handle — иначе следующий вызов из-за `if (active.link) return active.link` переиспользует
+ * мёртвое соединение и навсегда потеряет возможность повтора; кроме того, authenticate должен использовать отдельный более длинный тайм-аут и не обрезаться тайм-аутом обычных запросов
+ * (порядка 30s).
  *
- * 子进程一律由注入的假 ctx.subprocess 提供（tests/helpers/fake-subprocess.ts），
- * 不启动真实官方二进制、不触碰 child_process。
+ * Дочерние процессы всегда предоставляет внедрённый фальшивый ctx.subprocess (tests/helpers/fake-subprocess.ts),
+ * реальный официальный бинарник не запускается, child_process не затрагивается.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -26,7 +26,7 @@ import { AcpLifecycle } from '../src/runtime/lifecycle.js'
 import { createFakeSubprocessRuntime } from './helpers/fake-subprocess.js'
 import type { FakeAgentProcess } from './helpers/fake-subprocess.js'
 
-/** 基础配置：binaryPath 指向一个真实存在的临时文件，避免任何下载路径。 */
+/** Базовая конфигурация: binaryPath указывает на реально существующий временный файл, чтобы исключить любой путь загрузки. */
 function baseConfig(binaryPath: string): AntigravityHostConfig {
   return { binaryPath, autoDownload: false, acpVersion: '1.4.0' }
 }
@@ -49,10 +49,10 @@ afterEach(async () => {
 })
 
 /**
- * 启动路径上的假依赖。
+ * Фальшивые зависимости на пути запуска.
  *
- * `ready: false` 保留旧行为（仍会走 authenticate），因此既有的「认证等待」用例语义不变；
- * `probeLowIntegrity` 固定 false，避免假 subprocess 收到一条它不认识的 icacls 进程。
+ * `ready: false` сохраняет прежнее поведение (authenticate всё равно выполняется), поэтому семантика существующих случаев «ожидание аутентификации» не меняется;
+ * `probeLowIntegrity` зафиксирован в false, чтобы фальшивый subprocess не получал незнакомый ему процесс icacls.
  */
 const TEST_DEPS: AcpRuntimeDeps = {
   ensureCredentials: async () => ({
@@ -62,12 +62,12 @@ const TEST_DEPS: AcpRuntimeDeps = {
     tokenPath: '',
     settingsPath: '',
     settingsWritten: false,
-    note: '测试替身：无可用登录态',
+    note: 'Тестовый двойник: нет доступного состояния входа',
   }),
   probeLowIntegrity: async () => false,
 }
 
-/** 注入测试依赖的启动入口（调用点保持与生产一致的签名）。 */
+/** Внедряемая точка входа запуска для тестов (сигнатура в месте вызова совпадает с производственной). */
 function ensureAcpRuntime(
   ctx: Context,
   config: AntigravityHostConfig,
@@ -77,7 +77,7 @@ function ensureAcpRuntime(
   return startAcpRuntimeRaw(ctx, config, handlers, active, TEST_DEPS)
 }
 
-/** 组装「假 ctx.subprocess + 每个 spawn 对应一个假 agent」的运行时。 */
+/** Собирает рантайм «фальшивый ctx.subprocess + один фальшивый agent на каждый spawn». */
 async function createRuntimeHarness(
   configure: (agent: FakeAcpAgent, spawnIndex: number, process: FakeAgentProcess) => void,
 ): Promise<RuntimeHarness> {
@@ -106,24 +106,24 @@ async function createRuntimeHarness(
   return harness
 }
 
-/** 轮询等待条件成立。启动链路含真实 fs 操作，微任务轮数不足以推进。 */
+/** Ожидание условия опросом. Цепочка запуска включает реальные операции fs, и одних микрозадач недостаточно для продвижения. */
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!predicate()) {
-    if (Date.now() > deadline) throw new Error('等待条件超时')
+    if (Date.now() > deadline) throw new Error('Тайм-аут условия ожидания')
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
 }
 
-/** 正常应答的假官方 agent（initialize + authenticate + session/new）。 */
+/** Фальшивый официальный agent с нормальными ответами (initialize + authenticate + session/new). */
 function acceptHandshake(agent: FakeAcpAgent): void {
   agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
   agent.on('authenticate', () => ({}))
   agent.on('session/new', () => ({ sessionId: 'acp-session-1', configOptions: [] }))
 }
 
-describe('设置 GUI 独立 ACP 连接', () => {
-  it('预热缺少登录态时不弹浏览器、不启动进程，状态可供重试', async () => {
+describe('Отдельное ACP-подключение страницы настроек', () => {
+  it('Без состояния входа прогрев не открывает браузер и не запускает процесс; состояние можно повторить', async () => {
     const harness = await createRuntimeHarness(acceptHandshake)
     harness.active.lifecycle = new AcpLifecycle()
     await expect(startAcpRuntimeRaw(harness.ctx, harness.config, handlers, harness.active, {
@@ -133,7 +133,7 @@ describe('设置 GUI 独立 ACP 连接', () => {
     expect(harness.active.lifecycle.read()).toMatchObject({ phase: 'error', processRunning: false, starts: 1 })
   })
 
-  it('已登录预热保留进程，后续复用不重新握手，退出后清除存活状态', async () => {
+  it('Прогрев при выполненном входе сохраняет процесс, дальнейшее переиспользование не повторяет рукопожатие, после выхода признак жизни сбрасывается', async () => {
     const harness = await createRuntimeHarness(acceptHandshake)
     harness.active.lifecycle = new AcpLifecycle()
     const deps = { ...TEST_DEPS, allowInteractiveAuth: false, ensureCredentials: async () => ({
@@ -149,7 +149,7 @@ describe('设置 GUI 独立 ACP 连接', () => {
     await waitFor(() => !harness.active.lifecycle!.read().processRunning)
     expect(harness.active.lifecycle.read().phase).toBe('stopped')
   })
-  it('只认证和建立空工具会话，不发 prompt，并回收独立进程', async () => {
+  it('Только аутентификация и пустая сессия инструментов, без prompt, с последующим освобождением отдельного процесса', async () => {
     const harness = await createRuntimeHarness(acceptHandshake)
     const session = await connectAcpAccount(harness.ctx, harness.config, new AbortController().signal, TEST_DEPS)
     expect(session.sessionId).toBe('acp-session-1')
@@ -161,7 +161,7 @@ describe('设置 GUI 独立 ACP 连接', () => {
     expect(harness.spawns[0]?.terminated()).toBe(true)
   })
 
-  it('取消 GUI 登录不会遗留挂起的官方认证进程', async () => {
+  it('Отмена входа в GUI не оставляет зависший официальный процесс аутентификации', async () => {
     const harness = await createRuntimeHarness((agent) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
     })
@@ -174,8 +174,8 @@ describe('设置 GUI 独立 ACP 连接', () => {
   })
 })
 
-describe('启动取消回归', () => {
-  it('认证挂起时取消启动会终止进程，随后可重新启动', async () => {
+describe('Регрессия отмены запуска', () => {
+  it('Отмена запуска при зависшей аутентификации завершает процесс, после чего запуск возможен снова', async () => {
     const harness = await createRuntimeHarness((agent, index) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
       if (index > 0) agent.on('authenticate', () => ({}))
@@ -195,7 +195,7 @@ describe('启动取消回归', () => {
     expect(harness.spawns).toHaveLength(2)
   })
 
-  it('凭据准备期间取消后不得继续 spawn', async () => {
+  it('После отмены на этапе подготовки учётных данных spawn не продолжается', async () => {
     const harness = await createRuntimeHarness(acceptHandshake)
     let release!: () => void
     let entered = false
@@ -218,8 +218,8 @@ describe('启动取消回归', () => {
   })
 })
 
-describe('ensureAcpRuntime 失败清理（S2）', () => {
-  it('spawn 后缺少管道导致 stream 构造失败时也必须终止进程并释放目录', async () => {
+describe('Очистка после сбоя ensureAcpRuntime (S2)', () => {
+  it('Если после spawn отсутствуют каналы и поток не создаётся, процесс всё равно завершается и каталог освобождается', async () => {
     const harness = await createRuntimeHarness((_agent, _index, process) => {
       Object.defineProperty(process.handle, 'stdout', { value: undefined })
     })
@@ -230,7 +230,7 @@ describe('ensureAcpRuntime 失败清理（S2）', () => {
     expect(harness.active.directory).toBeUndefined()
   })
 
-  it('回收当前连接会终止受管进程且不卸载插件，下一次调用创建新进程', async () => {
+  it('Пересоздание текущего соединения завершает управляемый процесс без выгрузки плагина; следующий вызов создаёт новый процесс', async () => {
     const harness = await createRuntimeHarness((agent) => acceptHandshake(agent))
     const first = await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     await recycleAcpRuntime(harness.active, first)
@@ -241,17 +241,17 @@ describe('ensureAcpRuntime 失败清理（S2）', () => {
     const second = await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     expect(second).not.toBe(first)
     expect(harness.spawns).toHaveLength(2)
-    // 旧回合迟到的清理不能摘掉或终止新连接。
+    // Запоздалая очистка старого хода не должна снимать или завершать новое соединение.
     await recycleAcpRuntime(harness.active, first)
     expect(harness.active.link).toBe(second)
     expect(harness.spawns[1]?.terminated()).toBe(false)
   })
 
-  it('initialize 失败后 active 无残留 link/handle，旧进程被终止，第二次调用全新重试', async () => {
+  it('После сбоя initialize в active нет остаточных link/handle, старый процесс завершён, второй вызов пробует заново с нуля', async () => {
     const harness = await createRuntimeHarness((agent, index) => {
       if (index === 0) {
-        // 第一条进程握手失败（以 JSON-RPC error 应答，等价于子进程报错）。
-        agent.on('initialize', () => Promise.reject(new Error('握手失败')))
+        // У первого процесса рукопожатие падает (ответ JSON-RPC error, эквивалент ошибки дочернего процесса).
+        agent.on('initialize', () => Promise.reject(new Error('Сбой рукопожатия')))
         return
       }
       acceptHandshake(agent)
@@ -260,41 +260,41 @@ describe('ensureAcpRuntime 失败清理（S2）', () => {
     await expect(ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active))
       .rejects.toMatchObject({
         code: AGY_LINK_ERROR.AGENT_REFUSED,
-        message: expect.stringContaining('握手失败'),
+        message: expect.stringContaining('Сбой рукопожатия'),
       })
 
-    // 关键不变量：不留半残状态，否则下一次调用会复用死链。
+    // Ключевой инвариант: не остаётся полусостояния, иначе следующий вызов переиспользует мёртвое соединение.
     expect(harness.active.link).toBeUndefined()
     expect(harness.active.handle).toBeUndefined()
     expect(harness.spawns).toHaveLength(1)
     expect(harness.spawns[0]?.terminated()).toBe(true)
 
-    // 第二次调用用**新的** spawn 重新握手并成功。
+    // Второй вызов заново делает рукопожатие через **новый** spawn и завершается успешно.
     const link = await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     expect(harness.spawns).toHaveLength(2)
     expect(harness.spawns[1]?.terminated()).toBe(false)
     expect(harness.active.link).toBe(link)
     expect(harness.active.handle).toBe(harness.spawns[1]?.handle as never)
     expect(link.initialized).toBe(true)
-    // 每个进程各收过一次 initialize；第二次没有复用第一条死链。
+    // Каждый процесс получил initialize по одному разу; во второй раз первое мёртвое соединение не переиспользовалось.
     expect(harness.agents[0]?.requestsFor('initialize')).toHaveLength(1)
     expect(harness.agents[1]?.requestsFor('initialize')).toHaveLength(1)
     expect(harness.agents[1]?.requestsFor('authenticate')).toHaveLength(1)
-    // 复用路径：已有活跃链接时不再 spawn。
+    // Путь переиспользования: при наличии активного соединения spawn не выполняется.
     expect(await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)).toBe(link)
     expect(harness.spawns).toHaveLength(2)
   })
 
-  it('authenticate 失败后同样清空 active，且可再次全新重试', async () => {
+  it('После сбоя authenticate active так же очищается, и повтор с нуля возможен', async () => {
     const harness = await createRuntimeHarness((agent, index) => {
       acceptHandshake(agent)
-      if (index === 0) agent.on('authenticate', () => Promise.reject(new Error('认证失败')))
+      if (index === 0) agent.on('authenticate', () => Promise.reject(new Error('Сбой аутентификации')))
     })
 
     await expect(ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active))
       .rejects.toMatchObject({
         code: AGY_LINK_ERROR.AGENT_REFUSED,
-        message: expect.stringContaining('认证失败'),
+        message: expect.stringContaining('Сбой аутентификации'),
       })
     expect(harness.active.link).toBeUndefined()
     expect(harness.active.handle).toBeUndefined()
@@ -306,19 +306,19 @@ describe('ensureAcpRuntime 失败清理（S2）', () => {
     expect(harness.active.link).toBe(link)
   })
 
-  it('authenticate 超时用独立的 authTimeoutMs，不被普通请求短超时掐断', async () => {
+  it('Тайм-аут authenticate задаётся отдельным authTimeoutMs и не обрезается коротким тайм-аутом обычных запросов', async () => {
     const harness = await createRuntimeHarness((agent) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
-      // authenticate 故意装聋：只有 authTimeoutMs 会到点。
+      // authenticate намеренно не отвечает: сработает только authTimeoutMs.
     })
     const config: AntigravityHostConfig = { ...harness.config, requestTimeoutMs: 20, authTimeoutMs: 400 }
 
     const started = Date.now()
     await expect(ensureAcpRuntime(harness.ctx, config, handlers, harness.active)).rejects.toMatchObject({
       code: AGY_LINK_ERROR.AUTH_TIMEOUT,
-      message: expect.stringContaining('400ms'),
+      message: expect.stringContaining('400 мс'),
     })
-    // 超过普通请求超时（20ms）仍在等认证，说明用的确实是 authTimeoutMs。
+    // Ожидание аутентификации длится дольше тайм-аута обычного запроса (20ms), значит действительно используется authTimeoutMs.
     expect(Date.now() - started).toBeGreaterThanOrEqual(350)
     expect(harness.active.link).toBeUndefined()
     expect(harness.active.handle).toBeUndefined()
@@ -326,8 +326,8 @@ describe('ensureAcpRuntime 失败清理（S2）', () => {
   })
 })
 
-describe('ensureAcpRuntime 成功后子进程意外退出（R1）', () => {
-  it('子进程 done 后清空 active，下一次调用会全新 spawn 而不是复用死链', async () => {
+describe('Неожиданный выход дочернего процесса после успешного ensureAcpRuntime (R1)', () => {
+  it('После done дочернего процесса active очищается: следующий вызов делает новый spawn, а не переиспользует мёртвое соединение', async () => {
     const harness = await createRuntimeHarness((agent) => acceptHandshake(agent))
     const first = await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     expect(harness.spawns).toHaveLength(1)
@@ -347,8 +347,8 @@ describe('ensureAcpRuntime 成功后子进程意外退出（R1）', () => {
   })
 })
 
-describe('ensureAcpRuntime 并发 single-flight', () => {
-  it('死链回收也属于 single-flight，并发恢复只产生一条新进程', async () => {
+describe('Параллельный single-flight ensureAcpRuntime', () => {
+  it('Пересоздание мёртвого соединения тоже входит в single-flight: параллельное восстановление даёт только один новый процесс', async () => {
     const harness = await createRuntimeHarness(acceptHandshake)
     const first = await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     let releaseExit!: () => void
@@ -365,7 +365,7 @@ describe('ensureAcpRuntime 并发 single-flight', () => {
     expect(harness.active.handle).toBe(harness.spawns[1]!.handle)
   })
 
-  it('并发调用只 spawn 一条进程、只握手一次，且不留下被孤儿掉的 handle', async () => {
+  it('Параллельные вызовы дают один процесс и одно рукопожатие без осиротевших handle', async () => {
     const harness = await createRuntimeHarness((agent) => acceptHandshake(agent))
 
     const [first, second, third] = await Promise.all([
@@ -374,26 +374,26 @@ describe('ensureAcpRuntime 并发 single-flight', () => {
       ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active),
     ])
 
-    // 只有一个子进程：并发不会再造出孤儿 handle（dispose 只能杀 active.handle）。
+    // Процесс только один: параллельные вызовы не создают осиротевший handle (dispose может завершить только active.handle).
     expect(harness.spawns).toHaveLength(1)
     expect(harness.spawns[0]?.terminated()).toBe(false)
-    // 三方拿到同一条链接；握手只发生一次，不会重复弹 OAuth。
+    // Все три стороны получают одно соединение; рукопожатие происходит один раз, OAuth повторно не открывается.
     expect(first).toBe(second)
     expect(second).toBe(third)
     expect(harness.agents[0]?.requestsFor('initialize')).toHaveLength(1)
     expect(harness.agents[0]?.requestsFor('authenticate')).toHaveLength(1)
-    // 启动完成后 inflight 已清空（成功路径由 active.link 承担复用）。
+    // После завершения запуска inflight очищен (на успешном пути переиспользование берёт на себя active.link).
     expect(harness.active.inflight).toBeUndefined()
   })
 
-  it('认证窗口内后到的调用汇聚到同一次启动，拿到的是已认证链接而不是中间态', async () => {
+  it('Запросы, пришедшие позже в окне аутентификации, присоединяются к тому же запуску и получают уже аутентифицированное соединение, а не промежуточное состояние', async () => {
     let releaseAuth!: () => void
     const gate = new Promise<void>((resolve) => {
       releaseAuth = resolve
     })
     const harness = await createRuntimeHarness((agent) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
-      // authenticate 挂起，模拟「官方正在等人工在浏览器点授权」。
+      // authenticate зависает, имитируя «официальная сторона ждёт, пока человек подтвердит авторизацию в браузере».
       agent.on('authenticate', async () => {
         await gate
         return {}
@@ -401,12 +401,12 @@ describe('ensureAcpRuntime 并发 single-flight', () => {
     })
 
     const first = ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
-    // 等到 authenticate 真的发出（即 initialize 已完成、认证在等待人工授权）。
+    // Ждём фактической отправки authenticate (initialize завершён, аутентификация ждёт ручного подтверждения).
     await waitFor(() => (harness.agents[0]?.requestsFor('authenticate').length ?? 0) === 1)
-    // 关键不变量：认证未完成前 active.link 不得可复用。
+    // Ключевой инвариант: до завершения аутентификации active.link не может быть переиспользован.
     expect(harness.active.link).toBeUndefined()
 
-    // 认证窗口内到达的调用不会绕过 inflight 拿到未认证的链接。
+    // Вызовы, пришедшие в окне аутентификации, не обходят inflight и не получают неаутентифицированное соединение.
     const late = ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     expect(harness.spawns).toHaveLength(1)
     expect(harness.agents[0]?.requestsFor('authenticate')).toHaveLength(1)
@@ -418,9 +418,9 @@ describe('ensureAcpRuntime 并发 single-flight', () => {
     expect(harness.active.link).toBe(resolvedFirst)
   })
 
-  it('并发失败时 inflight 被清空，下一次调用能全新重试', async () => {    const harness = await createRuntimeHarness((agent, index) => {
+  it('При параллельном сбое inflight очищается, следующий вызов повторяет с нуля', async () => {    const harness = await createRuntimeHarness((agent, index) => {
       if (index === 0) {
-        agent.on('initialize', () => Promise.reject(new Error('握手失败')))
+        agent.on('initialize', () => Promise.reject(new Error('Сбой рукопожатия')))
         return
       }
       acceptHandshake(agent)
@@ -433,7 +433,7 @@ describe('ensureAcpRuntime 并发 single-flight', () => {
     expect(results.every((entry) => entry.status === 'rejected')).toBe(true)
     expect(harness.spawns).toHaveLength(1)
     expect(harness.spawns[0]?.terminated()).toBe(true)
-    // 失败不得把 rejected promise 缓存成永久不可重试的状态。
+    // Сбой не должен превращать rejected promise в вечно неповторяемое состояние.
     expect(harness.active.inflight).toBeUndefined()
     expect(harness.active.link).toBeUndefined()
 
@@ -443,12 +443,12 @@ describe('ensureAcpRuntime 并发 single-flight', () => {
   })
 })
 
-describe('dispose 与在途启动交错', () => {
-  it('二进制解析/下载窗口内卸载：直接取消启动，不产生子进程', async () => {
+describe('Пересечение dispose с запуском в процессе', () => {
+  it('Выгрузка во время разбора/загрузки бинарника: запуск сразу отменяется, дочерний процесс не создаётся', async () => {
     const harness = await createRuntimeHarness((agent) => acceptHandshake(agent))
 
     const inflight = ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
-    // 不等解析/握手完成就卸载：这正是会孤儿进程的时序。
+    // Выгрузка без ожидания разбора/рукопожатия: именно эта последовательность порождает осиротевшие процессы.
     await disposeAcpRuntime(harness.active)
 
     await expect(inflight).rejects.toMatchObject({ code: AGY_LINK_ERROR.LINK_CLOSED })
@@ -458,10 +458,10 @@ describe('dispose 与在途启动交错', () => {
       .rejects.toMatchObject({ code: AGY_LINK_ERROR.LINK_CLOSED })
   })
 
-  it('已 spawn、认证挂起时卸载：立即终止进程，不等人工点完登录', async () => {
+  it('Выгрузка при выполненном spawn и зависшей аутентификации: процесс завершается сразу, без ожидания завершения входа', async () => {
     const harness = await createRuntimeHarness((agent) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
-      // authenticate 永不应答：模拟用户还没在浏览器点授权。
+      // authenticate не отвечает никогда: пользователь ещё не подтвердил авторизацию в браузере.
     })
 
     const inflight = ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
@@ -471,14 +471,14 @@ describe('dispose 与在途启动交错', () => {
 
     const started = Date.now()
     await disposeAcpRuntime(harness.active)
-    // 关键：卸载不等 authTimeoutMs（默认 5 分钟），而是直接切断链路。
+    // Важно: выгрузка не ждёт authTimeoutMs (по умолчанию 5 минут), а сразу обрывает соединение.
     expect(Date.now() - started).toBeLessThan(2_000)
     expect(harness.spawns).toHaveLength(1)
     expect(harness.spawns[0]?.terminated()).toBe(true)
     await expect(inflight).rejects.toMatchObject({ code: AGY_LINK_ERROR.LINK_CLOSED })
   })
 
-  it('dispose 后不再接受新的启动请求', async () => {
+  it('После dispose новые запросы на запуск не принимаются', async () => {
     const harness = await createRuntimeHarness((agent) => acceptHandshake(agent))
     await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     await disposeAcpRuntime(harness.active)
@@ -490,17 +490,17 @@ describe('dispose 与在途启动交错', () => {
   })
 })
 
-describe('启动失败的诊断文本脱敏', () => {
+describe('Обезличивание диагностического текста при сбое запуска', () => {
   const OAUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=SECRETSTATE'
     + '&code_challenge=SECRETCHALLENGE&code_challenge_method=S256&scope=email'
   const LOGIN_LINE = 'I1015 credential_manager.py:561] Credentials missing or invalid. Launching browser login flow...'
 
-  it('握手失败时错误消息不含 state / code_challenge 原值', async () => {
+  it('При сбое рукопожатия сообщение об ошибке не содержит исходных state / code_challenge', async () => {
     const harness = await createRuntimeHarness((agent, index, process) => {
       if (index === 0) {
         agent.on('initialize', () => {
           process.writeStderr(`Open the following link to authenticate the ACP server: ${OAUTH_URL}\n`)
-          return Promise.reject(new Error('握手失败'))
+          return Promise.reject(new Error('Сбой рукопожатия'))
         })
         return
       }
@@ -511,18 +511,18 @@ describe('启动失败的诊断文本脱敏', () => {
       .then(() => undefined, (error: unknown) => error)
 
     const message = failure instanceof Error ? failure.message : String(failure)
-    expect(message).toContain('握手失败')
+    expect(message).toContain('Сбой рукопожатия')
     expect(message).not.toContain('SECRETSTATE')
     expect(message).not.toContain('SECRETCHALLENGE')
-    // 非凭据上下文仍然保留，诊断信息不至于被清空。
+    // Контекст, не связанный с учётными данными, сохраняется, и диагностика не обнуляется.
     expect(message).toContain('client_id=abc')
   })
 
-  it('登录等待超时改用可行动提示，不回显授权 URL', async () => {
+  it('При тайм-ауте ожидания входа выдаётся действенная подсказка без показа URL авторизации', async () => {
     const harness = await createRuntimeHarness((agent, _index, process) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
       process.writeStderr(`${LOGIN_LINE}\nOpen the following link: ${OAUTH_URL}\n`)
-      // authenticate 不应答 → 走 authTimeoutMs。
+      // authenticate не отвечает → срабатывает authTimeoutMs.
     })
     const config: AntigravityHostConfig = { ...harness.config, requestTimeoutMs: 20, authTimeoutMs: 300 }
 
@@ -530,18 +530,18 @@ describe('启动失败的诊断文本脱敏', () => {
       .then(() => undefined, (error: unknown) => error)
 
     const message = failure instanceof Error ? failure.message : String(failure)
-    expect(message).toContain('请在浏览器里完成授权')
+    expect(message).toContain('Завершите авторизацию в браузере')
     expect(message).not.toContain('SECRETSTATE')
     expect(message).not.toContain('SECRETCHALLENGE')
     expect(message).not.toContain('accounts.google.com')
   })
 
-  it('stderr 里的代理 userinfo 密码不回显到错误消息', async () => {
+  it('Пароль userinfo прокси из stderr не попадает в сообщение об ошибке', async () => {
     const harness = await createRuntimeHarness((agent, index, process) => {
       if (index === 0) {
         agent.on('initialize', () => {
           process.writeStderr('proxy dial failed via http://alice:hunter2@127.0.0.1:7890\n')
-          return Promise.reject(new Error('握手失败'))
+          return Promise.reject(new Error('Сбой рукопожатия'))
         })
         return
       }
@@ -553,14 +553,14 @@ describe('启动失败的诊断文本脱敏', () => {
       .then(() => undefined, (error: unknown) => error)
 
     const message = failure instanceof Error ? failure.message : String(failure)
-    expect(message).toContain('握手失败')
+    expect(message).toContain('Сбой рукопожатия')
     expect(message).toContain('proxy dial failed')
     expect(message).not.toContain('hunter2')
   })
 })
 
-describe('启动路径的新增前置检查', () => {
-  it('运行目录也必须通过完整性检查，Low 目录不得启动官方进程', async () => {
+describe('Новые предварительные проверки на пути запуска', () => {
+  it('Рабочий каталог тоже проходит проверку целостности: из каталога Low официальный процесс не запускается', async () => {
     const harness = await createRuntimeHarness(acceptHandshake)
     let runtimePath: string | undefined
     await expect(startAcpRuntimeRaw(harness.ctx, harness.config, handlers, harness.active, {
@@ -576,7 +576,7 @@ describe('启动路径的新增前置检查', () => {
     expect(harness.active.directory).toBeUndefined()
   })
 
-  it('检查运行目录期间取消：回收尚未使用的目录且不再 spawn', async () => {
+  it('Отмена во время проверки рабочего каталога: неиспользованный каталог освобождается, spawn не выполняется', async () => {
     const harness = await createRuntimeHarness(acceptHandshake)
     const controller = new AbortController()
     let runtimePath: string | undefined
@@ -599,12 +599,12 @@ describe('启动路径的新增前置检查', () => {
     expect(harness.active.directory).toBeUndefined()
   })
 
-  it('握手失败但尚不能证明受管进程退出时，保留目录和句柄并阻止新启动', async () => {
+  it('При сбое рукопожатия без доказательства выхода управляемого процесса каталог и handle сохраняются, новые запуски блокируются', async () => {
     let canConfirmExit = false
     const harness = await createRuntimeHarness((agent, index, process) => {
       if (index === 0) {
         process.handle.waitForExit = async () => canConfirmExit
-        agent.on('initialize', () => Promise.reject(new Error('握手失败')))
+        agent.on('initialize', () => Promise.reject(new Error('Сбой рукопожатия')))
       } else acceptHandshake(agent)
     })
     try {
@@ -625,10 +625,10 @@ describe('启动路径的新增前置检查', () => {
     }
   })
 
-  it('登录态已就绪时跳过 authenticate（无交互浏览器时会白等 5 分钟）', async () => {
+  it('При готовом состоянии входа authenticate пропускается (иначе без интерактивного браузера пришлось бы ждать 5 минут впустую)', async () => {
     const harness = await createRuntimeHarness((agent) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
-      // 刻意注册 authenticate 处理器：若被调用就会留下记录。
+      // Обработчик authenticate регистрируется намеренно: если его вызовут, останется запись.
       agent.on('authenticate', () => ({}))
     })
     try {
@@ -651,7 +651,7 @@ describe('启动路径的新增前置检查', () => {
     }
   })
 
-  it('二进制落在低完整性目录时立刻报错，不 spawn（否则表现为无解释的挂死）', async () => {
+  it('Бинарник в каталоге низкой целостности сразу даёт ошибку без spawn (иначе это выглядит как зависание без объяснения)', async () => {
     const harness = await createRuntimeHarness(() => undefined)
     try {
       await expect(
@@ -673,9 +673,9 @@ describe('启动路径的新增前置检查', () => {
     }
   })
 
-  it('已关闭的死链不会被复用：下次调用终止旧进程并全新启动', async () => {
-    // 协议违规 / 流读取失败会让 AgentLink 自行关闭，但子进程仍活着、handle.done 不触发，
-    // 以前 `if (active.link) return active.link` 会把这条死链永久交给调用方。
+  it('Закрытое мёртвое соединение не переиспользуется: следующий вызов завершает старый процесс и запускает новый', async () => {
+    // Нарушение протокола или сбой чтения потока закрывают AgentLink, но дочерний процесс жив, а handle.done не срабатывает,
+    // раньше `if (active.link) return active.link` навсегда отдавал это мёртвое соединение вызывающей стороне.
     const harness = await createRuntimeHarness((agent) => acceptHandshake(agent))
     const first = await ensureAcpRuntime(harness.ctx, harness.config, handlers, harness.active)
     await first.close()
@@ -689,8 +689,8 @@ describe('启动路径的新增前置检查', () => {
     expect(harness.active.link).toBe(second)
   })
 
-  it('登录态不就绪时仍走 authenticate，并把原因带进错误消息', async () => {
-    // 官方 authenticate 在没有交互式浏览器时不会应答：用极短 authTimeoutMs 复现该等待。
+  it('При неготовом состоянии входа authenticate всё равно выполняется, а причина попадает в сообщение об ошибке', async () => {
+    // Официальный authenticate не отвечает без интерактивного браузера: ожидание воспроизводится очень коротким authTimeoutMs.
     const harness = await createRuntimeHarness((agent) => {
       agent.on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
     })
@@ -705,11 +705,11 @@ describe('启动路径的新增前置检查', () => {
             tokenPath: '',
             settingsPath: '',
             settingsWritten: false,
-            note: '未找到可导入的官方登录态',
+            note: 'Не найдено импортируемое официальное состояние входа',
           }),
           probeLowIntegrity: async () => false,
         }),
-      ).rejects.toThrow(/未找到可导入的官方登录态/)
+      ).rejects.toThrow(/Не найдено импортируемое официальное состояние входа/)
       expect(harness.agents[0]!.requestsFor('authenticate')).toHaveLength(1)
     } finally {
       await harness.dispose()

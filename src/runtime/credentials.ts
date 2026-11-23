@@ -1,28 +1,28 @@
 /**
- * 官方 ACP server 的登录态导入（`~/.gemini/antigravity-acp/`）。
+ * Импорт состояния входа официального ACP server (`~/.gemini/antigravity-acp/`).
  *
- * ## 为什么由本插件准备这两个文件
+ * ## Почему эти два файла готовит этот плагин
  *
- * 官方 server 自带的登录方式是浏览器 OAuth（ACP `authenticate` + 本机回调）。
- * 用户明确要求「不要拉起登录界面」，改用**已在本机登录过的官方 CLI 凭据**导入：
- * CLI 的登录态在 `~/.gemini/antigravity-cli/antigravity-oauth-token`（本模块只读，
- * 永不改写），换发一颗 access token 后落成 ACP server 认的 `acp_token.json`。
- * 同时写好 `settings.json` 的 `auth.type = oauth-personal`，server 启动时即从该文件
- * 推断认证方式（实测日志：`Selected auth method 'oauth-personal' inferred from
- * settings.json`），**无需再发 `authenticate` 请求**——该请求在没有交互式浏览器时
- * 会一直挂着。
+ * Штатный способ входа официального server — браузерный OAuth (ACP `authenticate` + локальный колбэк).
+ * Пользователь явно потребовал «не поднимать интерфейс входа», поэтому импортируются **учётные данные официального CLI, уже авторизованного на машине**:
+ * состояние входа CLI лежит в `~/.gemini/antigravity-cli/antigravity-oauth-token` (этот модуль только читает его,
+ * никогда не перезаписывает), а после обновления access token создаётся `acp_token.json`, который понимает ACP server.
+ * Одновременно в `settings.json` пишется `auth.type = oauth-personal`, и server при запуске определяет способ
+ * аутентификации из этого файла (замерено в журнале: `Selected auth method 'oauth-personal' inferred from
+ * settings.json`), **поэтому запрос `authenticate` больше не нужен** — без интерактивного браузера он
+ * висит бесконечно.
  *
- * ## 与 DSH 沙箱的关系
+ * ## Связь с песочницей DSH
  *
- * 凭据目录在用户 profile 下（中等完整性），需要调用方进程能写。插件随宿主以
- * 正常完整性运行时没问题；若宿主把插件也降权（Low 完整性），写入会失败——本模块
- * 把这种情况收敛成 `ready: false` + `note`，由调用方退回浏览器登录流程，不抛异常。
+ * Каталог учётных данных находится в профиле пользователя (средний уровень целостности), поэтому вызывающий процесс должен иметь право записи. Если плагин работает вместе с хостом
+ * с обычным уровнем целостности, проблем нет; если хост понижает права и плагина (Low), запись не удастся — этот модуль
+ * сводит такую ситуацию к `ready: false` + `note`, вызывающий возвращается к браузерному входу, исключение не бросается.
  *
- * ## 红线
+ * ## Красные линии
  *
- * - CLI 凭据文件**只读**，绝不写回；
- * - token 全文不进日志、不进错误消息；
- * - 不硬编码任何账号/项目标识：`project_id` 只从既有文件继承或由注入的解析器取得。
+ * - файл учётных данных CLI **только читается** и никогда не перезаписывается;
+ * - полный token не попадает ни в журналы, ни в сообщения об ошибках;
+ * - идентификаторы аккаунта и проекта не хардкодятся: `project_id` берётся только из существующего файла или из внедрённого резолвера.
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
@@ -32,23 +32,23 @@ import { parseTokenState, refreshAccessToken, resolveOAuthClient } from './quota
 import type { OAuthClientMeta, QuotaTokenState } from './quota.js'
 import { redactSensitiveText } from './redact.js'
 
-/** 凭据目录（相对 home）。 */
+/** Каталог учётных данных (относительно home). */
 export const ACP_HOME_SUBPATH = ['.gemini', 'antigravity-acp'] as const
-/** CLI 登录态文件（只读来源）。 */
+/** Файл состояния входа CLI (источник только для чтения). */
 export const CLI_TOKEN_SUBPATH = ['.gemini', 'antigravity-cli', 'antigravity-oauth-token'] as const
 export const ACP_TOKEN_FILENAME = 'acp_token.json'
 export const ACP_SETTINGS_FILENAME = 'settings.json'
 export const ACP_TOKEN_URI = 'https://oauth2.googleapis.com/token'
-/** 官方 consumer 登录态所需 scope（与 CLI 同源）。 */
+/** Scope, нужные для состояния входа официального consumer (тот же источник, что у CLI). */
 export const ACP_SCOPES = [
   'https://www.googleapis.com/auth/cloud-platform',
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/aicode',
 ] as const
-/** ACP server 从 settings.json 推断的认证方式 id。 */
+/** id способа аутентификации, который ACP server выводит из settings.json. */
 export const ACP_AUTH_TYPE = 'oauth-personal'
 
-/** `acp_token.json` 的规范形态（CredentialInfo 六字段 + 可选 access token 缓存）。 */
+/** Каноническая форма `acp_token.json` (шесть полей CredentialInfo + необязательный кэш access token). */
 export interface AcpCredentialDocument {
   client_id: string
   client_secret: string
@@ -56,7 +56,7 @@ export interface AcpCredentialDocument {
   token_uri: string
   scopes: readonly string[]
   project_id?: string
-  /** google-auth 序列化形态的 access token；带上可省掉 server 侧一次静默换发。 */
+  /** access token в сериализованной форме google-auth; его наличие избавляет server от одного тихого обновления. */
   token?: string
   expiry?: string
 }
@@ -64,18 +64,18 @@ export interface AcpCredentialDocument {
 export interface BuildAcpCredentialInput {
   client: OAuthClientMeta
   state: QuotaTokenState
-  /** 已知项目 id；未知则省略，由 server 自行 loadCodeAssist 解析。 */
+  /** Известный id проекта; если неизвестен, опускается, и server сам разрешает его через loadCodeAssist. */
   projectId?: string
   tokenUri?: string
 }
 
 /*
- * project_id 不硬编码：账号/项目标识属于用户环境，不能写进产品。
- * 已知时（既有文件继承或注入解析器给出）才带上；未知时省略，由 server 自己解析。
+ * project_id не хардкодится: идентификаторы аккаунта и проекта относятся к окружению пользователя и не могут попадать в продукт.
+ * Значение передаётся только когда известно (наследовано из файла или выдано внедрённым резолвером); иначе опускается, и его разрешает сам server.
  */
 export function buildAcpCredentialDocument(input: BuildAcpCredentialInput): AcpCredentialDocument {
   if (!input.state.refreshToken) {
-    throw new Error('登录态里没有 refresh_token，无法生成 acp_token.json')
+    throw new Error('В состоянии входа нет refresh_token, невозможно создать acp_token.json')
   }
   const document: AcpCredentialDocument = {
     client_id: input.client.clientId,
@@ -90,7 +90,7 @@ export function buildAcpCredentialDocument(input: BuildAcpCredentialInput): AcpC
   return document
 }
 
-/** settings.json 形态：只声明认证方式，不碰用户的 gcp 等字段。 */
+/** Форма settings.json: объявляется только способ аутентификации, поля пользователя (gcp и другие) не затрагиваются. */
 export function buildAcpSettingsDocument(): { auth: { type: string } } {
   return { auth: { type: ACP_AUTH_TYPE } }
 }
@@ -99,7 +99,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** 判定既有 `acp_token.json` 是否已含可用刷新凭据（六字段齐备即可，token 可缺）。 */
+/** Определяет, содержит ли существующий `acp_token.json` пригодные данные обновления (достаточно шести полей, token может отсутствовать). */
 export function readAcpCredentialState(raw: unknown): {
   usable: boolean
   projectId?: string
@@ -123,7 +123,7 @@ export function readAcpCredentialState(raw: unknown): {
   return { usable, projectId: text('project_id'), state }
 }
 
-/** 读取既有 settings.json 的 auth.type；不存在/不可解析返回 undefined。 */
+/** Читает auth.type из существующего settings.json; отсутствие файла или неразборчивость дают undefined. */
 export function readSettingsAuthType(raw: unknown): string | undefined {
   if (!isRecord(raw)) return undefined
   const auth = raw.auth
@@ -135,50 +135,50 @@ export function readSettingsAuthType(raw: unknown): string | undefined {
 export type AcpCredentialStatus = 'existing' | 'refreshed' | 'imported' | 'unavailable'
 
 export interface AcpCredentialResult {
-  /** true = 登录态已就绪，调用方可以跳过 ACP `authenticate`。 */
+  /** true = состояние входа готово, вызывающий может пропустить ACP `authenticate`. */
   ready: boolean
   status: AcpCredentialStatus
-  /** settings.json 里最终生效的认证方式。 */
+  /** Итоговый действующий способ аутентификации в settings.json. */
   authType: string
   tokenPath: string
   settingsPath: string
-  /** 本次是否新写了 settings.json。 */
+  /** Был ли settings.json записан в этом вызове. */
   settingsWritten: boolean
-  /** 失败原因（已脱敏，绝不含 token）；ready 为 true 时为 undefined。 */
+  /** Причина сбоя (обезличена, token не содержит); при ready = true — undefined. */
   note?: string
 }
 
 export interface AcpCredentialDeps {
   homedir?: () => string
   env?: Readonly<Record<string, string | undefined>>
-  /** 换发 access token；默认用 quota.ts 的 OAuth 刷新。 */
+  /** Обновление access token; по умолчанию — OAuth-обновление из quota.ts. */
   refresh?: (state: QuotaTokenState, client: OAuthClientMeta) => Promise<QuotaTokenState>
-  /** 解析 OAuth client 元数据；默认走 quota.ts（env 覆盖 → 官方二进制内嵌）。 */
+  /** Разрешение метаданных OAuth client; по умолчанию через quota.ts (переопределение env → встроенное в официальный бинарник). */
   resolveClient?: (env: Readonly<Record<string, string | undefined>>) => Promise<OAuthClientMeta | undefined>
-  /** 目标 ACP server 版本（定位缓存里已解压的官方二进制）；缺省用默认版本。 */
+  /** Целевая версия ACP server (поиск распакованного официального бинарника в кэше); по умолчанию берётся версия по умолчанию. */
   acpVersion?: string
-  /** 插件设置里选定的官方 CLI 路径，用于一致地发现 OAuth client 元数据。 */
+  /** Выбранный в настройках плагина путь к официальному CLI — для согласованного поиска метаданных OAuth client. */
   cliPath?: string
-  /** 解析项目 id；默认不解析（省略 project_id，由 server 自行解析）。 */
+  /** Разрешение id проекта; по умолчанию не выполняется (project_id опускается, его разрешает сам server). */
   resolveProjectId?: (accessToken: string) => Promise<string | undefined>
-  /** 换发所用的 fetch（插件代理在 index.ts 装好）；缺省为全局 fetch。 */
+  /** fetch для обновления (прокси плагина ставится в index.ts); по умолчанию глобальный fetch. */
   fetchImpl?: typeof fetch
   readFileImpl?: (path: string) => Promise<string>
   writeFileImpl?: (path: string, data: string) => Promise<void>
   mkdirImpl?: (path: string) => Promise<void>
   now?: () => number
-  /** 既有 access token 距过期不足该毫秒数时提前换发。 */
+  /** Если до истечения существующего access token меньше этого числа миллисекунд, он обновляется заранее. */
   freshnessMarginMs?: number
 }
 
 const DEFAULT_FRESHNESS_MARGIN_MS = 60_000
 
 /**
- * 默认写入：同目录临时文件 + rename，且文件权限 0600。
+ * Запись по умолчанию: временный файл в том же каталоге + rename, права файла 0600.
  *
- * 凭据文件里有 refresh_token：POSIX 上默认 umask 会让它对同机其他用户可读；
- * 中途崩溃也不能留下半截 JSON 让官方 server 读到坏文件。Windows 忽略 mode，
- * 继承用户目录 ACL。
+ * В файле учётных данных есть refresh_token: на POSIX при стандартном umask он был бы читаем другим пользователям машины;
+ * а падение в середине не должно оставлять обрезанный JSON, который официальный server прочтёт как битый. Windows игнорирует mode
+ * и наследует ACL каталога пользователя.
  */
 async function renameWithRetry(source: string, target: string, maxRetries = 3, delayMs = 50): Promise<void> {
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -198,9 +198,9 @@ async function renameWithRetry(source: string, target: string, maxRetries = 3, d
 }
 
 async function writeFileAtomic(path: string, data: string): Promise<void> {
-  // 临时名必须唯一：`pid + 时间戳` 在同一进程的两个 worker 同毫秒写同一路径时
-  // 会撞名，后写者覆盖前者，先 rename 成功后另一个必然 ENOENT。'wx' 让撞名直接
-  // 失败而不是静默覆盖（与 catalog-cache / session-map 的写法一致）。
+  // Временное имя обязано быть уникальным: «pid + метка времени» совпадает, когда два worker одного процесса
+  // в одну и ту же миллисекунду пишут один путь, второй затирает первый, и после успешного rename один получит ENOENT. 'wx' превращает
+  // совпадение в явный сбой вместо тихой перезаписи (как в catalog-cache и session-map).
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
   try {
     await writeFile(temp, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
@@ -223,8 +223,8 @@ async function readJsonOrUndefined(
 }
 
 /**
- * 读 JSON 并区分「读不出来（多为文件不存在）」与「存在但无法解析」。
- * settings.json 需要这个区别：前者可以新建，后者说明用户手里有内容，不能整份覆盖。
+ * Читает JSON и различает «не читается (чаще всего файла нет)» и «существует, но не разбирается».
+ * Для settings.json это важно: в первом случае файл можно создать, во втором у пользователя есть содержимое, и перезаписывать его целиком нельзя.
  */
 async function readJsonState(
   path: string,
@@ -252,8 +252,8 @@ function tokenStillFresh(state: QuotaTokenState, nowMs: number, marginMs: number
 }
 
 /**
- * 准备 `acp_token.json` 与 `settings.json`。永不抛异常：任何准备失败都收敛成
- * `ready: false`，让调用方退回官方浏览器登录流程。
+ * Готовит `acp_token.json` и `settings.json`. Исключения не бросаются: любой сбой подготовки сводится к
+ * `ready: false`, и вызывающий возвращается к штатному браузерному входу официального процесса.
  */
 export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promise<AcpCredentialResult> {
   const home = deps.homedir?.() ?? osHomedir()
@@ -282,18 +282,18 @@ export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promis
   }
 
   /*
-   * 降级判据：换发/写盘失败时，只要磁盘上**已有**一份含 refresh_token 的可用凭据，
-   * 就仍然算 ready —— 官方 server 自己会走静默换发（实测该路径可用），
-   * 我们没有理由因为自己多做的一次换发失败而把可用的登录态判成不可用。
-   * 只有磁盘上确实没有可用凭据时才 ready: false，交由调用方退回浏览器登录流程。
+   * Критерий деградации: при сбое обновления или записи, если на диске **уже есть** пригодные учётные данные с refresh_token,
+   * состояние всё равно считается ready — официальный server сам выполнит тихое обновление (путь проверен),
+   * и нет причин объявлять рабочее состояние входа нерабочим из-за сбоя нашего дополнительного обновления.
+   * ready: false бывает только когда на диске действительно нет пригодных учётных данных, и тогда вызывающий уходит в браузерный вход.
    */
   const degrade = (note: string, settingsWritten: boolean): AcpCredentialResult =>
     existing.usable
       ? { ...base, ready: true, status: 'existing', settingsWritten, note }
       : { ...base, ready: false, status: 'unavailable', settingsWritten, note }
 
-  // settings.json 只补 auth.type，已有内容（含 gcp 字段、别的认证方式）一律尊重：
-  // 文件存在但缺 auth.type 时与既有字段合并，不整份覆盖；存在却无法解析时不碰它。
+  // В settings.json дополняется только auth.type, существующее содержимое (включая поля gcp и иные способы аутентификации) уважается:
+  // если файл есть, но auth.type отсутствует, выполняется слияние с существующими полями без полной перезаписи; если файл не разбирается, он не трогается.
   let settingsWritten = false
   if (settingsState.kind === 'corrupt') {
     return {
@@ -301,7 +301,7 @@ export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promis
       ready: false,
       status: 'unavailable',
       settingsWritten: false,
-      note: `settings.json（${settingsPath}）存在但不是合法 JSON，已保留原文件未覆盖；请修复或删除它后重试`,
+      note: `settings.json (${settingsPath}) существует, но не является допустимым JSON; исходный файл сохранён без перезаписи — исправьте или удалите его и повторите`,
     }
   }
   if (settingsAuthType === undefined) {
@@ -318,22 +318,22 @@ export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promis
         ready: false,
         status: 'unavailable',
         settingsWritten: false,
-        note: `无法写 settings.json：${describeFsError(error)}`,
+        note: `Не удалось записать settings.json: ${describeFsError(error)}`,
       }
     }
   }
 
-  // 非 oauth-personal 的认证方式由用户自选，凭据不由本插件负责。
+  // Способ аутентификации, отличный от oauth-personal, выбирает пользователь, и учётные данные — не забота этого плагина.
   if (authType !== ACP_AUTH_TYPE) {
     return { ...base, ready: true, status: 'existing', settingsWritten }
   }
 
-  // 既有 access token 仍新鲜：直接可用，不动文件。
+  // Существующий access token ещё свежий: используется как есть, файлы не меняются.
   if (existing.usable && tokenStillFresh(existing.state, now(), margin)) {
     return { ...base, ready: true, status: 'existing', settingsWritten }
   }
 
-  // 需要换发：refresh_token 来源依次为既有文件 → CLI 登录态。
+  // Нужно обновление: источник refresh_token — сначала существующий файл, затем состояние входа CLI.
   let source: AcpCredentialStatus = existing.usable ? 'refreshed' : 'imported'
   let state = existing.state
   if (!state.refreshToken) {
@@ -345,7 +345,7 @@ export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promis
         ready: false,
         status: 'unavailable',
         settingsWritten,
-        note: '未找到可导入的官方登录态（CLI 登录文件不存在或无 refresh_token）',
+        note: 'Не найдено импортируемое официальное состояние входа (файла входа CLI нет или в нём нет refresh_token)',
       }
     }
     state = cliState
@@ -366,14 +366,14 @@ export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promis
   }
   if (!client) {
     return degrade(
-      '无法确定官方 OAuth 客户端标识（可用 AGY_OAUTH_CLIENT_ID / AGY_OAUTH_CLIENT_SECRET 指定）',
+      'Не удалось определить идентификатор официального OAuth-клиента (можно задать AGY_OAUTH_CLIENT_ID / AGY_OAUTH_CLIENT_SECRET)',
       settingsWritten,
     )
   }
 
-  // 换发候选链：既有 refresh_token 优先；失败（常见于被撤销 / invalid_grant）时
-  // 改用官方 CLI 当前的登录态再试一次——CLI 重新登录后它是新的，不该因为
-  // acp_token.json 里留着一颗作废的旧 token 就判成不可用。
+  // Цепочка кандидатов обновления: сначала существующий refresh_token; при сбое (обычно отзыв или invalid_grant)
+  // делается ещё одна попытка с текущим состоянием входа официального CLI — после повторного входа в CLI оно новое, и не стоит
+  // объявлять его непригодным только из-за устаревшего token в acp_token.json.
   const doRefresh = (candidate: QuotaTokenState, meta: OAuthClientMeta): Promise<QuotaTokenState> =>
     deps.refresh ? deps.refresh(candidate, meta) : refreshWithDefaults(candidate, meta, env, deps.fetchImpl)
   let refreshed: QuotaTokenState | undefined
@@ -393,10 +393,10 @@ export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promis
     }
   }
   if (!refreshed) {
-    return degrade(`换发 access token 失败：${describeFsError(refreshError)}`, settingsWritten)
+    return degrade(`Не удалось обновить access token: ${describeFsError(refreshError)}`, settingsWritten)
   }
 
-  // project_id 依次取：既有文件 → 注入的解析器（默认不解析，交给 server 自己解析）。
+  // project_id берётся по порядку: существующий файл, затем внедрённый резолвер (по умолчанию не разрешается, его разрешает сам server).
   let projectId = existing.projectId
   if (!projectId && deps.resolveProjectId && refreshed.accessToken) {
     try {
@@ -411,12 +411,12 @@ export async function ensureAcpCredentials(deps: AcpCredentialDeps = {}): Promis
     const document = buildAcpCredentialDocument({ client, state: refreshed, projectId })
     await write(tokenPath, `${JSON.stringify(document, null, 2)}\n`)
   } catch (error) {
-    return degrade(`无法写 acp_token.json：${describeFsError(error)}`, settingsWritten)
+    return degrade(`Не удалось записать acp_token.json: ${describeFsError(error)}`, settingsWritten)
   }
   return { ...base, ready: true, status: source, settingsWritten }
 }
 
-/** 默认换发实现：走 quota.ts 的 OAuth 刷新。 */
+/** Реализация обновления по умолчанию: OAuth-обновление из quota.ts. */
 async function refreshWithDefaults(
   state: QuotaTokenState,
   client: OAuthClientMeta,
@@ -426,7 +426,7 @@ async function refreshWithDefaults(
   return refreshAccessToken(state, client, { env, ...(fetchImpl ? { fetchImpl } : {}) })
 }
 
-/** 错误文案只保留类型与消息，绝不回显任何 token 片段。 */
+/** В текст ошибки попадают только тип и сообщение, фрагменты token никогда не выводятся. */
 function describeFsError(error: unknown): string {
   return redactSensitiveText(error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 200)
 }

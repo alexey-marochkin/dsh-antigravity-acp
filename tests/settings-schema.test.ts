@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { Config, LIVE_SETTING_KEYS, liveHostConfig } from '../src/settings.js'
 
 describe('live settings schema and runtime references', () => {
-  it('宿主提交即时引用后可读取下一次操作配置，同时保持已捕获快照不变', () => {
+  it('После фиксации живой ссылки хостом читается конфигурация следующей операции, при этом уже снятый снимок не меняется', () => {
     const parsed = Config({ autoWarmup: false, modelOverrides: { before: { enabled: false } }, proxyUrl: 'http://old:7890' })
     const config = liveHostConfig(parsed)
     const snapshot = { ...config }
@@ -14,8 +14,8 @@ describe('live settings schema and runtime references', () => {
       expect(isVolatile(beforeRef)).toBe(true)
       expect(isVolatile(afterRef)).toBe(true)
       if (!isVolatile(beforeRef) || !isVolatile(afterRef)) throw new Error('Setting is not volatile: ' + key)
-      // Same reference commit primitive used by the host's Loader reconciliation,
-      // rather than Fiber.update(), which intentionally restarts a plugin.
+      // Тот же примитив фиксации ссылки, что использует согласование Loader хоста,
+      // а не Fiber.update(), который намеренно перезапускает плагин.
       updateVolatile(beforeRef, afterRef)
       expect(parsed[key]).toBe(beforeRef)
     }
@@ -24,7 +24,7 @@ describe('live settings schema and runtime references', () => {
     expect(snapshot.proxyUrl).toBe('http://old:7890')
   })
 
-  it('启动、并发等普通配置仍保持普通类型，默认开关和零值正确', () => {
+  it('Обычные настройки вроде запуска и параллельности остаются обычными типами; переключатели по умолчанию и нули корректны', () => {
     const config = liveHostConfig(Config({ cancelGraceMs: 0, idleRecycleMs: 0 }))
     expect(config.autoWarmup).toBe(true)
     expect(config.reuseSessions).toBe(true)
@@ -40,9 +40,9 @@ describe('live settings schema and runtime references', () => {
     expect(config.modelOverrides).toEqual({})
   })
 
-  it('模型设置缺省启用，未知档位由 schema 拒绝而不是静默改写成别的值', () => {
+  it('Настройки модели по умолчанию включены, а неизвестный уровень отклоняется схемой, а не молча заменяется другим значением', () => {
     expect(Config({ modelOverrides: { 'gemini-3-pro': {} } }).modelOverrides.get()).toEqual({ 'gemini-3-pro': { enabled: true } })
-    // 配置可能来自手写 JSON，档位拼错必须在装载期失败，不能静默退回默认档位。
+    // Конфигурация может прийти из рукописного JSON: опечатка в уровне должна давать сбой при загрузке, а не молча откатывать к уровню по умолчанию.
     const mistyped = { modelOverrides: { 'gemini-3-pro': { effort: 'max' } } } as unknown as Parameters<typeof Config>[0]
     expect(() => Config(mistyped)).toThrow()
   })

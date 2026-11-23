@@ -1,12 +1,12 @@
 /**
- * 健壮性回归（全插件审查 2026-10-20 发现的缺陷）。
+ * Регрессия устойчивости (дефекты, найденные при аудите плагина 2026-10-20).
  *
- * 1. AgentLink：回调（session/update、非预期入站请求）抛错或 reject 不能杀链路、
- *    也不能变成 unhandledRejection（后者会终止宿主进程）。
- * 2. ensureAcpCredentials：已有 settings.json 但没有 auth.type 时必须合并而不是整份
- *    覆盖（文件头注释承诺「已有内容一律尊重」）；损坏的文件不覆盖。
- * 3. OAuth client 提取：官方 agy CLI 才带 client 元数据，必须先扫它；二进制按 latin1
- *    读（比 utf8 快一个数量级，且正则只匹配 ASCII，结果等价）。
+ * 1. AgentLink: ошибка или reject в обработчике (session/update, неожиданный входящий запрос) не должен убивать соединение
+ *    и не превращаться в unhandledRejection (последнее завершает процесс хоста).
+ * 2. ensureAcpCredentials: если settings.json уже есть, но auth.type нет, запись должна объединяться, а не перезаписывать файл целиком
+ *    (комментарий в шапке файла обещает «всё существующее уважается»); повреждённый файл не перезаписывается.
+ * 3. Извлечение OAuth client: метаданные client есть только у официального agy CLI, поэтому сначала сканируется он; бинарник читается в latin1
+ *    (на порядок быстрее utf8, к тому же регулярное выражение совпадает только с ASCII, результат эквивалентен).
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -34,7 +34,7 @@ function fakePair(): {
 
 type AgentView = AnyMessage & { method?: string; id?: string | number | null }
 
-/** 假 agent：对 initialize 应答，其余请求交给 onRequest；返回「client→agent」消息记录。 */
+/** Фальшивый агент: отвечает на initialize, остальные запросы передаёт в onRequest; возвращает записи сообщений «client→agent». */
 function runAgent(
   pair: ReturnType<typeof fakePair>,
   onRequest: (message: AgentView) => AnyMessage | undefined = () => undefined,
@@ -67,8 +67,8 @@ const SESSION_UPDATE: AnyMessage = {
   params: { sessionId: 's-1', update: { sessionUpdate: 'agent_message_chunk' } },
 }
 
-describe('AgentLink 回调健壮性', () => {
-  it('session/update 回调同步抛错：链路保持可用，后续请求仍可应答', async () => {
+describe('Устойчивость обработчиков AgentLink', () => {
+  it('Синхронная ошибка в обработчике session/update: соединение остаётся рабочим, последующие запросы отвечаются', async () => {
     const pair = fakePair()
     runAgent(pair, (message) => message.method === 'session/new'
       ? { jsonrpc: '2.0', id: message.id!, result: { sessionId: 's-1' } }
@@ -87,7 +87,7 @@ describe('AgentLink 回调健壮性', () => {
     await link.close()
   })
 
-  it('session/update 回调异步 reject：不产生 unhandledRejection', async () => {
+  it('Асинхронный reject в обработчике session/update не порождает unhandledRejection', async () => {
     const pair = fakePair()
     runAgent(pair)
     const link = new AgentLink({
@@ -103,7 +103,7 @@ describe('AgentLink 回调健壮性', () => {
     await link.close()
   })
 
-  it('非预期入站请求的观测回调抛错：仍回 method-not-found，且无 unhandledRejection', async () => {
+  it('Ошибка в наблюдающем обработчике неожиданного входящего запроса: всё равно возвращается method-not-found и нет unhandledRejection', async () => {
     const pair = fakePair()
     const seen = runAgent(pair)
     const link = new AgentLink({
@@ -160,8 +160,8 @@ function memoryFs(initial: Record<string, string>) {
   }
 }
 
-describe('ensureAcpCredentials 对既有 settings.json 的处理', () => {
-  it('已有内容但没有 auth.type：合并写入，保留其它字段', async () => {
+describe('Обработка существующего settings.json в ensureAcpCredentials', () => {
+  it('Есть содержимое, но нет auth.type: запись объединяется, остальные поля сохраняются', async () => {
     const fs = memoryFs({
       [TOKEN_PATH]: FRESH_TOKEN_DOC,
       [SETTINGS_PATH]: JSON.stringify({ gcp: { project: 'my-project' }, theme: 'dark' }),
@@ -172,7 +172,7 @@ describe('ensureAcpCredentials 对既有 settings.json 的处理', () => {
     expect(written).toMatchObject({ gcp: { project: 'my-project' }, theme: 'dark', auth: { type: 'oauth-personal' } })
   })
 
-  it('损坏（无法解析）的 settings.json 不被覆盖，给出可行动的说明', async () => {
+  it('Повреждённый (неразбираемый) settings.json не перезаписывается, выдаётся действенное объяснение', async () => {
     const corrupt = '{ "gcp": { "project": "p" '
     const fs = memoryFs({ [TOKEN_PATH]: FRESH_TOKEN_DOC, [SETTINGS_PATH]: corrupt })
     const result = await ensureAcpCredentials(fs.deps)
@@ -181,7 +181,7 @@ describe('ensureAcpCredentials 对既有 settings.json 的处理', () => {
     expect(result.note ?? '').toMatch(/settings\.json/)
   })
 
-  it('文件不存在时照旧新建', async () => {
+  it('Отсутствующий файл создаётся как раньше', async () => {
     const fs = memoryFs({ [TOKEN_PATH]: FRESH_TOKEN_DOC })
     const result = await ensureAcpCredentials(fs.deps)
     expect(result).toMatchObject({ ready: true, settingsWritten: true })
@@ -189,10 +189,10 @@ describe('ensureAcpCredentials 对既有 settings.json 的处理', () => {
   })
 })
 
-describe('resolveOAuthClient 的二进制扫描', () => {
+describe('Сканирование бинарников в resolveOAuthClient', () => {
   const CLIENT_TEXT = `junk 12345-abcdef.apps.googleusercontent.com junk GOCSPX-${'a'.repeat(28)}`
 
-  it('OAuth 元数据使用新安装根与共享 CLI 发现，忽略旧 DSH 数据缓存', async () => {
+  it('Метаданные OAuth используют новый корень установки и общее обнаружение CLI, старый кэш данных DSH игнорируется', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agy-oauth-paths-'))
     const installRoot = join(root, 'install')
     const dataCache = join(root, 'old-dsh-cache')
@@ -216,7 +216,7 @@ describe('resolveOAuthClient 的二进制扫描', () => {
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 
-  it('显式 binaryPaths 保持调用方给定的顺序并能解析出 client', async () => {
+  it('Явный binaryPaths сохраняет заданный вызывающей стороной порядок и позволяет разобрать client', async () => {
     const order: string[] = []
     const client = await resolveOAuthClient({
       env: {},
@@ -230,7 +230,7 @@ describe('resolveOAuthClient 的二进制扫描', () => {
     expect(order).toEqual(['/cache/agy_acp_server', '/bin/agy'])
   })
 
-  it('默认候选里官方 agy CLI 排在 ACP server 之前（只有它携带 client 元数据）', async () => {
+  it('В кандидатах по умолчанию официальный agy CLI идёт перед ACP server (только он несёт метаданные client)', async () => {
     const cacheDir = await mkdtemp(join(tmpdir(), 'agy-oauth-'))
     try {
       const extractDir = versionCachePaths(cacheDir, '1.4.0').extractDir

@@ -1,14 +1,14 @@
 /**
- * ACP 握手测试桩：不起真实官方二进制，用注入的 fake 双向流（Web
- * TransformStream 交叉连接）验证 initialize 请求构造、响应关联、
- * authenticate 参数、session/new 会话保存、超时、通知分发与关闭语义。
+ * Тестовый стенд рукопожатия ACP: официальный бинарник не запускается, используется внедрённый фальшивый двунаправленный поток (Web
+ * TransformStream с перекрёстным соединением) для проверки формирования запроса initialize, связывания ответов,
+ * параметров authenticate, сохранения сессии session/new, тайм-аутов, доставки уведомлений и семантики закрытия.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AnyMessage } from '@agentclientprotocol/sdk'
 import { AgentLink, AGY_LINK_ERROR, AgentLinkError, OAUTH_PERSONAL_AUTH_METHOD, agentStreamFromSubprocess, boundedFrameStream, launchAcpAgent, officialAgentEnv } from '../src/protocol/agent-link.js'
 import type { Stream } from '@agentclientprotocol/sdk'
 
-/** client 侧 Stream 与 fake agent 侧读写端的交叉连接。 */
+/** Перекрёстное соединение Stream на стороне client и читающего/пишущего конца фальшивого агента. */
 function fakePair(): {
   stream: Stream
   agentIn: ReadableStreamDefaultReader<AnyMessage>
@@ -27,10 +27,10 @@ function fakePair(): {
   }
 }
 
-/** fake agent 侧的消息视图：按需窄化 AnyMessage 的 method/id/params。 */
+/** Представление сообщений на стороне фальшивого агента: method/id/params из AnyMessage сужаются по месту. */
 type FakeAgentView = AnyMessage & { method?: string; params?: unknown; id?: string | number | null }
 
-/** fake agent 的入站泵：对每个收到的消息调用 handler。 */
+/** Входной насос фальшивого агента: для каждого полученного сообщения вызывается handler. */
 function pumpAgent(
   pair: ReturnType<typeof fakePair>,
   handler: (message: FakeAgentView, reply: (response: AnyMessage) => Promise<void>) => void | Promise<void>,
@@ -48,8 +48,8 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('AgentLink 握手', () => {
-  it('initialize 请求构造正确并解析响应', async () => {
+describe('Рукопожатие AgentLink', () => {
+  it('Запрос initialize формируется корректно, ответ разбирается', async () => {
     const pair = fakePair()
     let seenMethod: string | undefined
     let seenParams: unknown
@@ -70,13 +70,13 @@ describe('AgentLink 握手', () => {
     await link.close()
   })
 
-  it('并发请求的响应按 id 正确关联', async () => {
+  it('Ответы на параллельные запросы сопоставляются по id', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
         await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
       } else if (message.method === 'session/new') {
-        // 故意延迟回包，打乱与 initialize 的返回顺序。
+        // Ответ намеренно задерживается, чтобы нарушить порядок возврата относительно initialize.
         await new Promise((resolve) => setTimeout(resolve, 10))
         await reply({ jsonrpc: '2.0', id: message.id!, result: { sessionId: 'session-concurrent' } })
       } else if (message.method === 'session/list') {
@@ -96,7 +96,7 @@ describe('AgentLink 握手', () => {
     await link.close()
   })
 
-  it('authenticate 默认携带 oauth-personal 方法 id', async () => {
+  it('authenticate по умолчанию передаёт id метода oauth-personal', async () => {
     const pair = fakePair()
     let seenAuthParams: unknown
     pumpAgent(pair, async (message, reply) => {
@@ -115,7 +115,7 @@ describe('AgentLink 握手', () => {
     await link.close()
   })
 
-  it('未 initialize 时调用会话方法抛 AGY_NOT_INITIALIZED', async () => {
+  it('До initialize вызов методов сессии даёт AGY_NOT_INITIALIZED', async () => {
     const pair = fakePair()
     const link = new AgentLink({ stream: pair.stream })
     await expect(link.newSession({ cwd: '/tmp', mcpServers: [] })).rejects.toMatchObject({
@@ -124,8 +124,8 @@ describe('AgentLink 握手', () => {
   })
 })
 
-describe('AgentLink 超时与取消', () => {
-  it('写入被 backpressure 永久阻塞时，deadline 仍结束请求并封闭连接', async () => {
+describe('Тайм-ауты и отмена в AgentLink', () => {
+  it('Если запись навсегда заблокирована backpressure, deadline всё равно завершает запрос и закрывает соединение', async () => {
     const link = new AgentLink({
       stream: { writable: new WritableStream({ write: () => new Promise(() => {}) }), readable: new ReadableStream() },
       requestTimeoutMs: 20, closeTimeoutMs: 20,
@@ -139,7 +139,7 @@ describe('AgentLink 超时与取消', () => {
     await link.close()
   })
 
-  it('写入阻塞期间 abort 仍立即结束；close 不等永远不完成的底层流', async () => {
+  it('При заблокированной записи abort срабатывает сразу; close не ждёт никогда не завершающийся нижележащий поток', async () => {
     const link = new AgentLink({
       stream: { writable: new WritableStream({ write: () => new Promise(() => {}) }), readable: new ReadableStream({ cancel: () => new Promise(() => {}) }) },
       requestTimeoutMs: 10_000, closeTimeoutMs: 20,
@@ -151,9 +151,9 @@ describe('AgentLink 超时与取消', () => {
     await expect(pending).rejects.toMatchObject({ code: AGY_LINK_ERROR.REQUEST_TIMEOUT })
     expect(await Promise.race([link.close().then(() => 'closed'), new Promise((resolve) => setTimeout(() => resolve('hung'), 200))])).toBe('closed')
   })
-  it('握手超时触发 AGY_HANDSHAKE_TIMEOUT', async () => {
+  it('Тайм-аут рукопожатия даёт AGY_HANDSHAKE_TIMEOUT', async () => {
     const pair = fakePair()
-    // fake agent 对 initialize 装聋。
+    // Фальшивый агент не отвечает на initialize.
     pumpAgent(pair, () => undefined)
     const link = new AgentLink({ stream: pair.stream, handshakeTimeoutMs: 30 })
     link.start()
@@ -161,7 +161,7 @@ describe('AgentLink 超时与取消', () => {
     await link.close()
   })
 
-  it('普通请求超时触发 AGY_REQUEST_TIMEOUT', async () => {
+  it('Тайм-аут обычного запроса даёт AGY_REQUEST_TIMEOUT', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -175,34 +175,34 @@ describe('AgentLink 超时与取消', () => {
     await link.close()
   })
 
-  it('authenticate 走独立的 authTimeoutMs，不被普通请求超时掐断', async () => {
+  it('authenticate использует отдельный authTimeoutMs и не обрезается тайм-аутом обычных запросов', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
         await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
       }
-      // authenticate 故意装聋：只有 authTimeoutMs 该到点。
+      // authenticate намеренно не отвечает: сработать должен только authTimeoutMs.
     })
     const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 10, authTimeoutMs: 40 })
     link.start()
     await link.initialize()
-    // 认证超时用独立错误码：它与普通请求超时的可重放性完全不同（重放等于重新
-    // spawn 并重新弹登录），必须能在上层被区分。
+    // Тайм-аут аутентификации имеет отдельный код: его повторяемость совсем иная, чем у обычного тайм-аута (повтор означает новый
+    // spawn и повторный показ входа), и он должен различаться на верхнем уровне.
     await expect(link.authenticate()).rejects.toMatchObject({
       code: AGY_LINK_ERROR.AUTH_TIMEOUT,
-      message: expect.stringContaining('40ms'),
+      message: expect.stringContaining('40 мс'),
     })
     await link.close()
   })
 
-  it('未设置 authTimeoutMs 时 authenticate 用默认的分钟级上限，不受普通请求短超时限制', async () => {
+  it('Без authTimeoutMs authenticate использует минутный лимит по умолчанию и не ограничивается коротким тайм-аутом обычных запросов', async () => {
     const pair = fakePair()
     let authSeen = false
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
         await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
       } else if (message.method === 'authenticate') {
-        authSeen = true // 装聋：不回认证响应。
+        authSeen = true // Не отвечает: ответа на аутентификацию нет.
       }
     })
     const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 30 })
@@ -214,12 +214,12 @@ describe('AgentLink 超时与取消', () => {
       new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 200)),
     ])
     expect(authSeen).toBe(true)
-    // 普通请求超时（30ms）早已过去，认证仍在等待 → 用的是独立的分钟级上限。
+    // Тайм-аут обычного запроса (30ms) давно прошёл, а аутентификация всё ждёт → используется отдельный минутный лимит.
     expect(settled).toBe('pending')
     await link.close()
   })
 
-  it('外部 abort 触发请求拒绝并发出 $/cancel_request', async () => {
+  it('Внешний abort отклоняет запрос и отправляет $/cancel_request', async () => {
     const pair = fakePair()
     const cancelNotifications: unknown[] = []
     pumpAgent(pair, async (message, reply) => {
@@ -241,8 +241,8 @@ describe('AgentLink 超时与取消', () => {
   })
 })
 
-describe('AgentLink v1 能力协商', () => {
-  it.each([0, 2, undefined])('拒绝不匹配或缺失的协议版本 %s', async (protocolVersion) => {
+describe('Согласование возможностей AgentLink v1', () => {
+  it.each([0, 2, undefined])('Отказ при несовпадающей или отсутствующей версии протокола %s', async (protocolVersion) => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion, agentCapabilities: {} } })
@@ -254,7 +254,7 @@ describe('AgentLink v1 能力协商', () => {
     await link.close()
   })
 
-  it('未声明 mcpCapabilities 时放行 http mcpServers（官方 agy acp 正是这样）', async () => {
+  it('Без объявленных mcpCapabilities http mcpServers пропускаются (именно так и работает официальный agy acp)', async () => {
     const pair = fakePair()
     const methods: string[] = []
     pumpAgent(pair, async (message, reply) => {
@@ -268,17 +268,17 @@ describe('AgentLink v1 能力协商', () => {
     const link = new AgentLink({ stream: pair.stream })
     link.start()
     await link.initialize()
-    // ACP v1 不要求声明 mcpCapabilities；把「未声明」当「不支持」会让官方
-    // `agy acp` 这条路径完全不可用，因此只在明确 http:false 时拒绝。
+    // ACP v1 не требует объявлять mcpCapabilities; трактовка «не объявлено» как «не поддерживается» сделала бы официальный
+    // путь `agy acp` полностью непригодным, поэтому отказ только при явном http:false.
     const session = await link.newSession({ cwd: '/tmp', mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }] })
     expect(session.sessionId).toBe('s-oauthless')
     expect(methods).toEqual(['initialize', 'session/new'])
-    // 能力声明的放宽只针对 MCP：图像能力未声明时仍然在发请求前拒绝。
+    // Послабление объявления возможностей касается только MCP: без объявленной поддержки изображений запрос по-прежнему отклоняется до отправки.
     await expect(link.prompt({ sessionId: 'test', prompt: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
     await link.close()
   })
 
-  it('服务端明确声明不支持 HTTP MCP 时在发请求之前拒绝', async () => {
+  it('Если сервер явно объявил отсутствие поддержки HTTP MCP, отказ выдаётся до отправки запроса', async () => {
     const pair = fakePair()
     const methods: string[] = []
     pumpAgent(pair, async (message, reply) => {
@@ -294,8 +294,8 @@ describe('AgentLink v1 能力协商', () => {
   })
 })
 
-describe('AgentLink 事件与会话', () => {
-  it('session/update 通知分发到注册回调', async () => {
+describe('События и сессии AgentLink', () => {
+  it('Уведомление session/update доставляется зарегистрированному обработчику', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -316,13 +316,13 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
-  it('无法路由的畸形帧只留痕并丢弃，链路与在途请求都不受影响', async () => {
+  it('Немаршрутизируемый повреждённый кадр только логируется и отбрасывается, соединение и текущие запросы не страдают', async () => {
     const pair = fakePair()
     const violations: string[] = []
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
         await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
-        // 对端 bug：既没有 method 也不是合法响应形状的帧。
+        // Ошибка противоположной стороны: кадр без method и не являющийся допустимым ответом.
         await pair.agentOut.write({ jsonrpc: '2.0', id: 999, nonsense: true } as unknown as AnyMessage)
         await pair.agentOut.write({ jsonrpc: '2.0' } as unknown as AnyMessage)
         return
@@ -338,17 +338,17 @@ describe('AgentLink 事件与会话', () => {
     })
     link.start()
     await link.initialize()
-    // 链路仍然存活：畸形帧之后发出的普通请求照常完成。
+    // Соединение живо: обычный запрос после повреждённого кадра выполняется как обычно.
     await expect(link.request('session/list', {})).resolves.toMatchObject({ sessions: [] })
     expect(link.closed).toBe(false)
     await vi.waitFor(() => expect(violations).toHaveLength(2))
-    expect(violations[0]).toContain('无法路由的 JSON-RPC 消息')
+    expect(violations[0]).toContain('Немаршрутизируемое сообщение JSON-RPC')
     await link.close()
   })
 
-  it('留痕回调自身抛错也不关闭链路', async () => {
-    // 回调来自 adapter；它抛错若没被隔离，就会沿消息泵把整条链路判死，
-    // 正好抵消「单帧畸形不判死」这条修复。
+  it('Ошибка в самом обработчике логирования не закрывает соединение', async () => {
+    // Обработчик приходит из adapter; если его ошибка не изолирована, она через насос сообщений убивает всё соединение,
+    // сводя на нет исправление «один повреждённый кадр не убивает соединение».
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -363,7 +363,7 @@ describe('AgentLink 事件与会话', () => {
     const link = new AgentLink({
       stream: pair.stream,
       requestTimeoutMs: 2_000,
-      handlers: { onProtocolViolation: () => { throw new Error('写日志失败') } },
+      handlers: { onProtocolViolation: () => { throw new Error('Сбой записи журнала') } },
     })
     link.start()
     await link.initialize()
@@ -372,9 +372,9 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
-  it('形状非法的响应立即按协议违规拒绝对应请求，不白等请求超时', async () => {
-    // 带 id、却既无 result 也无 error 的帧命中在途请求时必须立刻失败：
-    // 单纯丢弃会让那个请求等到 requestTimeoutMs（默认 30s）才报超时。
+  it('Некорректный по форме ответ сразу отклоняет соответствующий запрос как нарушение протокола, без пустого ожидания тайм-аута', async () => {
+    // Кадр с id, но без result и без error, попавший в текущий запрос, должен сразу приводить к сбою:
+    // простой отброс заставит этот запрос ждать requestTimeoutMs (по умолчанию 30s) до тайм-аута.
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -382,11 +382,11 @@ describe('AgentLink 事件与会话', () => {
         return
       }
       if (message.method === 'session/list') {
-        // 对端 bug：只回 id，不给 result/error。
+        // Ошибка противоположной стороны: в ответе только id, без result/error.
         await pair.agentOut.write({ jsonrpc: '2.0', id: message.id } as unknown as AnyMessage)
       }
     })
-    // 超时设得很长：若走的是超时路径，本用例会明显挂住而不是失败。
+    // Тайм-аут задан очень длинным: если бы срабатывал путь тайм-аута, тест заметно зависал бы вместо сбоя.
     const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 30_000 })
     link.start()
     await link.initialize()
@@ -395,7 +395,7 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
-  it('session/cancel 以无 id 通知发出', async () => {
+  it('session/cancel отправляется уведомлением без id', async () => {
     const pair = fakePair()
     const notifications: AnyMessage[] = []
     pumpAgent(pair, async (message, reply) => {
@@ -415,13 +415,13 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
-  it('session/request_permission 入站请求交由 handler 应答', async () => {
+  it('Входящий session/request_permission передаётся обработчику для ответа', async () => {
     const pair = fakePair()
     let permissionOutcome: unknown
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
         await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
-        // fake agent 主动发起权限询问，等待 client 的应答（由 handler 给出）。
+        // Фальшивый агент сам инициирует запрос прав и ждёт ответа client (его даёт handler).
         await pair.agentOut.write({
           jsonrpc: '2.0',
           id: 'perm-1',
@@ -448,7 +448,7 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
-  it('对端 JSON-RPC error 映射为 AGY_AGENT_REFUSED', async () => {
+  it('JSON-RPC error с той стороны отображается как AGY_AGENT_REFUSED', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -471,7 +471,7 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
-  it('session/new 失败附加诊断文本，错误码与 JSON-RPC 细节不变；无诊断时消息不变', async () => {
+  it('При сбое session/new добавляется диагностический текст, код ошибки и детали JSON-RPC не меняются; без диагностики сообщение прежнее', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -489,7 +489,7 @@ describe('AgentLink 事件与会话', () => {
     expect(withDetail.code).toBe(AGY_LINK_ERROR.AGENT_REFUSED)
     expect(withDetail.jsonRpc?.code).toBe(-32603)
     expect(withDetail.message).toContain('Internal error')
-    expect(withDetail.message).toContain('（诊断：PermissionError: [Errno 13]')
+    expect(withDetail.message).toContain('(диагностика: PermissionError: [Errno 13]')
     expect(withDetail.jsonRpc).toEqual({ code: -32603, message: 'Internal error' })
     expect(withDetail.cause).toBeInstanceOf(AgentLinkError)
     const original = withDetail.cause as AgentLinkError
@@ -499,7 +499,7 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
-  it('诊断回调抛错时原错误原样抛出', async () => {
+  it('Ошибка в обработчике диагностики не меняет исходную ошибку — она выбрасывается как есть', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -514,12 +514,12 @@ describe('AgentLink 事件与会话', () => {
     const error = await link.newSession({ cwd: '/tmp', mcpServers: [] }).then(() => null, (e: unknown) => e) as AgentLinkError
     expect(error).toBeInstanceOf(AgentLinkError)
     expect(error.code).toBe(AGY_LINK_ERROR.AGENT_REFUSED)
-    expect(error.message).not.toContain('诊断')
+    expect(error.message).not.toContain('Диагностика')
     expect(error.cause).not.toBeInstanceOf(AgentLinkError)
     await link.close()
   })
 
-  it('调用方中止 session/new 时不附加诊断', async () => {
+  it('При прерывании session/new вызывающей стороной диагностика не добавляется', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
@@ -532,13 +532,13 @@ describe('AgentLink 事件与会话', () => {
     controller.abort(new Error('user cancelled'))
     const error = await pending as Error
     expect(error).toBeInstanceOf(Error)
-    expect(error.message).not.toContain('诊断')
+    expect(error.message).not.toContain('Диагностика')
     await link.close()
   })
 })
 
-describe('AgentLink 关闭语义', () => {
-  it('close 后在途请求按 AGY_LINK_CLOSED 拒绝', async () => {
+describe('Семантика закрытия AgentLink', () => {
+  it('После close текущие запросы отклоняются как AGY_LINK_CLOSED', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
       if (message.method === 'initialize') {
@@ -554,7 +554,7 @@ describe('AgentLink 关闭语义', () => {
     await expect(link.request('session/list', {})).rejects.toMatchObject({ code: AGY_LINK_ERROR.LINK_CLOSED })
   })
 
-  it('agentStreamFromSubprocess 在 stdio 不完整时抛 AGY_LAUNCH_FAILED', () => {
+  it('agentStreamFromSubprocess при неполном stdio выбрасывает AGY_LAUNCH_FAILED', () => {
     expect(() => agentStreamFromSubprocess({ stdin: undefined, stdout: undefined, stderr: undefined, control: undefined, collected: {}, done: Promise.resolve({ exitCode: 0, signal: null }), terminate: () => undefined, waitForExit: async () => true } as never)).toThrowError(
       expect.objectContaining({ code: AGY_LINK_ERROR.LAUNCH_FAILED }),
     )
@@ -562,7 +562,7 @@ describe('AgentLink 关闭语义', () => {
 })
 
 describe('launchAcpAgent', () => {
-  it('默认把 cwd 和 PATH 设为官方二进制所在目录', () => {
+  it('По умолчанию cwd и PATH указывают на каталог официального бинарника', () => {
     const specs: unknown[] = []
     const subprocess = {
       spawn: (spec: unknown) => {
@@ -587,7 +587,7 @@ describe('launchAcpAgent', () => {
     expect(spec.env.TMP).toBe('D:\\tmp\\agy')
   })
 
-  it('officialAgentEnv 为 PyInstaller 强制写入可写 TEMP/TMP', () => {
+  it('officialAgentEnv принудительно задаёт записываемые TEMP/TMP для PyInstaller', () => {
     const env = officialAgentEnv({
       binaryDir: 'D:\\bin',
       tmpDir: 'D:\\tmp\\agy',
@@ -600,12 +600,12 @@ describe('launchAcpAgent', () => {
     expect(env.SystemRoot).toBe('C:\\Windows')
   })
 
-  it('officialAgentEnv 未配置代理时不注入任何 *_PROXY 变量', () => {
+  it('Без настроенного прокси officialAgentEnv не вставляет переменные *_PROXY', () => {
     const env = officialAgentEnv({ binaryDir: 'D:\\bin', tmpDir: 'D:\\tmp\\agy', parent: {} })
     expect(Object.keys(env).filter((key) => key.toLowerCase().includes('proxy'))).toEqual([])
   })
 
-  it('officialAgentEnv 把代理写入大小写两套变量，loopback 始终绕过', () => {
+  it('officialAgentEnv пишет прокси в обе регистровые формы переменных, loopback всегда обходится', () => {
     const env = officialAgentEnv({
       binaryDir: 'D:\\bin',
       tmpDir: 'D:\\tmp\\agy',
@@ -618,7 +618,7 @@ describe('launchAcpAgent', () => {
     expect(env.TEMP).toBe('D:\\tmp\\agy')
   })
 
-  it('launchAcpAgent 把代理透传给子进程 env', () => {
+  it('launchAcpAgent передаёт прокси в env дочернего процесса', () => {
     const specs: unknown[] = []
     const subprocess = {
       spawn: (spec: unknown) => {
@@ -636,7 +636,7 @@ describe('launchAcpAgent', () => {
     expect(spec.env.NO_PROXY).toBe('10.0.0.0/8,localhost,127.0.0.1,::1')
   })
 
-  it('代理地址非法时 launchAcpAgent 就地抛出，不 spawn', () => {
+  it('При некорректном адресе прокси launchAcpAgent выбрасывает ошибку на месте, без spawn', () => {
     let spawned = false
     const subprocess = {
       spawn: () => {
@@ -653,8 +653,8 @@ describe('launchAcpAgent', () => {
   })
 })
 
-describe('AgentLink 请求写出失败', () => {
-  it('写出失败时清理未完成请求，不留下 unhandled rejection', async () => {
+describe('Сбой записи запроса AgentLink', () => {
+  it('При сбое записи незавершённые запросы очищаются без unhandled rejection', async () => {
     const unhandled: unknown[] = []
     const onUnhandled = (reason: unknown): void => {
       unhandled.push(reason)
@@ -666,14 +666,14 @@ describe('AgentLink 请求写出失败', () => {
           throw new Error('pipe broken')
         },
       }),
-      readable: new ReadableStream<AnyMessage>({ start() { /* 永不产出 */ } }),
+      readable: new ReadableStream<AnyMessage>({ start() { /* никогда не выдаёт */ } }),
     }
     const link = new AgentLink({ stream, requestTimeoutMs: 30 })
     link.start()
     try {
       await expect(link.request('session/list', {})).rejects.toThrow('pipe broken')
-      // 等超过 requestTimeoutMs：修复前该 pending 条目没人消费，定时器到期后会
-      // reject 一个无人 await 的 promise（Node 默认行为是终止进程）。
+      // Ждём дольше requestTimeoutMs: до исправления эту pending-запись никто не забирал, и по истечении таймера
+      // отклонялся promise, который никто не ждёт (поведение Node по умолчанию — завершение процесса).
       await new Promise((resolve) => setTimeout(resolve, 120))
     } finally {
       process.off('unhandledRejection', onUnhandled)
@@ -683,7 +683,7 @@ describe('AgentLink 请求写出失败', () => {
   })
 })
 
-describe('ACP 单帧上限', () => {
+describe('Предел одного кадра ACP', () => {
   const encode = (text: string): Uint8Array => new TextEncoder().encode(text)
   const sourceOf = (...chunks: Uint8Array[]): ReadableStream<Uint8Array> =>
     new ReadableStream<Uint8Array>({
@@ -703,20 +703,20 @@ describe('ACP 单帧上限', () => {
     }
   }
 
-  it('换行会把帧计数归零，多帧拼接不会被误判超限', async () => {
+  it('Перевод строки сбрасывает счётчик кадра: склейка нескольких кадров не считается превышением', async () => {
     const stream = boundedFrameStream(sourceOf(encode('{"a":1}\n{"b":2}\n')), 8)
     expect(await readAll(stream)).toBe('{"a":1}\n{"b":2}\n')
   })
 
-  it('单个 chunk 就超限时按协议违规报错，而不是无界缓冲', async () => {
+  it('Если один chunk сразу превышает предел, выдаётся нарушение протокола, а не неограниченная буферизация', async () => {
     const stream = boundedFrameStream(sourceOf(encode('x'.repeat(12))), 8)
     const failure = await stream.getReader().read().catch((cause: unknown) => cause)
     expect(failure).toBeInstanceOf(AgentLinkError)
     expect((failure as AgentLinkError).code).toBe(AGY_LINK_ERROR.PROTOCOL_VIOLATION)
-    expect((failure as Error).message).toContain('单帧超过上限')
+    expect((failure as Error).message).toContain('Кадр ACP превысил предел')
   })
 
-  it('跨 chunk 累计的同一帧超限同样失败', async () => {
+  it('Один кадр, накопленный по разным chunk, тоже приводит к отказу', async () => {
     const stream = boundedFrameStream(sourceOf(encode('x'.repeat(6)), encode('y'.repeat(6))), 8)
     const reader = stream.getReader()
     await reader.read()

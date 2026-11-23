@@ -1,9 +1,9 @@
 /**
- * 官方登录态导入（原创回归测试）。
+ * Импорт официального состояния входа (оригинальные регрессионные тесты).
  *
- * 覆盖用户明确要求的免登录路径：从本机官方 CLI 的登录态换发出一颗 access token，
- * 落成 ACP server 认的 `acp_token.json` + `settings.json`。全部依赖注入，不碰真实
- * 网络、真实 home 与真实凭据。
+ * Покрывает явно запрошенный пользователем путь без входа: из состояния входа локального официального CLI получается access token,
+ * который записывается в понятные ACP server `acp_token.json` + `settings.json`. Все зависимости внедрены, реальная
+ * сеть, настоящий home и настоящие учётные данные не затрагиваются.
  */
 import { describe, expect, it } from 'vitest'
 import { join } from 'node:path'
@@ -22,7 +22,7 @@ import type { AcpCredentialDeps } from '../src/runtime/credentials.js'
 import type { OAuthClientMeta, QuotaTokenState } from '../src/runtime/quota.js'
 
 const HOME = '/home/tester'
-// 路径用宿主 join 构造：插件在真实平台上也是这么拼的（Windows 上是反斜杠）。
+// Путь строится через join хоста: плагин на реальных платформах делает так же (в Windows — обратная косая).
 const ACP_DIR = join(HOME, '.gemini', 'antigravity-acp')
 const TOKEN_PATH = join(ACP_DIR, ACP_TOKEN_FILENAME)
 const SETTINGS_PATH = join(ACP_DIR, ACP_SETTINGS_FILENAME)
@@ -43,7 +43,7 @@ const EXISTING_DOC = {
   project_id: 'inherited-project',
 }
 
-/** 内存文件系统替身：记录写入，便于断言「写了什么、有没有覆盖」。 */
+/** Двойник файловой системы в памяти: записывает записи, чтобы проверять «что записано и было ли перезаписано». */
 function createFs(initial: Record<string, string> = {}) {
   const files = new Map(Object.entries(initial))
   const writes: string[] = []
@@ -82,7 +82,7 @@ function makeDeps(fs: ReturnType<typeof createFs>, overrides: Partial<AcpCredent
 }
 
 describe('buildAcpCredentialDocument', () => {
-  it('产出官方 CredentialInfo 六字段 + access token/expiry', () => {
+  it('Формируются шесть полей официального CredentialInfo + access token/expiry', () => {
     const doc = buildAcpCredentialDocument({ client: CLIENT, state: REFRESHED })
     expect(doc).toEqual({
       client_id: CLIENT.clientId,
@@ -95,35 +95,35 @@ describe('buildAcpCredentialDocument', () => {
     })
   })
 
-  it('未知 project_id 时省略该字段（不硬编码账号标识）', () => {
+  it('При неизвестном project_id поле опускается (идентификатор аккаунта не хардкодится)', () => {
     expect(buildAcpCredentialDocument({ client: CLIENT, state: REFRESHED })).not.toHaveProperty('project_id')
     expect(buildAcpCredentialDocument({ client: CLIENT, state: REFRESHED, projectId: 'p-1' })).toHaveProperty('project_id', 'p-1')
   })
 
-  it('没有 refresh_token 直接报错，不产出半成品', () => {
+  it('Без refresh_token сразу выдаётся ошибка, полуготовый результат не создаётся', () => {
     expect(() => buildAcpCredentialDocument({ client: CLIENT, state: { accessToken: 'x' } })).toThrow(/refresh_token/)
   })
 
-  it('settings 文档只声明认证方式', () => {
+  it('Документ settings объявляет только способ аутентификации', () => {
     expect(buildAcpSettingsDocument()).toEqual({ auth: { type: ACP_AUTH_TYPE } })
   })
 })
 
 describe('readAcpCredentialState / readSettingsAuthType', () => {
-  it('六字段齐备即视为可用，并读出 project_id 与 token 状态', () => {
+  it('Наличие всех шести полей считается пригодностью, а project_id и состояние token читаются', () => {
     const state = readAcpCredentialState(EXISTING_DOC)
     expect(state.usable).toBe(true)
     expect(state.projectId).toBe('inherited-project')
     expect(state.state.refreshToken).toBe('1//refresh-token')
   })
 
-  it('缺字段或非对象一律判为不可用', () => {
+  it('Отсутствие полей или не-объект считаются непригодными', () => {
     expect(readAcpCredentialState({ refresh_token: 'x' }).usable).toBe(false)
     expect(readAcpCredentialState(undefined).usable).toBe(false)
     expect(readAcpCredentialState('nope').usable).toBe(false)
   })
 
-  it('settings 认证方式解析', () => {
+  it('Разбор способа аутентификации в settings', () => {
     expect(readSettingsAuthType({ auth: { type: 'oauth-personal' } })).toBe('oauth-personal')
     expect(readSettingsAuthType({ auth: {} })).toBeUndefined()
     expect(readSettingsAuthType({})).toBeUndefined()
@@ -132,7 +132,7 @@ describe('readAcpCredentialState / readSettingsAuthType', () => {
 })
 
 describe('ensureAcpCredentials', () => {
-  it('无既有登录态时从 CLI 登录文件导入，并补写 settings.json', async () => {
+  it('Без существующего состояния входа оно импортируется из файла входа CLI и дописывается settings.json', async () => {
     const fs = createFs({ [CLI_TOKEN_PATH]: JSON.stringify({ token: { refresh_token: '1//from-cli' } }) })
     const result = await ensureAcpCredentials(makeDeps(fs))
     expect(result).toMatchObject({ ready: true, status: 'imported', settingsWritten: true, authType: ACP_AUTH_TYPE })
@@ -140,11 +140,11 @@ describe('ensureAcpCredentials', () => {
     expect(fs.writes).toContain(TOKEN_PATH)
     const written = JSON.parse(fs.files.get(TOKEN_PATH)!) as Record<string, unknown>
     expect(written).toMatchObject({ token_uri: ACP_TOKEN_URI, token: 'ya29.fresh-access-token' })
-    // 来源是 CLI 的 refresh_token，而客户端标识来自解析器。
+    // Источник — refresh_token из CLI, а идентификатор клиента берётся из резолвера.
     expect(written.client_id).toBe(CLIENT.clientId)
   })
 
-  it('既有凭据的 refresh_token 优先于 CLI 登录文件', async () => {
+  it('refresh_token существующих учётных данных приоритетнее файла входа CLI', async () => {
     const fs = createFs({
       [TOKEN_PATH]: JSON.stringify(EXISTING_DOC),
       [CLI_TOKEN_PATH]: JSON.stringify({ token: { refresh_token: '1//from-cli' } }),
@@ -162,7 +162,7 @@ describe('ensureAcpCredentials', () => {
     expect(seen?.refreshToken).toBe('1//refresh-token')
   })
 
-  it('既有 token 仍新鲜时什么都不写（幂等，避免每次启动都打网络）', async () => {
+  it('Если существующий token ещё свеж, ничего не пишется (идемпотентно, без сетевых запросов при каждом запуске)', async () => {
     const fs = createFs({
       [TOKEN_PATH]: JSON.stringify(EXISTING_DOC),
       [SETTINGS_PATH]: JSON.stringify({ auth: { type: ACP_AUTH_TYPE } }),
@@ -170,7 +170,7 @@ describe('ensureAcpCredentials', () => {
     const result = await ensureAcpCredentials(
       makeDeps(fs, {
         refresh: async () => {
-          throw new Error('不该被调用')
+          throw new Error('не должен вызываться')
         },
       }),
     )
@@ -178,50 +178,50 @@ describe('ensureAcpCredentials', () => {
     expect(fs.writes).toEqual([])
   })
 
-  it('换发失败但磁盘上已有可用凭据：仍算就绪（官方 server 自己会静默换发）', async () => {
+  it('Сбой обновления, но на диске есть пригодные учётные данные: считается готовым (официальный server сам молча обновит)', async () => {
     const fs = createFs({ [TOKEN_PATH]: JSON.stringify(EXISTING_DOC) })
     const result = await ensureAcpCredentials(
       makeDeps(fs, {
         refresh: async () => {
-          throw new Error('网络不可达')
+          throw new Error('Сеть недоступна')
         },
       }),
     )
     expect(result.ready).toBe(true)
-    expect(result.note).toContain('网络不可达')
+    expect(result.note).toContain('Сеть недоступна')
   })
 
-  it('换发失败且磁盘上没有可用凭据：不就绪，交由调用方退回浏览器登录', async () => {
+  it('Сбой обновления и нет пригодных учётных данных на диске: не готово, вызывающая сторона переходит к входу через браузер', async () => {
     const fs = createFs({ [CLI_TOKEN_PATH]: JSON.stringify({ token: { refresh_token: '1//from-cli' } }) })
     const result = await ensureAcpCredentials(
       makeDeps(fs, {
         refresh: async () => {
-          throw new Error('网络不可达')
+          throw new Error('Сеть недоступна')
         },
       }),
     )
     expect(result).toMatchObject({ ready: false, status: 'unavailable' })
-    expect(result.note).toContain('换发 access token 失败')
+    expect(result.note).toContain('Не удалось обновить access token')
   })
 
-  it('拿不到 client 元数据时不就绪，并指明覆盖入口', async () => {
+  it('Без метаданных client состояние не готово, и указывается точка переопределения', async () => {
     const fs = createFs({ [CLI_TOKEN_PATH]: JSON.stringify({ token: { refresh_token: '1//from-cli' } }) })
     const result = await ensureAcpCredentials(makeDeps(fs, { resolveClient: async () => undefined }))
     expect(result.ready).toBe(false)
     expect(result.note).toContain('AGY_OAUTH_CLIENT_ID')
   })
 
-  it('连 refresh_token 都没有时不就绪', async () => {
+  it('Без refresh_token состояние не готово', async () => {
     const fs = createFs({})
     const result = await ensureAcpCredentials(makeDeps(fs))
     expect(result).toMatchObject({ ready: false, status: 'unavailable' })
-    expect(result.note).toContain('未找到可导入的官方登录态')
+    expect(result.note).toContain('Не найдено импортируемое официальное состояние входа')
   })
 
-  it('写盘失败：有既有凭据仍就绪，没有则不就绪', async () => {
+  it('Сбой записи: при существующих учётных данных готово, иначе нет', async () => {
     const failingWrite = {
       writeFileImpl: async () => {
-        throw new Error('EACCES: 低完整性进程无法写入')
+        throw new Error('EACCES: процесс низкой целостности не может писать')
       },
     }
     const withExisting = await ensureAcpCredentials(
@@ -234,7 +234,7 @@ describe('ensureAcpCredentials', () => {
       ),
     )
     expect(withExisting.ready).toBe(true)
-    expect(withExisting.note).toContain('无法写 acp_token.json')
+    expect(withExisting.note).toContain('Не удалось записать acp_token.json')
 
     const withoutExisting = await ensureAcpCredentials(
       makeDeps(createFs({ [CLI_TOKEN_PATH]: JSON.stringify({ token: { refresh_token: '1//from-cli' } }) }), failingWrite),
@@ -242,7 +242,7 @@ describe('ensureAcpCredentials', () => {
     expect(withoutExisting.ready).toBe(false)
   })
 
-  it('尊重用户已配置的其他认证方式：不改写、也不由本插件负责凭据', async () => {
+  it('Соблюдается другой настроенный пользователем способ аутентификации: ничего не перезаписывается, и плагин не отвечает за учётные данные', async () => {
     const fs = createFs({ [SETTINGS_PATH]: JSON.stringify({ auth: { type: 'gemini-api-key' }, gcp: { project: 'keep-me' } }) })
     const result = await ensureAcpCredentials(makeDeps(fs))
     expect(result).toMatchObject({ ready: true, authType: 'gemini-api-key', settingsWritten: false })
@@ -250,19 +250,19 @@ describe('ensureAcpCredentials', () => {
     expect(fs.files.get(SETTINGS_PATH)).toContain('keep-me')
   })
 
-  it('project_id 从既有文件继承，不丢字段', async () => {
+  it('project_id наследуется из существующего файла, поля не теряются', async () => {
     const fs = createFs({ [TOKEN_PATH]: JSON.stringify(EXISTING_DOC) })
     await ensureAcpCredentials(makeDeps(fs))
     expect(JSON.parse(fs.files.get(TOKEN_PATH)!)).toHaveProperty('project_id', 'inherited-project')
   })
 
-  it('换发成功时用注入的解析器补 project_id', async () => {
+  it('При успешном обновлении project_id дописывается внедрённым резолвером', async () => {
     const fs = createFs({ [CLI_TOKEN_PATH]: JSON.stringify({ token: { refresh_token: '1//from-cli' } }) })
     await ensureAcpCredentials(makeDeps(fs, { resolveProjectId: async () => 'resolved-project' }))
     expect(JSON.parse(fs.files.get(TOKEN_PATH)!)).toHaveProperty('project_id', 'resolved-project')
   })
 
-  it('失败原因里不出现 access/refresh token 原文', async () => {
+  it('В причине сбоя нет исходных access/refresh token', async () => {
     const fs = createFs({ [TOKEN_PATH]: JSON.stringify(EXISTING_DOC) })
     const result = await ensureAcpCredentials(
       makeDeps(fs, {

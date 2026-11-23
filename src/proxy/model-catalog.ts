@@ -48,7 +48,7 @@ export function parseLiveProxyCatalog(value: unknown, definitions: ReturnType<ty
   const root = isRecord(value) && isRecord(value.response) ? value.response : value
   if (!isRecord(root) || !isRecord(root.models)) throw invalidCatalog()
   const entries = Object.entries(root.models)
-  if (entries.length > 512) throw llmError('代理模式模型目录超出模型数量上限', 'PROTOCOL_DRIFT')
+  if (entries.length > 512) throw llmError('Каталог моделей режима прокси превысил лимит количества моделей', 'PROTOCOL_DRIFT')
   const live = new Set<string>()
   const disabled = new Set<string>()
   const metadata = new Map<string, LiveWireModel>()
@@ -113,5 +113,5 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function invalidCatalog() {
-  return llmError('代理模式模型目录不符合预期结构', 'PROTOCOL_DRIFT')
+  return llmError('Каталог моделей режима прокси имеет неожиданную структуру', 'PROTOCOL_DRIFT')
 }

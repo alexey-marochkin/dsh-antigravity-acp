@@ -7,8 +7,8 @@ function deferred() {
   return { promise, resolve }
 }
 
-describe('设置页账户与目录控制', () => {
-  it('切换目录来源后失败不显示旧模式的目录，在途旧结果也不会覆盖新模式', async () => {
+describe('Управление аккаунтом и каталогом на странице настроек', () => {
+  it('После смены источника каталога сбой не показывает каталог старого режима, и незавершённые старые результаты не перекрывают новый режим', async () => {
     let source = 'acp'
     let release!: (value: Array<{ id: string; name: string }>) => void
     const gate = new Promise<Array<{ id: string; name: string }>>(resolve => { release = resolve })
@@ -29,7 +29,7 @@ describe('设置页账户与目录控制', () => {
     expect(await old).toMatchObject({ status: 'error', models: [] })
     await control.dispose()
   })
-  it('代理账户代际变化后清空旧目录，刷新失败也不回退到前账户', async () => {
+  it('После смены поколения аккаунта прокси старый каталог очищается, и сбой обновления не откатывает к прежнему аккаунту', async () => {
     let revision = 1
     const control = new SettingsControl({
       connect: async () => {}, modelSource: () => `proxy:${revision}`,
@@ -44,7 +44,7 @@ describe('设置页账户与目录控制', () => {
     await control.dispose()
   })
 
-  it('预热调用共享连接入口，状态读取可带实时快照且不会重新启动', async () => {
+  it('Прогрев вызывает общую точку подключения, чтение состояния может нести актуальный снимок и не перезапускается', async () => {
     const gate = deferred()
     const warmup = vi.fn(async () => gate.promise)
     const connect = vi.fn(async () => {})
@@ -58,10 +58,10 @@ describe('设置页账户与目录控制', () => {
     expect(warmup).toHaveBeenCalledTimes(1)
     expect(connect).not.toHaveBeenCalled()
     gate.resolve()
-    await vi.waitFor(() => expect(control.account().message).toContain('保留'))
+    await vi.waitFor(() => expect(control.account().message).toContain('сохранено'))
     await control.dispose()
   })
-  it('状态读取不登录；显式连接 single-flight，完成前不报告成功', async () => {
+  it('Чтение состояния не выполняет вход; явное подключение идёт single-flight и до завершения не считается успешным', async () => {
     const gate = deferred()
     const connect = vi.fn(async () => gate.promise)
     const control = new SettingsControl({ connect, models: async () => [] })
@@ -77,7 +77,7 @@ describe('设置页账户与目录控制', () => {
     await control.dispose()
   })
 
-  it('取消等待真实清理完成；卸载时中止连接并拒绝后续操作', async () => {
+  it('Отмена дожидается фактической очистки; при выгрузке подключение прерывается и последующие операции отклоняются', async () => {
     let stopped = false
     const control = new SettingsControl({
       connect: async (signal) => new Promise<void>((resolve) => {
@@ -92,11 +92,11 @@ describe('设置页账户与目录控制', () => {
     control.account('login')
     await Promise.resolve()
     await control.dispose()
-    expect(() => control.account()).toThrow('已卸载')
-    await expect(control.models()).rejects.toThrow('已卸载')
+    expect(() => control.account()).toThrow('Служба настроек выгружена')
+    await expect(control.models()).rejects.toThrow('Служба настроек выгружена')
   })
 
-  it('登录失败保留可读错误而不回传凭据，允许重试', async () => {
+  it('Сбой входа сохраняет читаемую ошибку без возврата учётных данных и допускает повтор', async () => {
     let calls = 0
     const secret = ['test', 'secret', 'value'].join('-')
     const control = new SettingsControl({
@@ -110,7 +110,7 @@ describe('设置页账户与目录控制', () => {
     await control.dispose()
   })
 
-  it('连接还未开始就取消时，不调用官方启动函数', async () => {
+  it('Отмена до начала подключения не вызывает официальную функцию запуска', async () => {
     const connect = vi.fn(async () => {})
     const control = new SettingsControl({ connect, models: async () => [] })
     control.account('login')
@@ -120,18 +120,18 @@ describe('设置页账户与目录控制', () => {
     await control.dispose()
   })
 
-  it('代理模式从控制层拒绝 ACP 登录与预热', async () => {
+  it('В режиме прокси вход и прогрев ACP отклоняются на уровне управления', async () => {
     const connect = vi.fn(async () => {})
     const warmup = vi.fn(async () => {})
     const control = new SettingsControl({ connect, warmup, acpEnabled: () => false, models: async () => [] })
-    expect(() => control.account('login')).toThrow('ACP 连接与预热功能已停用')
-    expect(() => control.account('warmup')).toThrow('ACP 连接与预热功能已停用')
+    expect(() => control.account('login')).toThrow('подключение ACP и прогрев отключены')
+    expect(() => control.account('warmup')).toThrow('подключение ACP и прогрев отключены')
     expect(connect).not.toHaveBeenCalled()
     expect(warmup).not.toHaveBeenCalled()
     await control.dispose()
   })
 
-  it('模型显式刷新传 force；失败保留上次目录', async () => {
+  it('Явное обновление моделей передаёт force; при сбое сохраняется прошлый каталог', async () => {
     const forced: boolean[] = []
     const control = new SettingsControl({ connect: async () => {}, models: async (force) => {
       forced.push(force)

@@ -1,15 +1,20 @@
 /**
- * 代理模式的请求构造：DSH 消息 → Cloud Code Assist `streamGenerateContent` 线载荷。
+ * Построение запроса в режиме прокси: сообщения DSH → проводная нагрузка
+ * `streamGenerateContent` Cloud Code Assist.
  *
- * 口径与 dsh-tool-antigravity 的 llm-adapter 一致，复用 core 的
- * `applyClaudeTransforms` / `applyGeminiTransforms` / `buildAgyAgentRequestMetadata`
- * 等审计变换；本模块只负责消息映射与有界化：
- * - system / developer 文本 → `systemInstruction.parts`；
- * - assistant → role `model`，tool 结果 → `functionResponse`；
- * - thoughtSignature 优先取块自带值，其次取 replay 元数据，functionCall 缺签名时
- *   补官方 sentinel（`skip_thought_signature_validator`），Claude 家族仅首个 call 带签名；
- * - 图片经宿主附件服务有界读取后转 `inlineData`（见 image.ts）；附件服务缺席时
- *   报 `UNSUPPORTED_MODALITY` 而不是静默丢弃；上游返回媒体输出仍按协议漂移拒绝。
+ * Трактовка совпадает с llm-adapter из dsh-tool-antigravity: переиспользуются
+ * аудиторские преобразования core (`applyClaudeTransforms` /
+ * `applyGeminiTransforms` / `buildAgyAgentRequestMetadata`); этот модуль
+ * отвечает только за отображение сообщений и ограничение размеров:
+ * - текст system / developer → `systemInstruction.parts`;
+ * - assistant → роль `model`, результат tool → `functionResponse`;
+ * - thoughtSignature берётся из значения блока, затем из метаданных replay;
+ *   если у functionCall нет подписи, подставляется официальный sentinel
+ *   (`skip_thought_signature_validator`); у семейства Claude подпись только у первого call;
+ * - изображения после ограниченного чтения сервисом вложений хоста превращаются
+ *   в `inlineData` (см. image.ts); без сервиса вложений сообщается
+ *   `UNSUPPORTED_MODALITY`, а не тихая потеря; медиа-вывод вышестоящего API
+ *   по-прежнему отвергается как дрейф протокола.
  */
 import {
   AgyRequestSessionStore,
@@ -47,13 +52,13 @@ export interface ProxyGeneratePayload {
   model: string
   userAgent: 'antigravity'
   requestType: 'agent'
-  /** 本次实际发送的每张附件字节（base64 前）；供 offload 协商计费。 */
+  /** Фактически отправленные байты каждого вложения (до base64); нужны для согласования offload. */
   sentImageBytes: Map<string, number>
 }
 
 export const PROXY_SESSION_STORE_KEY = 'dsh-antigravity-proxy'
 
-/** 进程内会话上下文（labels / sessionId 的连续性），与参考实现同口径。 */
+/** Контекст сессии внутри процесса (непрерывность labels / sessionId), та же трактовка, что у эталонной реализации. */
 export function createProxySessionStore(): AgyRequestSessionStore {
   return new AgyRequestSessionStore(PROXY_SESSION_STORE_KEY)
 }
@@ -62,7 +67,7 @@ export function proxySessionKey(options: AdapterRequestOptions): string {
   return options.sessionId === undefined ? 'default' : `session:${fnv1a64Signed(String(options.sessionId))}`
 }
 
-/** 解析线模型：档位后缀 → core 的别名解析。 */
+/** Разбирает линейную модель: суффикс уровня → псевдоним core. */
 export function resolveProxyWireModel(model: string, reasoningEffort?: string): string {
   const effort = normalizeReasoningEffort(reasoningEffort)
   let routeModel = model
@@ -99,7 +104,7 @@ export async function buildProxyGeneratePayload(
   const wireModel = wireModelOverride ?? resolveProxyWireModel(options.model, options.reasoningEffort)
   const toolNames = new Map<string, ToolCallState>()
   const sentImageBytes = new Map<string, number>()
-  // 已 offload 的图片先投影成占位文本：模型看到「未发送像素」的说明而不是静默丢失。
+  // Уже выгруженные изображения сначала проецируются в текст-заглушку: модель видит пояснение «пиксели не отправлены», а не тихую потерю.
   const history = projectProxyOffloadedImages(options.messages) as readonly RequestMessage[]
   const contents: Record<string, unknown>[] = []
   for (const message of history) {
@@ -134,7 +139,7 @@ export async function buildProxyGeneratePayload(
     userAgent: 'antigravity' as const,
     requestType: 'agent' as const,
   }
-  // agy 请求元数据（labels / sessionId / requestId）按 core 的审计口径补齐。
+  // Метаданные запроса agy (labels / sessionId / requestId) дополняются по аудиторской трактовке core.
   const sessionKey = proxySessionKey(options)
   const scope = sessions.beginRequest(sessionKey)
   const metadata = buildAgyAgentRequestMetadata(scope.session, request, wireModel, Math.max(timestamp, scope.timestamp))
@@ -144,7 +149,7 @@ export async function buildProxyGeneratePayload(
   return { ...payload, requestId: metadata.requestId, sentImageBytes }
 }
 
-/** 请求成功完成后推进会话步数（labels 的 last_step_index 连续性）。 */
+/** По завершении успешного запроса продвигает номер шага сессии (непрерывность last_step_index в labels). */
 export function completeProxyExecution(sessions: AgyRequestSessionStore, options: AdapterRequestOptions): void {
   sessions.completeExecution(proxySessionKey(options))
 }
@@ -264,7 +269,7 @@ function groupClaudeFunctionResponses(contents: readonly Record<string, unknown>
       if (isRecord(response) && typeof response.id === 'string') calls.delete(response.id)
     }
     if (calls.size > 0 && !historical) {
-      throw llmError('当前 Claude 工具批次结果不完整，未向上游发送；请检查工具的执行状态', 'INVALID_ARGS')
+      throw llmError('Результаты текущего пакета инструментов Claude неполны, вышестоящему API ничего не отправлено; проверьте состояние выполнения инструментов', 'INVALID_ARGS')
     }
     // Claude requires one result per historical call in the immediately following
     // user turn. An interrupted batch may have side effects even without a result.
@@ -300,7 +305,7 @@ interface ToolCallBinding { readonly id: string; readonly name: string }
 interface ToolCallState { last: ToolCallBinding; pending: ToolCallBinding[] }
 
 function rememberToolName(toolNames: Map<string, ToolCallState>, callId: unknown, name: string): string {
-  if (typeof name !== 'string' || name.length === 0 || name.length > 256 || containsControl(name)) throw llmError('代理模式工具调用名无效', 'INVALID_ARGS')
+  if (typeof name !== 'string' || name.length === 0 || name.length > 256 || containsControl(name)) throw llmError('Недопустимое имя вызова инструмента в режиме прокси', 'INVALID_ARGS')
   const id = requireToolCallId(callId)
   const state = toolNames.get(id)
   const assigned = state === undefined ? id : state.last.name === name ? state.last.id : `${id}#${name}`
@@ -311,7 +316,7 @@ function rememberToolName(toolNames: Map<string, ToolCallState>, callId: unknown
 
 function consumeToolBinding(toolNames: Map<string, ToolCallState>, callId: unknown): ToolCallBinding {
   const state = toolNames.get(requireToolCallId(callId))
-  if (state === undefined) throw llmError('代理模式工具结果没有匹配的调用：会话历史已被裁剪或回退，请新建会话后重试', 'INVALID_ARGS')
+  if (state === undefined) throw llmError('У результата инструмента в режиме прокси нет подходящего вызова: история сессии обрезана или откатана; создайте новую сессию и повторите', 'INVALID_ARGS')
   const next = state.pending.shift()
   return next ?? state.last
 }
@@ -321,7 +326,7 @@ function expirePendingToolCalls(toolNames: Map<string, ToolCallState>): void {
 }
 
 function requireToolCallId(value: unknown): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 512 || containsControl(value)) throw llmError('代理模式工具调用 id 无效', 'INVALID_ARGS')
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512 || containsControl(value)) throw llmError('Недопустимый id вызова инструмента в режиме прокси', 'INVALID_ARGS')
   return value
 }
 
@@ -343,8 +348,10 @@ async function mapMessage(
   let replayIndex = 0
   let emittedToolResponse = false
   if (message.role === 'tool' && typeof message.toolCallId === 'string' && message.toolCallId.length > 0) {
-    // 找不到匹配调用的工具结果（历史被裁剪/回退后残留）不能降级成普通用户
-    // 文本发上游——那是静默改写历史。这里明确失败，让历史重建流程接手。
+    // Результат инструмента без подходящего вызова (остался после обрезки/отката
+    // истории) нельзя понижать до обычного пользовательского текста и отправлять
+    // вышестоящему API — это тихая перезапись истории. Здесь явный сбой, пусть
+    // историю перестроит соответствующий поток.
     const binding = consumeToolBinding(toolNames, message.toolCallId)
     emittedToolResponse = true
     parts.push({
@@ -380,14 +387,14 @@ async function mapMessage(
       })
     } else if (block.type === 'image') {
       if (attachments === undefined) {
-        throw llmError('代理模式图片输入需要宿主附件服务；当前宿主未提供，请移除图片或改用文本', 'UNSUPPORTED_MODALITY')
+        throw llmError('Для ввода изображений в режиме прокси нужен сервис вложений хоста; текущий хост его не предоставляет — уберите изображения или перейдите на текст', 'UNSUPPORTED_MODALITY')
       }
       const ref = block.attachment as ImageAttachmentRef
       const read = await readProxyImage(attachments, ref, signal)
       sentImageBytes.set(ref.attachmentId, read.bytes)
       parts.push({ inlineData: { mimeType: read.mediaType, data: read.encoded } })
     }
-    // file / tool-addition / tool-removal 块不进入本路由的线载荷。
+    // Блоки file / tool-addition / tool-removal не входят в проводную нагрузку этого маршрута.
   }
   return { role: message.role === 'assistant' ? 'model' : 'user', parts }
 }
@@ -409,18 +416,18 @@ function parseJsonObject(value: string): Record<string, unknown> {
     const parsed: unknown = JSON.parse(value)
     if (isRecord(parsed)) return parsed
   } catch {
-    // 历史工具调用不能被静默改写：报错而不是发送损坏参数。
+    // Историю вызовов инструментов нельзя молча переписывать: сообщаем об ошибке, а не шлём повреждённые параметры.
   }
-  throw llmError('代理模式历史工具调用参数不是合法 JSON', 'PROTOCOL_DRIFT')
+  throw llmError('Параметры вызова инструмента из истории в режиме прокси — не корректный JSON', 'PROTOCOL_DRIFT')
 }
 
 function boundedInteger(value: number, min: number, max: number, label: string): number {
-  if (!Number.isFinite(value) || value < min || value > max) throw llmError(`${label} 超出代理模式允许范围`, 'INVALID_ARGS')
+  if (!Number.isFinite(value) || value < min || value > max) throw llmError(`${label}: значение вне допустимого диапазона режима прокси`, 'INVALID_ARGS')
   return Math.floor(value)
 }
 
 function boundedNumber(value: number, min: number, max: number, label: string): number {
-  if (!Number.isFinite(value) || value < min || value > max) throw llmError(`${label} 超出代理模式允许范围`, 'INVALID_ARGS')
+  if (!Number.isFinite(value) || value < min || value > max) throw llmError(`${label}: значение вне допустимого диапазона режима прокси`, 'INVALID_ARGS')
   return value
 }
 
@@ -436,7 +443,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-// ------------------------------------------------------------- 响应解析
+// ------------------------------------------------------------- разбор ответа
 
 export interface ProxyProviderPart {
   kind: 'text' | 'reasoning' | 'tool-call'
@@ -444,7 +451,7 @@ export interface ProxyProviderPart {
   name?: string
   id?: string
   arguments?: string
-  /** 对象参数代表一条完整调用；字符串参数仍可分片追加。 */
+  /** Объектный параметр означает целый вызов; строковый параметр всё ещё может дописываться частями. */
   argumentsComplete?: boolean
   signature?: string
   /** A trailing signature without a new content part belongs to the open block. */
@@ -460,14 +467,14 @@ export interface ProxyProviderEvent {
 
 const MAX_PROVIDER_PARTS = 4096
 
-/** 解析一条 SSE data（兼容 `)]}'` 前缀与多种响应包裹形态）。 */
+/** Разбирает одну SSE data (поддерживает префикс `)]}'` и разные формы обёртки ответа). */
 export function parseProxyProviderEvent(data: string): ProxyProviderEvent {
   const normalized = data.trim().replace(/^\)\]\}'(?:\r?\n)?/u, '')
   let value: unknown
   try { value = JSON.parse(normalized) as unknown } catch {
-    throw llmError('代理模式响应包含非法 JSON', 'PROTOCOL_DRIFT')
+    throw llmError('Ответ режима прокси содержит некорректный JSON', 'PROTOCOL_DRIFT')
   }
-  if (!isRecord(value)) throw llmError('代理模式响应事件不是对象', 'PROTOCOL_DRIFT')
+  if (!isRecord(value)) throw llmError('Событие ответа режима прокси — не объект', 'PROTOCOL_DRIFT')
   if (isRecord(value.error)) return { parts: [], error: errorDetails(value.error) }
   const root = isRecord(value.response) ? value.response : value
   if (isRecord(root.error)) return { parts: [], error: errorDetails(root.error) }
@@ -499,7 +506,7 @@ function findParts(value: Record<string, unknown>): unknown[] {
       if (!isRecord(candidate)) continue
       const content = isRecord(candidate.content) ? candidate.content : candidate
       if (Array.isArray(content.parts)) {
-        if (output.length + content.parts.length > MAX_PROVIDER_PARTS) throw llmError('代理模式响应 part 过多', 'PROTOCOL_DRIFT')
+        if (output.length + content.parts.length > MAX_PROVIDER_PARTS) throw llmError('Слишком много part в ответе режима прокси', 'PROTOCOL_DRIFT')
         output.push(...content.parts)
       }
     }
@@ -512,12 +519,12 @@ function findParts(value: Record<string, unknown>): unknown[] {
 }
 
 function boundedParts(value: unknown[]): unknown[] {
-  if (value.length > MAX_PROVIDER_PARTS) throw llmError('代理模式响应 part 过多', 'PROTOCOL_DRIFT')
+  if (value.length > MAX_PROVIDER_PARTS) throw llmError('Слишком много part в ответе режима прокси', 'PROTOCOL_DRIFT')
   return value
 }
 
 function parsePart(value: unknown): ProxyProviderPart | undefined {
-  if (!isRecord(value)) throw llmError('代理模式响应 part 格式错误', 'PROTOCOL_DRIFT')
+  if (!isRecord(value)) throw llmError('Неверный формат part в ответе режима прокси', 'PROTOCOL_DRIFT')
   const functionCall = isRecord(value.functionCall) ? value.functionCall : isRecord(value.function_call) ? value.function_call : undefined
   if (functionCall !== undefined) {
     const name = stringValue(functionCall.name)
@@ -543,18 +550,20 @@ function parsePart(value: unknown): ProxyProviderPart | undefined {
     }
   }
   if (value.inlineData !== undefined || value.inline_data !== undefined) {
-    throw llmError('代理模式收到了媒体输出（本路由只请求文本模型）', 'PROTOCOL_DRIFT')
+    throw llmError('Режим прокси получил медиа-вывод (этот маршрут запрашивает только текстовые модели)', 'PROTOCOL_DRIFT')
   }
-  throw llmError('代理模式响应包含未知 part 类型', 'PROTOCOL_DRIFT')
+  throw llmError('Ответ режима прокси содержит неизвестный тип part', 'PROTOCOL_DRIFT')
 }
 
 function errorDetails(value: Record<string, unknown>): NonNullable<ProxyProviderEvent['error']> {
   const status = numberValue(value.status) ?? numberValue(value.code)
   const code = stringValue(value.status) ?? stringValue(value.code)
   const contextWindowExceeded = reportsContextWindowExceeded(value)
-  // 上游原话有界保留：判定「账号被停用」这类需要在流内 error 事件里认的形态时，
-  // 只有 code/status 不够（Google 把原因写在 message 里）。只留前 512 字符且拒绝
-  // 控制字符；展示路径仍会各自脱敏。
+  // Формулировки вышестоящего API сохраняются ограниченно: чтобы распознать
+  // формы вроде «аккаунт отключён» в error-событии внутри потока, code/status
+  // недостаточно (Google пишет причину в message). Оставляем первые 512 символов
+  // и отвергаем управляющие символы; пути отображения всё равно обезличиваются
+  // каждый по-своему.
   const raw = stringValue(value.message) ?? ''
   const message = raw.length > 0 && raw.length <= 4096 && !containsControl(raw) ? raw.slice(0, 512) : undefined
   return {

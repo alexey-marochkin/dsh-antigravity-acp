@@ -1,6 +1,6 @@
 /**
- * 模式互斥的接线测试：宿主行的 ACP 路由替换 + 代理行的路由注册/注销，
- * 都只由同一个 `proxyMode` volatile 值驱动。
+ * Тесты проводки взаимного исключения режимов: замена маршрута ACP в строке хоста + регистрация/снятие маршрута в строке прокси,
+ * всё приводится в действие одним и тем же volatile-значением `proxyMode`.
  */
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -45,7 +45,7 @@ function fakeCtx(bus: ProxyModeBus, auth: ProxyAccountService) {
     },
     inject(names: string[], callback: (scope: unknown) => void) {
       for (const name of names) injected[name] = callback
-      // 服务齐备时立即执行（模拟 cordis 的依赖就绪回调）。
+      // При готовых службах выполняется сразу (имитация обратного вызова готовности зависимостей cordis).
       if (names.every((name) => ctx.get(name) !== undefined)) callback(ctx)
     },
     effect(callback: () => Generator<() => void>) {
@@ -58,15 +58,15 @@ function fakeCtx(bus: ProxyModeBus, auth: ProxyAccountService) {
 function fakeAuth(): ProxyAccountService {
   return new ProxyAccountService({
     cacheDir: '/tmp/unused',
-    // 测试绝不读真实登录态：指向不存在的路径。
+    // Тест никогда не читает реальное состояние входа: путь указывает на несуществующий.
     cliTokenPath: '/nonexistent/antigravity-oauth-token',
     store: { load: async () => undefined, peek: () => undefined, save: async () => {}, clear: async () => {} } as never,
     oauthFlow: { start: async () => ({ authorizationUrl: 'https://accounts.google.com/x', expiresAt: '' }), status: () => ({ phase: 'idle' as const }), cancel: async () => ({ phase: 'idle' as const }), dispose: async () => {}, completeCallbackUrl: async () => ({ completed: false }) } as never,
   })
 }
 
-describe('代理行：路由随模式注册与注销', () => {
-  it('真实 Cordis 中目录服务随代理行就绪并随依赖卸载清理', async () => {
+describe('Строка прокси: регистрация и снятие маршрута вместе с режимом', () => {
+  it('В реальном Cordis служба каталога становится готовой вместе со строкой прокси и очищается при выгрузке зависимости', async () => {
     const ctx = new Context()
     try {
       await ctx.plugin(LlmRuntime)
@@ -88,7 +88,7 @@ describe('代理行：路由随模式注册与注销', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('默认关闭时不注册路由；开启后注册 antigravity-proxy；再关闭注销', () => {
+  it('По умолчанию маршрут не регистрируется; после включения регистрируется antigravity-proxy; при повторном выключении снимается', () => {
     let mode = false
     const bus = createProxyModeBus({ mode: () => mode, proxySettings: () => ({}) })
     const auth = fakeAuth()
@@ -108,7 +108,7 @@ describe('代理行：路由随模式注册与注销', () => {
     for (const cleanup of cleanups.reverse()) cleanup()
   })
 
-  it('宿主行缺席（服务未 provide）时代理行安静地不注册', () => {
+  it('Без строки хоста (служба не provide) строка прокси тихо не регистрируется', () => {
     const llm = { registerAdapter: vi.fn(), registrations: [] }
     const ctx = {
       llm,
@@ -123,8 +123,8 @@ describe('代理行：路由随模式注册与注销', () => {
   })
 })
 
-describe('宿主行语义：registration.replace 的互斥计划', () => {
-  it('replace 空集与恢复都在同一条 registration 上原子完成', () => {
+describe('Семантика строки хоста: план взаимного исключения registration.replace', () => {
+  it('Замена пустым набором и восстановление атомарно выполняются в одной registration', () => {
     const replace = vi.fn()
     const dispose = vi.fn()
     const registration = Object.assign(dispose, { replace })
@@ -143,13 +143,13 @@ describe('宿主行语义：registration.replace 的互斥计划', () => {
   })
 })
 
-describe('账户服务：凭据面', () => {
-  it('未登录时 credential 返回 undefined，adapter 据此报 AUTH', async () => {
+describe('Служба аккаунта: поверхность учётных данных', () => {
+  it('Без входа credential возвращает undefined, и adapter сообщает AUTH', async () => {
     const auth = fakeAuth()
     await expect(auth.credential()).resolves.toBeUndefined()
   })
 
-  it('状态快照不含凭据字段', async () => {
+  it('Снимок состояния не содержит полей учётных данных', async () => {
     const auth = fakeAuth()
     const snapshot = auth.status()
     expect(Object.keys(snapshot).sort()).toEqual(['message', 'oauth', 'phase', 'revision', 'updatedAt'])

@@ -1,14 +1,20 @@
 /**
- * 代理账户 remote：把代理模式的账户控制面经 Typert Gateway 暴露给设置页。
+ * Remote аккаунта прокси: управляющая плоскость аккаунта режима прокси,
+ * выставленная странице настроек через Typert Gateway.
  *
- * 与 `quota/quota-remote.ts` 同一接线手法（generated-contribution 形态的
- * invocations 描述符），但命名空间独立为 `agyProxyAccount`：
- * - `status`：阶段 / 邮箱 / 来源 / 更新时间（不含凭据与授权 URL）；
- * - `login`：启动 loopback 登录，返回**一次性**授权 URL 供设置页展示；
- * - `cancel` / `logout`：取消在途登录 / 清除本地登录态。
+ * Тот же приём подключения, что и в `quota/quota-remote.ts` (дескрипторы
+ * invocations в форме generated-contribution), но пространство имён своё —
+ * `agyProxyAccount`:
+ * - `status`: этап / почта / источник / время обновления (без учётных данных
+ *   и URL авторизации);
+ * - `login`: запускает loopback-вход и возвращает **одноразовый** URL
+ *   авторизации для страницы настроек;
+ * - `cancel` / `logout`: отмена текущего входа / очистка локального состояния
+ *   входа.
  *
- * 额度快照本身仍走既有 `agyQuota.read`：宿主行的额度服务按当前模式选择
- * 取数来源（CLI / HTTP 回退 / 代理账户），客户端药丸无需感知模式。
+ * Сам снимок квоты по-прежнему идёт через существующий `agyQuota.read`: сервис
+ * квоты строки хоста выбирает источник данных по текущему режиму (CLI /
+ * HTTP-фолбэк / аккаунт прокси), а клиентская «пилюля» режим не различает.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
@@ -64,7 +70,7 @@ export const AGY_PROXY_ACCOUNT_INVOCATIONS: readonly InvocationDescriptor[] = [
   },
 ]
 
-/** Host 侧服务实现：失败折叠成 message，不向客户端抛原始错误。 */
+/** Реализация сервиса на стороне Host: сбой сворачивается в message, исходную ошибку клиенту не отдаём. */
 export class AgYProxyAccountService extends TypertRemoteService {
   private readonly auth: ProxyAccountService
   private inflight: Promise<ProxyAccountResult> | undefined
@@ -81,7 +87,7 @@ export class AgYProxyAccountService extends TypertRemoteService {
       return { snapshot, message: snapshot.message }
     }
     if (action === 'login' && this.inflight) return this.inflight
-    // 取消/退出必须立即进入账户服务，不能并入尚未完成的登录。
+    // Отмена/выход должны сразу попадать в сервис аккаунта и не сливаться с незавершённым входом.
     if (action !== 'login') this.inflight = undefined
     const run = (async (): Promise<ProxyAccountResult> => {
       try {
@@ -95,10 +101,10 @@ export class AgYProxyAccountService extends TypertRemoteService {
         }
         if (action === 'cancel') {
           await this.auth.cancelLogin()
-          return { snapshot: this.auth.status(), message: '代理模式登录已取消' }
+          return { snapshot: this.auth.status(), message: 'Вход в режим прокси отменён' }
         }
         await this.auth.logout()
-        return { snapshot: this.auth.status(), message: '代理模式登录态已清除' }
+        return { snapshot: this.auth.status(), message: 'Состояние входа режима прокси очищено' }
       } catch (error) {
         const safe = toProxyAccountError(error)
         return { snapshot: this.auth.status(), message: safe.message }

@@ -20,7 +20,7 @@ afterEach(async () => {
 async function isolated() {
   const cacheDir = await mkdtemp(join(tmpdir(), 'agy-oauth-flow-'))
   cleanups.push(async () => {
-    // 只清理本测试创建且核实位于系统临时目录下的独立目录。
+    // Очищается только отдельный каталог, созданный этим тестом и проверенно находящийся в системном временном каталоге.
     if (resolve(cacheDir).startsWith(resolve(tmpdir()) + '\\') || resolve(cacheDir).startsWith(resolve(tmpdir()) + '/')) {
       await rm(cacheDir, { recursive: true, force: true })
     } else throw new Error('Unexpected test directory')
@@ -53,7 +53,7 @@ async function isolated() {
 
 function sendCallback(port: number, query: string, host = 'localhost:51121') {
   return new Promise<{ status: number; body: string }>((resolveResponse, reject) => {
-    // 网络连接使用随机端口，Host 仍匹配生产的官方 redirect，未放宽 host 校验。
+    // Сетевое соединение использует случайный порт, Host по-прежнему соответствует производственному официальному redirect, проверка host не ослаблена.
     const req = request({ host: '127.0.0.1', port, path: `/oauth-callback?${query}`, headers: { Host: host, Connection: 'close' } }, response => {
       let body = ''
       response.setEncoding('utf8')
@@ -67,8 +67,8 @@ function sendCallback(port: number, query: string, host = 'localhost:51121') {
   })
 }
 
-describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
-  it('授权 URL / PKCE → 真实 HTTP 回调 → token → 项目 → 磁盘 → 适配器目录与重建', async () => {
+describe('Реальный цикл OAuth и loopback-аккаунта без CLI', () => {
+  it('URL авторизации / PKCE → реальный HTTP-колбэк → token → проект → диск → каталог адаптера и пересоздание', async () => {
     const fixture = await isolated()
     const { service, tokenFetch, project } = fixture
     const changed = vi.fn()
@@ -122,7 +122,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect(project).toHaveBeenCalledOnce()
   })
 
-  it('失效后不退出直接 OAuth 重登也发布新账户代际', async () => {
+  it('Повторный вход через OAuth без предварительного выхода после истечения тоже публикует новое поколение аккаунта', async () => {
     const fixture = await isolated()
     const changed = vi.fn()
     fixture.service.subscribe(changed)
@@ -139,7 +139,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect(changed).toHaveBeenCalledTimes(2)
   })
 
-  it('无效 Host 和旧 state 不消耗流程，拒绝或缺授权码后可重新授权', async () => {
+  it('Неверный Host и старый state не расходуют процесс; после отказа или без кода авторизации можно авторизоваться заново', async () => {
     const fixture = await isolated()
     const started = await fixture.service.login()
     expect((await sendCallback(fixture.port(), 'state=wrong&code=synthetic', 'example.invalid')).status).toBe(400)
@@ -147,15 +147,15 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect(fixture.service.status().phase).toBe('pending-login')
     expect((await fixture.callback(started.authorizationUrl!, { error: 'access_denied' })).status).toBe(400)
     expect(fixture.service.status()).toMatchObject({ phase: 'login-failed', oauth: { errorCode: 'oauth-error' } })
-    expect(fixture.service.status().message).toContain('拒绝')
+    expect(fixture.service.status().message).toContain('отклонена')
     const missing = await fixture.service.login()
     expect((await fixture.callback(missing.authorizationUrl!, {})).status).toBe(400)
-    expect(fixture.service.status().message).toContain('缺少授权码')
+    expect(fixture.service.status().message).toContain('В колбэке Google нет кода авторизации')
     const retry = await fixture.service.login()
     expect((await fixture.callback(retry.authorizationUrl!)).status).toBe(200)
   })
 
-  it.each(['token', 'project-missing', 'project-http', 'store'] as const)('%s 失败有具体原因且可重试，不提交半成品', async failure => {
+  it.each(['token', 'project-missing', 'project-http', 'store'] as const)('%s: сбой с конкретной причиной и возможностью повтора, полуготовый результат не фиксируется', async failure => {
     const fixture = await isolated()
     let failWrite = failure === 'store'
     let service = fixture.service
@@ -178,7 +178,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect(snapshot.phase).toBe('login-failed')
     expect(snapshot.connectionStage).toBeUndefined()
     expect(snapshot.oauth?.errorCode).toBe(failure === 'token' ? 'token-exchange-failed' : failure === 'store' ? 'credential-save-failed' : 'project-detection-failed')
-    expect(snapshot.message).toContain(failure === 'token' ? '授权码交换' : failure === 'store' ? '保存失败' : failure === 'project-http' ? 'HTTP 503' : '未返回可用项目')
+    expect(snapshot.message).toContain(failure === 'token' ? 'Обмен кода авторизации' : failure === 'store' ? 'сохранить состояние входа локально не удалось' : failure === 'project-http' ? 'HTTP 503' : 'не вернул доступный проект')
     expect(await new ProxyAccountStore({ cacheDir: fixture.cacheDir }).load()).toBeUndefined()
     failWrite = false
     const retrying = service.login()
@@ -188,7 +188,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect(service.status().phase).toBe('signed-in')
   })
 
-  it.each(['token', 'project'] as const)('取消 %s 阶段不等待忽略 signal 的上游，当前 HTTP 响应与重试都能结束', async stage => {
+  it.each(['token', 'project'] as const)('Отмена на этапе %s не ждёт вышестоящую сторону, игнорирующую signal; текущий HTTP-ответ и повтор завершаются', async stage => {
     const fixture = await isolated()
     let entered!: () => void
     const entering = new Promise<void>(done => { entered = done })
@@ -211,7 +211,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect((await fixture.callback(retry.authorizationUrl!)).status).toBe(200)
   })
 
-  it('过期会释放实际监听，随后可重试', async () => {
+  it('Истечение освобождает фактический слушатель, после чего повтор возможен', async () => {
     const fixture = await isolated()
     await fixture.service.dispose()
     const service = new ProxyAccountService({ ...fixture.options, oauthOptions: { ...fixture.options.oauthOptions, ttlMs: 100 } })
@@ -222,7 +222,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect((await fixture.callback(retry.authorizationUrl!)).status).toBe(200)
   })
 
-  it('已收到 HTTP 回调后的过期会中止交换并结束响应，随后可重试', async () => {
+  it('Истечение после получения HTTP-колбэка прерывает обмен и завершает ответ, после чего повтор возможен', async () => {
     const fixture = await isolated()
     await fixture.service.dispose()
     const service = new ProxyAccountService({ ...fixture.options, oauthOptions: { ...fixture.options.oauthOptions, ttlMs: 150 } })
@@ -244,7 +244,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     expect((await fixture.callback(retry.authorizationUrl!)).status).toBe(200)
   })
 
-  it('真实端口冲突报告原因，释放占用后可重试', async () => {
+  it('Реальный конфликт порта сообщает причину; после освобождения занятости повтор возможен', async () => {
     const fixture = await isolated()
     const blocker = await createProxyLoopbackListenerFactory(0).listen(async () => ({ status: 200, headers: {}, body: '' }))
     cleanups.push(async () => { await blocker.close() })
@@ -256,7 +256,7 @@ describe('无 CLI 的实际 OAuth 与 loopback 账户闭环', () => {
     } } })
     cleanups.push(() => service.dispose())
     await expect(service.login()).rejects.toMatchObject({ code: 'port-conflict' })
-    expect(service.status().message).toContain('占用')
+    expect(service.status().message).toContain('занят')
     await blocker.close()
     const retry = await service.login()
     const state = new URL(retry.authorizationUrl!).searchParams.get('state')!

@@ -13,7 +13,7 @@ vi.mock('node:fs/promises', async importOriginal => {
   const original = await importOriginal<typeof import('node:fs/promises')>()
   return { ...original, readFile: vi.fn((path, ...args) => {
     if (path === '/synthetic-cli') return Promise.resolve(cli.raw)
-    // 服务测试只允许这个合成路径与明确不存在的路径。
+    // Тест службы допускает только этот синтетический путь и явно несуществующий путь.
     if (String(path).includes('nonexistent-review-token')) return Promise.reject(Object.assign(new Error('missing'), { code: 'ENOENT' }))
     throw new Error('Unexpected file read in isolated account test')
   }) }
@@ -42,8 +42,8 @@ function memoryStore() {
   return { store, save, clear }
 }
 
-describe('代理账户退出与取消', () => {
-  it.each(['refresh', 'project'] as const)('取消 pre-OAuth 的 CLI %s 请求会中止实际 signal，且可再次连接', async stage => {
+describe('Выход и отмена в аккаунте прокси', () => {
+  it.each(['refresh', 'project'] as const)('Отмена CLI-запроса %s до OAuth прерывает фактический signal, после чего повторное подключение возможно', async stage => {
     cli.raw = JSON.stringify({ access_token: 'synthetic-cli', refresh_token: 'synthetic-refresh',
       expiry: stage === 'refresh' ? '2000-01-01T00:00:00Z' : new Date(Date.now() + 3600_000).toISOString() })
     const memory = memoryStore(); await memory.clear()
@@ -66,7 +66,7 @@ describe('代理账户退出与取消', () => {
       expect(service.status()).toMatchObject({ phase: 'pending-login', connectionStage: 'preparing', revision: 0 })
       await service.cancelLogin()
       expect(observed?.aborted).toBe(true)
-      expect(await login).toEqual({ message: '代理模式登录已取消' })
+      expect(await login).toEqual({ message: 'Вход в режим прокси отменён' })
       expect(start).not.toHaveBeenCalled()
       expect(memory.save).not.toHaveBeenCalled()
       expect(service.status().phase).toBe('signed-out')
@@ -76,7 +76,7 @@ describe('代理账户退出与取消', () => {
     } finally { await service.dispose() }
   })
 
-  it('取消发生在 save 中途时，取消返回后没有旧提交残留，状态保持退出', async () => {
+  it('Если отмена пришлась на середину save, после её возврата не остаётся старой фиксации и состояние остаётся «выход»', async () => {
     const memory = memoryStore()
     const entered = deferred<void>()
     const release = deferred<void>()
@@ -99,17 +99,17 @@ describe('代理账户退出与取消', () => {
     await service.dispose()
   })
 
-  it('clear 磁盘失败会报告错误，但本次生命周期仍保持退出', async () => {
+  it('Сбой clear на диске сообщается как ошибка, но в этом жизненном цикле состояние остаётся «выход»', async () => {
     const memory = memoryStore()
     memory.clear.mockRejectedValueOnce(Object.assign(new Error('synthetic denied'), { code: 'EACCES' }))
     const service = new ProxyAccountService({ cacheDir: '/unused', store: memory.store, oauthFlow: oauth })
     await expect(service.logout()).rejects.toThrow('synthetic denied')
     expect(service.status().phase).toBe('signed-out')
-    expect(service.status().message).toContain('本地登录态清除失败')
+    expect(service.status().message).toContain('локальное состояние входа очистить не удалось')
     expect(await service.credential()).toBeUndefined()
     await service.dispose()
   })
-  it('退出后的迟到刷新不能恢复登录态，后续自动取凭据仍保持退出', async () => {
+  it('Запоздалое обновление после выхода не восстанавливает состояние входа, а последующее автоматическое получение учётных данных по-прежнему считает, что выход выполнен', async () => {
     const memory = memoryStore()
     const entered = deferred<void>()
     const response = deferred<Response>()
@@ -127,7 +127,7 @@ describe('代理账户退出与取消', () => {
     await service.dispose()
   })
 
-  it('退出等待已经开始的保存完成后清除，磁盘与内存保持退出状态', async () => {
+  it('Выход дожидается уже начатого сохранения, затем очищает: диск и память остаются в состоянии «выход»', async () => {
     const memory = memoryStore()
     const entered = deferred<void>()
     const release = deferred<void>()
@@ -148,7 +148,7 @@ describe('代理账户退出与取消', () => {
     await service.dispose()
   })
 
-  it('退出后仍可显式重新连接账户', async () => {
+  it('После выхода аккаунт всё ещё можно подключить заново явно', async () => {
     const memory = memoryStore()
     const start = vi.fn(oauth.start)
     const service = new ProxyAccountService({ cacheDir: '/unused', cliTokenPath: '/nonexistent-review-token', store: memory.store, oauthFlow: { ...oauth, start } })
@@ -160,8 +160,8 @@ describe('代理账户退出与取消', () => {
   })
 })
 
-describe('OAuth 交换阶段可取消', () => {
-  it('旧 listen 迟到失败不会把新登录的 pending 状态改成 failed', async () => {
+describe('Этап обмена OAuth можно отменить', () => {
+  it('Запоздалый сбой старого listen не переводит pending нового входа в failed', async () => {
     const oldListen = deferred<{ close(): void }>()
     const listen = vi.fn().mockImplementationOnce(() => oldListen.promise).mockResolvedValue({ close() {} })
     const flow = createProxyOAuthFlow({ listenerFactory: { listen } })
@@ -173,7 +173,7 @@ describe('OAuth 交换阶段可取消', () => {
     expect(flow.status()).toMatchObject({ phase: 'pending', authorizationUrl: second.authorizationUrl })
     await flow.dispose()
   })
-  it.each(['cancel', 'dispose'] as const)('%s 可中止已收到回调的 token 交换', async action => {
+  it.each(['cancel', 'dispose'] as const)('%s может прервать обмен token, по которому уже получен колбэк', async action => {
     const entered = deferred<void>()
     const release = deferred<ProxyOAuthToken>()
     const commit = vi.fn(async () => ({ ...expired }))
@@ -193,7 +193,7 @@ describe('OAuth 交换阶段可取消', () => {
     await flow.dispose()
   })
 
-  it('重新开始登录后，旧交换结果不会提交或覆盖新流程状态', async () => {
+  it('После повторного начала входа результат старого обмена не фиксируется и не перекрывает состояние нового процесса', async () => {
     const entered = deferred<void>()
     const release = deferred<ProxyOAuthToken>()
     const commit = vi.fn(async () => ({ ...expired }))
@@ -214,8 +214,8 @@ describe('OAuth 交换阶段可取消', () => {
   })
 })
 
-describe('代理账户连接流程', () => {
-  it.each(['failed', 'expired', 'port-conflict'] as const)('OAuth %s 投影为失败且不暴露授权 URL', async phase => {
+describe('Процесс подключения аккаунта прокси', () => {
+  it.each(['failed', 'expired', 'port-conflict'] as const)('OAuth %s отображается как сбой без раскрытия URL авторизации', async phase => {
     const memory = memoryStore(); await memory.clear()
     let oauthPhase: 'pending' | typeof phase = 'pending'
     const service = new ProxyAccountService({ cacheDir: '/unused', cliTokenPath: '/synthetic-cli', store: memory.store,
@@ -227,7 +227,7 @@ describe('代理账户连接流程', () => {
     await service.dispose()
   })
 
-  it.each([401, 403, 503])('项目校验 HTTP %s 只在认证失败时转 OAuth', async status => {
+  it.each([401, 403, 503])('Проверка проекта HTTP %s переходит к OAuth только при сбое аутентификации', async status => {
     cli.raw = JSON.stringify({ access_token: 'synthetic-access', expiry: new Date(Date.now() + 3600_000).toISOString() })
     const memory = memoryStore(); await memory.clear()
     const start = vi.fn(oauth.start)
@@ -244,13 +244,13 @@ describe('代理账户连接流程', () => {
     await service.dispose()
   })
 
-  it('退出清除期间重连等待清除完成', async () => {
+  it('Во время очистки после выхода повторное подключение ждёт её завершения', async () => {
     const memory = memoryStore()
     const entered = deferred<void>(); const gate = deferred<void>()
     memory.clear.mockImplementationOnce(async () => { entered.resolve(); await gate.promise; memory.store.peek = () => undefined })
     const start = vi.fn(oauth.start)
-    // 隔离网络：清除期间 load 仍会返回过期凭据，缺省 fetchImpl 会真去请求
-    // Google token 端点，让用例结果依赖运行环境的网络行为。
+    // Изоляция сети: во время очистки load всё ещё возвращает устаревшие учётные данные, и fetchImpl по умолчанию реально пошёл бы
+    // на endpoint token Google, из-за чего результат зависел бы от сети окружения.
     const service = new ProxyAccountService({ cacheDir: '/unused', cliTokenPath: '/synthetic-cli', store: memory.store,
       fetchImpl: async () => { throw new Error('synthetic token endpoint unreachable') },
       oauthFlow: { ...oauth, start } })
@@ -266,7 +266,7 @@ describe('代理账户连接流程', () => {
     await service.dispose()
   })
 
-  it('项目探测有界且可取消，后端不响应时也能结束', async () => {
+  it('Проверка проекта ограничена по времени и отменяема; она завершается, даже если бэкенд не отвечает', async () => {
     vi.useFakeTimers()
     const request = vi.fn(() => new Promise<Response>(() => {}))
     const controller = new AbortController()
@@ -278,7 +278,7 @@ describe('代理账户连接流程', () => {
     await vi.advanceTimersByTimeAsync(30_000)
     expect(request).toHaveBeenCalledOnce()
   })
-  it.each(['expired', 'refresh-only'])('导入 %s CLI 凭据后先刷新并解析项目才成功', async kind => {
+  it.each(['expired', 'refresh-only'])('После импорта учётных данных CLI %s успех возможен только после обновления и разбора проекта', async kind => {
     cli.raw = JSON.stringify({ access_token: kind === 'expired' ? 'synthetic-expired' : '', refresh_token: 'synthetic-refresh', expiry: '2000-01-01T00:00:00Z' })
     const memory = memoryStore()
     await memory.clear()
@@ -300,7 +300,7 @@ describe('代理账户连接流程', () => {
     await service.dispose()
   })
 
-  it('已有账户刷新失败时不静默导入 CLI 的另一账户', async () => {
+  it('При сбое обновления существующего аккаунта другой аккаунт CLI молча не импортируется', async () => {
     cli.raw = JSON.stringify({ access_token: 'cli-account-b', expiry: new Date(Date.now() + 3600_000).toISOString() })
     const memory = memoryStore()
     const project = vi.fn(async () => new Response('{}'))
@@ -313,7 +313,7 @@ describe('代理账户连接流程', () => {
     await service.dispose()
   })
 
-  it('CLI 刷新失败允许 OAuth，不保存无效导入也不循环宣称成功', async () => {
+  it('Сбой обновления CLI допускает OAuth: невалидный импорт не сохраняется, а успех не объявляется циклически', async () => {
     cli.raw = JSON.stringify({ access_token: 'synthetic-expired', refresh_token: 'synthetic-bad', expiry: '2000-01-01T00:00:00Z' })
     const memory = memoryStore()
     await memory.clear()
@@ -327,7 +327,7 @@ describe('代理账户连接流程', () => {
     await service.dispose()
   })
 
-  it('上游未返回项目时报告可读原因，连接只执行一次只读探测', async () => {
+  it('Если вышестоящий API не вернул проект, сообщается читаемая причина, а подключение делает только одну проверку только для чтения', async () => {
     const request = vi.fn(async (_input: { url: string; body: string }) => new Response(JSON.stringify({ allowedTiers: [{ id: 'synthetic-tier', isDefault: true }] })))
     await expect(resolveProxyProject('synthetic-access', { request })).rejects.toMatchObject({ code: 'AGY_PROXY_PROJECT' })
     expect(request).toHaveBeenCalledOnce()
@@ -336,12 +336,12 @@ describe('代理账户连接流程', () => {
   })
 })
 
-describe('账户存储一致性', () => {
+describe('Согласованность хранилища аккаунта', () => {
   function storeDeps() {
     return { cacheDir: '/unused', mkdirImpl: async () => {}, writeFileImpl: async () => {}, renameImpl: async () => {},
       chmodImpl: async () => {}, removeImpl: async () => {} }
   }
-  it('并发 load 共享读取，迟到 load 不覆盖 clear', async () => {
+  it('Параллельный load использует общее чтение, запоздалый load не перекрывает clear', async () => {
     const read = deferred<string>()
     const readFileImpl = vi.fn(() => read.promise)
     const store = new ProxyAccountStore({ ...storeDeps(), readFileImpl })
@@ -353,7 +353,7 @@ describe('账户存储一致性', () => {
     expect(await second).toBeUndefined()
     expect(store.peek()).toBeUndefined()
   })
-  it('迟到 load 不覆盖 save，写失败不把新凭据发布到内存', async () => {
+  it('Запоздалый load не перекрывает save, а сбой записи не публикует новые учётные данные в память', async () => {
     const read = deferred<string>()
     const store = new ProxyAccountStore({ ...storeDeps(), readFileImpl: () => read.promise })
     const loading = store.load()
@@ -364,7 +364,7 @@ describe('账户存储一致性', () => {
     await expect(failed.save(expired)).rejects.toThrow('write failed')
     expect(failed.peek()).toBeUndefined()
   })
-  it('clear 只忽略 ENOENT，EACCES 向上传递且内存保持退出', async () => {
+  it('clear игнорирует только ENOENT; EACCES пробрасывается, а память остаётся в состоянии «выход»', async () => {
     for (const code of ['ENOENT', 'EACCES']) {
       const store = new ProxyAccountStore({ ...storeDeps(), removeImpl: async () => { throw Object.assign(new Error(code), { code }) } })
       await store.save(expired)
@@ -376,8 +376,8 @@ describe('账户存储一致性', () => {
   })
 })
 
-describe('账户 remote 控制可抢占', () => {
-  it.each(['cancel', 'logout'] as const)('%s 不会复用在途 login Promise', async action => {
+describe('Управление remote аккаунта можно перехватить', () => {
+  it.each(['cancel', 'logout'] as const)('%s не переиспользует незавершённый login Promise', async action => {
     const ctx = new Context()
     const login = deferred<{ message: string }>()
     const auth = { login: vi.fn(() => login.promise), cancelLogin: vi.fn(async () => {}), logout: vi.fn(async () => {}),
@@ -394,21 +394,21 @@ describe('账户 remote 控制可抢占', () => {
   })
 })
 
-describe('OAuth 与额度有界请求', () => {
-  it('token 流式超限立即取消读取', async () => {
+describe('Ограниченные по времени запросы OAuth и квоты', () => {
+  it('Превышение предела потокового token сразу отменяет чтение', async () => {
     const cancel = vi.fn()
     const response = new Response(new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(70 * 1024)) }, cancel }))
-    await expect(refreshProxyAccessToken('synthetic', async () => response)).rejects.toThrow(/上限/)
+    await expect(refreshProxyAccessToken('synthetic', async () => response)).rejects.toThrow(/превысил лимит/)
     expect(cancel).toHaveBeenCalled()
   })
-  it('忽略 signal 的 token fetch 也在截止时间结束', async () => {
+  it('token fetch, игнорирующий signal, тоже завершается по дедлайну', async () => {
     vi.useFakeTimers()
     const fetchImpl = vi.fn(() => new Promise<Response>(() => {}))
     const result = refreshProxyAccessToken('synthetic', fetchImpl).catch(error => error)
     await vi.advanceTimersByTimeAsync(15_001)
-    expect(await result).toMatchObject({ message: '代理账户请求超时' })
+    expect(await result).toMatchObject({ message: 'Таймаут запроса к аккаунту прокси' })
   })
-  it('永不返回的额度传输按总预算结束', async () => {
+  it('Никогда не возвращающаяся передача квоты завершается по общему бюджету', async () => {
     vi.useFakeTimers()
     const result = fetchProxyQuotaSnapshot({ credential: { credential: async () => ({ ...expired, ...token }) },
       transport: { request: () => new Promise<Response>(() => {}) } })

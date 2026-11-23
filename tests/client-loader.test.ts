@@ -2,7 +2,7 @@ import { buildClientSource } from '../scripts/client-bundle.mjs'
 import { runInNewContext } from 'node:vm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-/** 组件返回的元素树节点（createElement 桩的产物）；条件渲染时可能返回 null。 */
+/** Узел дерева элементов, возвращаемый компонентом (результат заглушки createElement); при условной отрисовке может быть null. */
 interface StubElement {
   type: unknown
   props: Record<string, unknown>
@@ -21,27 +21,27 @@ interface SlotRegistration {
   component: StubComponent
 }
 
-/** 在带最小 React 桩的上下文里加载 client.js，取出它注册的全部槽条目。 */
-/** 最近一次 `loadRegistrations` 期间，组件写 state 时传入的值（按顺序）。 */
+/** Загружает client.js в контексте с минимальной заглушкой React и достаёт все зарегистрированные записи слотов. */
+/** Значения, переданные компонентом в state при последнем `loadRegistrations` (по порядку). */
 let lastStateCalls: unknown[] = []
 const effectCleanups: Array<() => void> = []
 afterEach(() => { for (const cleanup of effectCleanups.splice(0)) cleanup() })
 
-/** 最近一次 `loadRegistrations` 期间，各处 `ctx.inject([...])` 声明的依赖列表。 */
+/** Списки зависимостей, объявленные через `ctx.inject([...])` при последнем `loadRegistrations`. */
 let lastInjectDeps: string[][] = []
 let latestStateValues: unknown[] = []
 
-/** 最近一次 `loadRegistrations` 期间，`ctx.remote.$mount(...)` 收到的 remote 声明。 */
+/** Объявления remote, полученные `ctx.remote.$mount(...)` при последнем `loadRegistrations`. */
 let lastMountCalls: Array<{ package?: string; descriptors?: Array<{ id?: string; method?: string }> }> = []
 
-/** 注入的额度 remote 替身：药丸会 `scope.get('remote.agyQuota')` 后再 `.read()`。 */
+/** Внедрённый двойник remote квоты: пилюля сначала `scope.get('remote.agyQuota')`, затем `.read()`. */
 interface QuotaStubOptions {
-  /** 返回 remote 的原始回包（**未拆信封**），与真实网关一致。 */
+  /** Возвращает исходный ответ remote (**без разбора конверта**), как настоящий шлюз. */
   quotaRead?: () => Promise<unknown>
   models?: (request?: { force?: boolean }) => Promise<unknown>
   /**
-   * 注入会话模型目录的当前 provider。药丸只在 provider 匹配时取数，因此要驱动
-   * 取数链路就必须把它设成 `antigravity-acp`；缺省保持空快照（渲染即 null）。
+   * Внедряет текущий provider каталога моделей сессии. Пилюля запрашивает данные только при совпадении provider, поэтому чтобы запустить
+   * цепочку получения, его нужно выставить в `antigravity-acp`; по умолчанию снимок пуст (рендерится null).
    */
   quotaProvider?: string
   quotaSnapshot?: unknown
@@ -65,7 +65,7 @@ function loadRegistrations(options: QuotaStubOptions = {}): Map<string, SlotRegi
       addEventListener: (type: string, fn: (event: { key?: string; target?: unknown }) => void) => options.listeners?.set(type, fn),
       removeEventListener: (type: string) => options.listeners?.delete(type),
     },
-    // vm 上下文没有浏览器/Node 宿主 API；药丸的轮询定时器需要显式注入。
+    // В контексте vm нет браузерных/Node-API хоста; таймер опроса пилюли нужно внедрять явно.
     setInterval,
     clearInterval,
     setTimeout,
@@ -76,7 +76,7 @@ function loadRegistrations(options: QuotaStubOptions = {}): Map<string, SlotRegi
       removeEventListener: (type: string) => options.listeners?.delete(type),
     },
   })
-  if (!registration) throw new Error('client.js 未向 __ModuleLoader__ 注册')
+  if (!registration) throw new Error('client.js не зарегистрировался в __ModuleLoader__')
 
   let stateIndex = 0
   let refIndex = 0
@@ -88,7 +88,7 @@ function loadRegistrations(options: QuotaStubOptions = {}): Map<string, SlotRegi
       }
       return { type, props: props ?? {}, children: children.flat() }
     },
-    // 记录 setState 的入参：额度链路「拆信封」的回归就靠它断言。
+    // Записывает аргументы setState: именно по ним проверяется регрессия «разбора конверта» в цепочке квоты.
     useState: (initial: unknown) => {
       const index = stateIndex++
       const value = options.stateOverrides && index in options.stateOverrides ? options.stateOverrides[index]
@@ -101,7 +101,7 @@ function loadRegistrations(options: QuotaStubOptions = {}): Map<string, SlotRegi
       }]
     },
     useCallback: <T,>(fn: T) => fn,
-    // 维持挂载直到 afterEach；立即卸载必须显式选择，不能期待卸载后仍 setState。
+    // Монтирование сохраняется до afterEach; немедленная выгрузка выбирается явно, и ожидать setState после выгрузки нельзя.
     useEffect: (fn: () => void | (() => void)) => {
       const cleanup = fn()
       if (typeof cleanup === 'function') {
@@ -146,9 +146,9 @@ function loadRegistrations(options: QuotaStubOptions = {}): Map<string, SlotRegi
     get: (name: string) =>
       name === 'remote.agyQuota' && (options.quotaRead || options.models)
         ? { read: options.quotaRead, refresh: options.quotaRead, models: options.models } : undefined,
-    // 忠实模拟 cordis 的 ReflectService：读取**未 inject** 的 `remote.<ns>` 属性会抛
-    // 「cannot get property "remote.<ns>" without inject」。贡献型 remote 不进 inject，
-    // 因此组件只能走 `ctx.get('remote.<ns>')`；这条替身行为让写错的一行在测试里就暴露。
+    // Точно имитирует ReflectService из cordis: чтение свойства `remote.<ns>`, **не внедрённого** через inject, выбрасывает
+    // «cannot get property "remote.<ns>" without inject». Вкладной remote не попадает в inject,
+    // поэтому компонент может идти только через `ctx.get('remote.<ns>')`; это поведение двойника вскрывает ошибочную строку прямо в тесте.
     remote: new Proxy(
       {
         $mount: (declaration: unknown) => {
@@ -180,21 +180,21 @@ function loadRegistrations(options: QuotaStubOptions = {}): Map<string, SlotRegi
   return registrations
 }
 
-/** 取设置卡片（settings.section 槽，id=antigravity-acp）。 */
+/** Достаёт карточку настроек (слот settings.section, id=antigravity-acp). */
 function loadCard(): StubComponent {
   const card = loadRegistrations().get('antigravity-acp')?.component
-  if (!card) throw new Error('client.js 未注册 settings.section 卡片')
+  if (!card) throw new Error('client.js не зарегистрировал карточку settings.section')
   return card
 }
 
-/** 取额度药丸（conversation.input.right 槽，id=antigravity-quota）。 */
+/** Достаёт пилюлю квоты (слот conversation.input.right, id=antigravity-quota). */
 function loadPill(): { component: StubComponent; row: SlotRegistration['row'] } {
   const entry = loadRegistrations().get('antigravity-quota')
-  if (!entry) throw new Error('client.js 未注册额度药丸')
+  if (!entry) throw new Error('client.js не зарегистрировал пилюлю квоты')
   return entry
 }
 
-/** 收集卡片里所有文本节点，用于断言渲染出的说明文案。 */
+/** Собирает все текстовые узлы карточки для проверки отрисованных пояснений. */
 function texts(node: unknown, into: string[] = []): string[] {
   if (typeof node === 'string') into.push(node)
   else if (node && typeof node === 'object') {
@@ -212,7 +212,7 @@ function pillLabel(node: unknown): string {
   return String(elements(node).find((item) => item.type === 'button')?.props['aria-label'] ?? '')
 }
 
-/** 构造模型目录 store 快照（决定药丸是否出现）。 */
+/** Строит снимок store каталога моделей (определяет, появится ли пилюля). */
 function modelStore(provider: string | null) {
   return {
     subscribe: () => () => {},
@@ -221,7 +221,7 @@ function modelStore(provider: string | null) {
 }
 
 describe('browser client module', () => {
-  it('设置页点击即可预热或登录，可手动拉取模型目录', async () => {
+  it('Страница настроек по нажатию прогревает или выполняет вход и позволяет вручную загрузить каталог моделей', async () => {
     const control = vi.fn(async (method: string, request?: { action?: string; force?: boolean }) => method === 'account'
       ? { state: request?.action === 'login' ? 'connecting' : 'idle', message: 'test' }
       : { status: 'ok', models: [{ id: 'gemini-example', name: 'Gemini Example' }] })
@@ -229,43 +229,43 @@ describe('browser client module', () => {
     const card = loadRegistrations().get('antigravity-acp')!.component
     const tree = card({ remote: {}, control, readQuota })
     const text = texts(tree).join(' ')
-    expect(text).toContain('ACP 账户与连接')
-    expect(elements(tree).some(item => item.props['aria-label'] === '模型列表')).toBe(true)
-    expect(text).not.toContain('首次')
+    expect(text).toContain('Аккаунт и подключение ACP')
+    expect(elements(tree).some(item => item.props['aria-label'] === 'Список моделей')).toBe(true)
+    expect(text).not.toContain('Первый раз')
     expect(control.mock.calls.some(([, request]) => request?.action === 'login')).toBe(false)
     const click = (label: string) => {
       const target = elements(tree).find((item) => item.type === 'button' && (texts(item).join('') === label || item.props['aria-label'] === label))
       expect(target, label).toBeDefined()
       ;(target!.props.onClick as () => void)()
     }
-    click('立即预热')
-    click('连接 / 登录 ACP')
-    click('刷新模型目录')
+    click('Прогреть сейчас')
+    click('Подключиться / войти в ACP')
+    click('Обновить каталог моделей')
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(control).toHaveBeenCalledWith('account', { action: 'login' })
     expect(control).toHaveBeenCalledWith('account', { action: 'warmup' })
     expect(control).toHaveBeenCalledWith('models', { force: true })
     expect(readQuota).toHaveBeenCalledExactlyOnceWith(false, 'antigravity-acp', undefined)
-    expect(texts(tree).join(' ')).not.toContain('AI Credits 余额')
+    expect(texts(tree).join(' ')).not.toContain('Баланс AI Credits')
   })
 
-  it('设置页按任务分区，额度可手动拉取且不重复默认模型设置', () => {
+  it('Страница настроек разделена по задачам: квоту можно запросить вручную, а настройки модели по умолчанию не дублируются', () => {
     const tree = loadCard()({ remote: {} })
     const text = texts(tree).join(' ')
-    for (const label of ['连接', '模型', '额度', '高级', '会话偏好', '网络与 CLI', '连接诊断']) expect(text).toContain(label)
-    expect(text).toContain('拉取额度')
-    expect(text).toContain('暂无额度快照')
-    // 默认模型由 DSH 自己的模型选择器负责，设置页不再重复维护。
-    expect(text).not.toContain('默认模型')
-    expect(text).not.toContain('套餐额度管理')
-    expect(elements(tree).filter((item) => item.props['aria-label'] === 'AI Credits 余额')).toHaveLength(0)
-    // 普通配置（并发/二进制/超时）不是即时字段，宿主拒绝在本卡片写入，改为指引块。
-    expect(text).toContain('普通配置（并发 / 二进制 / 超时）')
+    for (const label of ['Подключение', 'Модели', 'Квота', 'Дополнительно', 'Предпочтения сессий', 'Сеть и CLI', 'Диагностика подключения']) expect(text).toContain(label)
+    expect(text).toContain('Запросить квоту')
+    expect(text).toContain('Снимка квоты пока нет')
+    // Модель по умолчанию — забота собственного селектора DSH, страница настроек её больше не дублирует.
+    expect(text).not.toContain('Модель по умолчанию')
+    expect(text).not.toContain('Управление квотой тарифа')
+    expect(elements(tree).filter((item) => item.props['aria-label'] === 'Баланс AI Credits')).toHaveLength(0)
+    // Обычные настройки (параллельность/бинарник/тайм-ауты) не являются живыми полями, хост отклоняет их запись в этой карточке, поэтому они показаны блоком-инструкцией.
+    expect(text).toContain('Обычные настройки (параллельность / бинарник / тайм-ауты)')
     expect(text).toContain('maxConcurrentSessions')
     expect(elements(tree).filter((item) => item.type === 'details')).toHaveLength(3)
   })
 
-  it('目录冷启动超过 60 秒时客户端继续等待 Host，而不是提前报超时', async () => {
+  it('При холодном старте каталога дольше 60 секунд клиент продолжает ждать Host, а не сообщает о тайм-ауте заранее', async () => {
     vi.useFakeTimers()
     try {
       let complete!: (value: unknown) => void
@@ -283,7 +283,7 @@ describe('browser client module', () => {
     } finally { vi.useRealTimers() }
   })
 
-  it('设置页和药丸使用同一额度读取器，刷新可通知其它视图', async () => {
+  it('Страница настроек и пилюля используют один читатель квоты, обновление уведомляет другие представления', async () => {
     const snapshot = { status: 'ok', groups: [] }
     const registrations = loadRegistrations({ quotaRead: async () => ({ ok: true, value: snapshot }) })
     const settings = registrations.get('antigravity-acp')!.row.inject!('')
@@ -299,9 +299,9 @@ describe('browser client module', () => {
     expect(changed).toHaveBeenCalledTimes(1)
   })
 
-  it('代理说明明确留空继承宿主环境，不承诺强制直连', () => {
+  it('Описание прокси явно говорит, что пустое значение наследует окружение хоста, и не обещает принудительное прямое подключение', () => {
     const tree = loadCard()({ remote: {} })
-    expect(texts(tree).join('')).toContain('留空继承宿主代理环境')
+    expect(texts(tree).join('')).toContain('Оставьте пустым, чтобы наследовать прокси-окружение хоста')
   })
 
   it('returns its plugin exports when the DSH loader supplies only require', () => {
@@ -331,13 +331,13 @@ describe('browser client module', () => {
     expect(registration?.id).toBe('dsh-bundle-antigravity-host')
     const plugin = registration!.factory(requireModule)
     expect(plugin.name).toBe('dsh-bundle-antigravity-host')
-    // remote.settings / remote.llm 必须逐个声明：缺任一项时读属性会抛
-    // 「cannot get property "remote.<ns>" without inject」并击穿 settings.section。
+    // remote.settings / remote.llm должны объявляться по одному: при отсутствии любого чтение свойства выбрасывает
+    // «cannot get property "remote.<ns>" without inject» и ломает settings.section.
     expect(plugin.inject).toEqual(['slots', 'remote', 'remote.settings', 'remote.llm'])
     expect(plugin.apply).toBeTypeOf('function')
   })
 
-  it('设置卡片只经 settings.describe/listProviders 取数，绝不调用宿主不存在的 llm.listModels', async () => {
+  it('Карточка настроек берёт данные только через settings.describe/listProviders и никогда не вызывает несуществующий в хосте llm.listModels', async () => {
     const Card = loadCard()
     const calls = { describe: 0, listProviders: 0, listModels: 0, on: [] as string[] }
     const remote = {
@@ -360,7 +360,7 @@ describe('browser client module', () => {
           calls.listProviders += 1
           return { ok: true, value: [{ id: 'antigravity-acp', name: 'Antigravity (ACP)' }] }
         },
-        // 真实宿主没有这个方法；一旦卡片回退到它，这里会被调用并让断言失败。
+        // В настоящем хосте такого метода нет; если карточка к нему откатится, здесь он будет вызван и проверка провалится.
         listModels: async () => {
           calls.listModels += 1
           return []
@@ -380,11 +380,11 @@ describe('browser client module', () => {
     expect(calls.describe).toBeGreaterThanOrEqual(1)
     expect(calls.listProviders).toBeGreaterThanOrEqual(1)
     expect(calls.listModels).toBe(0)
-    // 配置变更后应自动刷新卡片。
+    // После изменения конфигурации карточка должна обновляться автоматически.
     expect(calls.on).toContain('settings/document-updated')
   })
 
-  it('provider 已注册时渲染出「已注册」提示', async () => {
+  it('Для зарегистрированного provider отображается подсказка «зарегистрирован»', async () => {
     const Card = loadCard()
     const remote = {
       settings: { describe: async () => ({ ok: true, value: { writable: true, namespaces: [] } }) },
@@ -397,19 +397,19 @@ describe('browser client module', () => {
     await Promise.resolve()
     await Promise.resolve()
 
-    // 没有真实目录来源时，卡片如实说明「未找到本路由」，而不是编造模型列表。
-    expect(texts(tree).join('\n')).toContain('ACP 模式')
+    // Без реального источника каталога карточка честно сообщает «маршрут не найден», а не выдумывает список моделей.
+    expect(texts(tree).join('\n')).toContain('Режим ACP')
   })
 
-  it('宿主缺少 settings.describe 时降级为可读提示而不是崩溃', () => {
+  it('Без settings.describe в хосте показывается читаемая подсказка вместо падения', () => {
     const Card = loadCard()
     const tree = Card({ remote: {} })
-    expect(texts(tree).join('\n')).toContain('ACP 模式')
+    expect(texts(tree).join('\n')).toContain('Режим ACP')
   })
 
-  it('remote.<ns> 属性访问抛「without inject」时降级，绝不把异常抛出组件', () => {
+  it('Ошибка «without inject» при обращении к свойству remote.<ns> приводит к деградации, исключение не выбрасывается в компонент', () => {
     const Card = loadCard()
-    // 复现宿主 ReflectService 的行为：缺 inject 时连读属性都会抛。
+    // Воспроизводит поведение ReflectService хоста: без inject даже чтение свойства выбрасывает.
     const denied = (ns: string) => {
       throw new Error(`cannot get property "${ns}" without inject`)
     }
@@ -423,56 +423,56 @@ describe('browser client module', () => {
       $on: () => () => {},
     }
 
-    // 异常若穿出组件，React 侧会击穿 settings.section 卡片并弄坏设置页。
+    // Если исключение выйдет из компонента, на стороне React оно сломает карточку settings.section и всю страницу настроек.
     expect(() => Card({ remote })).not.toThrow()
     const tree = Card({ remote })
-    expect(texts(tree).join('\n')).toContain('ACP 模式')
+    expect(texts(tree).join('\n')).toContain('Режим ACP')
   })
 })
 
-describe('AI Credits 展示', () => {
+describe('Отображение AI Credits', () => {
   it.each([
     [{ status: 'ok', remainingCredits: 0 }, '0'],
     [{ status: 'ok', remainingCredits: 42 }, '42'],
-    // 开关已开但 CLI 缺失/上游无数据都是可排查故障，必须显示而不是静默隐藏。
-    [{ status: 'unavailable', error: { code: 'cli-unavailable', message: '未找到官方 agy CLI' } }, '未提供'],
-    [{ status: 'error', error: { code: 'request-failed', message: '查询超时' } }, '查询失败'],
-    [{ status: 'ok' }, '未提供'],
-  ])('余额状态独立呈现且不混淆零与未知', (credits, expected) => {
+    // Включённый переключатель без CLI или отсутствие данных вышестоящей стороны — диагностируемые сбои, их нужно показывать, а не молча скрывать.
+    [{ status: 'unavailable', error: { code: 'cli-unavailable', message: 'Официальный agy CLI не найден' } }, 'Нет данных'],
+    [{ status: 'error', error: { code: 'request-failed', message: 'Тайм-аут запроса' } }, 'Ошибка запроса'],
+    [{ status: 'ok' }, 'Нет данных'],
+  ])('Состояние баланса показывается отдельно, ноль и неизвестность не смешиваются', (credits, expected) => {
     const data = { status: 'ok', groups: [], credits }
     const tree = loadRegistrations({ quotaSnapshot: data, stateOverrides: { 2: true } }).get('antigravity-quota')!.component({ store: modelStore('antigravity-acp') })
-    const card = elements(tree).find((item) => item.props['aria-label'] === 'AI Credits 余额')!
+    const card = elements(tree).find((item) => item.props['aria-label'] === 'Баланс AI Credits')!
     expect(texts(card)).toContain(expected)
     if (expected !== '0') expect(texts(card)).not.toContain('0')
   })
 
-  it('未开启 CLI 积分查询（cli-disabled）时隐藏 AI Credits 区块', () => {
-    const data = { status: 'ok', groups: [], credits: { status: 'unavailable', error: { code: 'cli-disabled', message: '未开启 agy CLI 取数，不查询 AI Credits。' } } }
+  it('При выключенном запросе баллов через CLI (cli-disabled) блок AI Credits скрыт', () => {
+    const data = { status: 'ok', groups: [], credits: { status: 'unavailable', error: { code: 'cli-disabled', message: 'Получение данных через agy CLI отключено, AI Credits не запрашиваются.' } } }
     const tree = loadRegistrations({ quotaSnapshot: data, stateOverrides: { 2: true } }).get('antigravity-quota')!.component({ store: modelStore('antigravity-acp') })
-    expect(elements(tree).filter((item) => item.props['aria-label'] === 'AI Credits 余额')).toHaveLength(0)
-    expect(texts(tree).join('')).not.toContain('未开启 agy CLI 取数')
+    expect(elements(tree).filter((item) => item.props['aria-label'] === 'Баланс AI Credits')).toHaveLength(0)
+    expect(texts(tree).join('')).not.toContain('Получение данных через agy CLI отключено')
   })
 
-  it('开关已开但 CLI 缺失（cli-unavailable）时保留 AI Credits 区块便于排查', () => {
-    const data = { status: 'ok', groups: [], credits: { status: 'unavailable', error: { code: 'cli-unavailable', message: '未找到官方 agy CLI，无法查询 AI Credits' } } }
+  it('При включённом переключателе без CLI (cli-unavailable) блок AI Credits сохраняется для диагностики', () => {
+    const data = { status: 'ok', groups: [], credits: { status: 'unavailable', error: { code: 'cli-unavailable', message: 'Официальный agy CLI не найден, запрос AI Credits невозможен' } } }
     const tree = loadRegistrations({ quotaSnapshot: data, stateOverrides: { 2: true } }).get('antigravity-quota')!.component({ store: modelStore('antigravity-acp') })
-    const card = elements(tree).find((item) => item.props['aria-label'] === 'AI Credits 余额')!
+    const card = elements(tree).find((item) => item.props['aria-label'] === 'Баланс AI Credits')!
     expect(card).toBeTruthy()
-    expect(texts(card).join('')).toContain('未找到官方 agy CLI')
+    expect(texts(card).join('')).toContain('Официальный agy CLI не найден')
   })
 
-  it('缓存余额只在药丸详情显示旧值与独立错误', () => {
-    const data = { status: 'ok', groups: [], credits: { status: 'ok', remainingCredits: 42, stale: true, staleReason: '余额刷新超时', updatedAt: '2026-01-01T00:00:00Z' } }
+  it('Кэшированный баланс показывает старое значение и отдельную ошибку только в подробностях пилюли', () => {
+    const data = { status: 'ok', groups: [], credits: { status: 'ok', remainingCredits: 42, stale: true, staleReason: 'Тайм-аут обновления баланса', updatedAt: '2026-01-01T00:00:00Z' } }
     const tree = loadRegistrations({ quotaSnapshot: data, stateOverrides: { 2: true } }).get('antigravity-quota')!.component({ store: modelStore('antigravity-acp') })
-    const card = elements(tree).find((item) => item.props['aria-label'] === 'AI Credits 余额')!
+    const card = elements(tree).find((item) => item.props['aria-label'] === 'Баланс AI Credits')!
     expect(texts(card)).toContain('42')
-    expect(texts(card).join('')).toContain('余额缓存 · 余额刷新超时')
-    expect(texts(card).join('')).toContain('余额更新于')
+    expect(texts(card).join('')).toContain('Кэш баланса · Тайм-аут обновления баланса')
+    expect(texts(card).join('')).toContain('Баланс обновлён')
   })
 })
 
-describe('额度药丸（conversation.input.right）', () => {
-  it('药丸只有单个紧凑额度按钮，不轮询或启动 ACP', () => {
+describe('Пилюля квоты (conversation.input.right)', () => {
+  it('У пилюли единственная компактная кнопка квоты: без опроса и запуска ACP', () => {
     const control = vi.fn()
     const { component } = loadPill()
     const tree = component({ store: modelStore('antigravity-acp'), control })
@@ -482,13 +482,13 @@ describe('额度药丸（conversation.input.right）', () => {
     expect(control).not.toHaveBeenCalled()
   })
 
-  it('其他 provider 不显示预热按钮，也不读取 ACP 状态', () => {
+  it('Для других provider кнопка прогрева не показывается и состояние ACP не читается', () => {
     const control = vi.fn()
     expect(loadPill().component({ store: modelStore('deepseek-official'), control })).toBeNull()
     expect(control).not.toHaveBeenCalled()
   })
 
-  it('药丸不注入 ACP 设置控制器', () => {
+  it('Пилюля не внедряет контроллер настроек ACP', () => {
     const entries = loadRegistrations()
     expect(entries.get('antigravity-quota')!.row.inject!('session')).not.toHaveProperty('control')
   })
@@ -499,34 +499,34 @@ describe('额度药丸（conversation.input.right）', () => {
     { name: 'Gemini 4 Argon', buckets: [{ window: 'weekly', remainingPct: 12 }] },
   ] }
 
-  it('药丸只显示选中模型的迷你条与简短状态；展开完整额度组和余额', () => {
+  it('Пилюля показывает только мини-полоску выбранной модели и краткий статус; в развёрнутом виде — полные группы квоты и баланс', () => {
     const props = { store: { ...modelStore('antigravity-acp'), getSnapshot: () => ({ current: { provider: 'antigravity-acp', model: 'gemini-4-argon-high' } }) } }
     const closed = loadRegistrations({ quotaSnapshot: completeQuota }).get('antigravity-quota')!.component(props)
-    expect(texts(closed)).toEqual(['偏少'])
+    expect(texts(closed)).toEqual(['Заканчивается'])
     const bars = elements(closed).filter((item) => item.props.role === 'progressbar')
     expect(bars).toHaveLength(1)
     expect(bars[0]?.props['aria-valuenow']).toBe(12)
     const opened = loadRegistrations({ quotaSnapshot: completeQuota, stateOverrides: { 2: true } }).get('antigravity-quota')!.component(props)
     const text = texts(opened).join(' ')
-    for (const label of ['Gemini', 'Claude / GPT', 'Gemini 4 Argon', 'AI Credits', '未提供']) expect(text).toContain(label)
+    for (const label of ['Gemini', 'Claude / GPT', 'Gemini 4 Argon', 'AI Credits', 'Нет данных']) expect(text).toContain(label)
     expect(elements(opened).filter((item) => item.props.role === 'dialog')).toHaveLength(1)
     const openBars = elements(opened).filter((item) => item.props.role === 'progressbar')
     expect(openBars).toHaveLength(5)
     expect(openBars.slice(1).every((item) => (item.props.style as { height?: string }).height === '4px')).toBe(true)
-    const gemini = elements(opened).find((item) => item.props['aria-label'] === 'Gemini额度')!
+    const gemini = elements(opened).find((item) => item.props['aria-label'] === 'Квота: Gemini')!
     expect(gemini.props.style).toMatchObject({ padding: '9px 0' })
     expect(elements(gemini).some((item) => (item.props.style as { gridTemplateColumns?: string } | undefined)?.gridTemplateColumns === 'repeat(auto-fit, minmax(120px, 1fr))')).toBe(true)
   })
 
-  it('未知自定义模型不借用其它模型额度；缓存状态与禁用窗口有明确语义', () => {
+  it('Неизвестная своя модель не заимствует квоту других моделей; состояния кэша и отключённого окна имеют явную семантику', () => {
     const pill = loadRegistrations({ quotaSnapshot: { ...completeQuota, stale: true } }).get('antigravity-quota')!.component
     const tree = pill({ store: { ...modelStore('antigravity-acp'), getSnapshot: () => ({ current: { provider: 'antigravity-acp', model: 'custom-id' } }) } })
-    expect(pillLabel(tree)).toContain('额度未匹配')
-    expect(pillLabel(tree)).toContain('缓存数据')
+    expect(pillLabel(tree)).toContain('Квота не сопоставлена')
+    expect(pillLabel(tree)).toContain('кэшированные данные')
     expect(elements(tree).filter((item) => item.props.role === 'progressbar')).toHaveLength(0)
   })
 
-  it('展开后 Escape / 外部点击可关闭，卸载清理事件监听', () => {
+  it('После разворота Esc или клик вне закрывают её, при выгрузке обработчики снимаются', () => {
     const listeners = new Map<string, (event: { key?: string; target?: unknown }) => void>()
     const pill = loadRegistrations({ quotaSnapshot: completeQuota, stateOverrides: { 2: true }, listeners }).get('antigravity-quota')!.component
     pill({ store: modelStore('antigravity-acp') })
@@ -538,7 +538,7 @@ describe('额度药丸（conversation.input.right）', () => {
     expect(listeners.size).toBe(0)
   })
 
-  it('窄屏靠左的药丸展开时把弹层夹在视口内', () => {
+  it('На узком экране всплывающая панель пилюли у левого края удерживается в пределах вьюпорта', () => {
     const pill = loadRegistrations({ stateOverrides: { 2: true }, refStateBindings: { 4: 3 }, refOverrides: {
       5: { getBoundingClientRect: () => ({ right: 75, top: 760, bottom: 786 }) },
     } }).get('antigravity-quota')!.component
@@ -546,14 +546,14 @@ describe('额度药丸（conversation.input.right）', () => {
     expect(lastStateCalls).toContainEqual(expect.objectContaining({ position: 'fixed', left: 12, width: 340, bottom: 92 }))
   })
 
-  it('挂载后立即卸载不接收迟到的额度响应', async () => {
+  it('Выгрузка сразу после монтирования не принимает запоздавшие ответы квоты', async () => {
     const entry = loadRegistrations({ immediateUnmount: true }).get('antigravity-quota')!
     entry.component({ store: modelStore('antigravity-acp'), readQuota: async () => completeQuota })
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(lastStateCalls).not.toContainEqual(completeQuota)
   })
 
-  it('同 provider 切换型号时仅显示对应家族的额度条，百分比留在无障碍标签', () => {
+  it('При смене модели того же provider показывается только полоска квоты своего семейства, процент остаётся в метке доступности', () => {
     const quotaSnapshot = { status: 'ok', groups: [
       { name: 'Gemini Models', buckets: [{ name: '5h', window: '5h', remainingPct: 90 }] },
       { name: 'Gemini 4 Argon', buckets: [{ name: '5h', window: '5h', remainingPct: 2 }] },
@@ -574,10 +574,10 @@ describe('额度药丸（conversation.input.right）', () => {
     model = 'gemini-4-argon'
     expect(pillLabel(pill(props))).toContain('2%')
     model = 'server-default'
-    expect(pillLabel(pill(props))).toContain('额度未匹配')
+    expect(pillLabel(pill(props))).toContain('Квота не сопоставлена')
   })
 
-  it('官方未单列 Argon 额度时使用 Gemini 共享组，独立组存在时优先使用', () => {
+  it('Если официальная сторона не выделяет квоту Argon, используется общая группа Gemini; при наличии отдельной группы приоритет у неё', () => {
     const quotaSnapshot = { status: 'ok', groups: [
       { name: 'Gemini Models', buckets: [{ window: '5h', remainingPct: 82 }] },
       { name: 'Claude and GPT models', buckets: [{ window: '5h', remainingPct: 43 }] },
@@ -585,35 +585,35 @@ describe('额度药丸（conversation.input.right）', () => {
     const store = { ...modelStore('antigravity-acp'), getSnapshot: () => ({ current: { provider: 'antigravity-acp', model: 'gemini-4-argon-high' } }) }
     const shared = loadRegistrations({ quotaSnapshot }).get('antigravity-quota')!.component({ store })
     expect(pillLabel(shared)).toContain('82%')
-    expect(pillLabel(shared)).not.toContain('额度未知')
+    expect(pillLabel(shared)).not.toContain('Квота неизвестна')
     const separate = loadRegistrations({ quotaSnapshot: { ...quotaSnapshot, groups: [...quotaSnapshot.groups, { name: 'Gemini 4 Argon', buckets: [{ window: 'weekly', remainingPct: 12 }] }] } }).get('antigravity-quota')!.component({ store })
     expect(pillLabel(separate)).toContain('12%')
     expect(pillLabel(separate)).not.toContain('82%')
   })
 
-  it('额度百分比缺失不能显示为零额度', () => {
+  it('При отсутствии процента квоты нельзя показывать нулевую квоту', () => {
     const quotaSnapshot = { status: 'ok', groups: [{ name: 'Gemini', buckets: [{ name: '5h' }] }] }
     const pill = loadRegistrations({ quotaSnapshot }).get('antigravity-quota')!.component
     const store = { subscribe: () => () => {}, getSnapshot: () => ({ current: { provider: 'antigravity-acp', model: 'gemini-flash' } }) }
     const label = pillLabel(pill({ store, readQuota: async () => quotaSnapshot }))
-    expect(label).toContain('额度未知')
+    expect(label).toContain('Квота неизвестна')
     expect(label).not.toContain('0%')
   })
 
-  it('注册在模型选择器左侧的槽位，带稳定 id 与 order', () => {
+  it('Слот регистрируется слева от селектора моделей со стабильными id и order', () => {
     const { row } = loadPill()
     expect(row.name).toBe('conversation.input.right')
     expect(row.id).toBe('antigravity-quota')
     expect(row.order).toBeTypeOf('number')
   })
 
-  it('当前模型不是 antigravity-acp 时不渲染', () => {
+  it('Если текущая модель не antigravity-acp, ничего не рендерится', () => {
     const { component } = loadPill()
     expect(component({ store: modelStore('deepseek-official'), readQuota: async () => ({}) })).toBeNull()
     expect(component({ store: modelStore(null), readQuota: async () => ({}) })).toBeNull()
   })
 
-  it('选中 antigravity-acp 时渲染药丸并在挂载时取数', async () => {
+  it('При выборе antigravity-acp пилюля рендерится и запрашивает данные при монтировании', async () => {
     const { component } = loadPill()
     const calls: boolean[] = []
     const tree = component({
@@ -626,14 +626,14 @@ describe('额度药丸（conversation.input.right）', () => {
     await Promise.resolve()
     await Promise.resolve()
     expect(tree).not.toBeNull()
-    expect(pillLabel(tree)).toContain('额度')
+    expect(pillLabel(tree)).toContain('Чтение квоты')
     expect(calls.length).toBeGreaterThanOrEqual(1)
   })
 
-  it('取数失败降级为可读文案，不把异常抛出组件', async () => {
+  it('Сбой получения данных деградирует до читаемого текста, исключение не выбрасывается в компонент', async () => {
     const { component } = loadPill()
     const boom = async () => {
-      throw new Error('额度服务未就绪（Host 端 remote.agyQuota 未挂载）')
+      throw new Error('Служба квоты не готова (на хосте не смонтирован remote.agyQuota)')
     }
     let tree: StubElement | null = null
     expect(() => {
@@ -644,7 +644,7 @@ describe('额度药丸（conversation.input.right）', () => {
     expect(tree).not.toBeNull()
   })
 
-  it('切到其它 provider 时清掉旧额度数据（切回不闪旧值）', async () => {
+  it('При переключении на другой provider старые данные квоты очищаются (при возврате старое значение не мелькает)', async () => {
     const { component } = loadPill()
     const readQuota = async (): Promise<unknown> => ({
       status: 'ok',
@@ -655,20 +655,20 @@ describe('额度药丸（conversation.input.right）', () => {
     await Promise.resolve()
     await Promise.resolve()
     component({ store: modelStore('deepseek-official'), readQuota })
-    // 清状态走 setData(null)；修复前旧快照会一直留到下一次取数。
+    // Очистка состояния идёт через setData(null); до исправления старый снимок висел до следующего получения данных.
     expect(lastStateCalls).toContain(null)
   })
 })
 
 /**
- * 额度药丸的 remote 回包拆信封（2026-10-17 回归）。
+ * Разбор конверта ответа remote у пилюли квоты (регрессия 2026-10-17).
  *
- * 实测：Typert remote 的一元调用回包是 `{ ok, value }`（宿主上正常工作的
- * dsh-subusage 客户端同样先查 `response.ok` 再读 `response.value`）。药丸早先直接
- * `setData(结果)`，信封没拆 → `data.status` 恒为 undefined → 标签永远停在
- * 「额度…」、面板正文渲染成空。这里把「拆了」固化下来。
+ * На практике: ответ унарного вызова Typert remote — `{ ok, value }` (нормально работающий на хосте
+ * клиент dsh-subusage тоже сначала проверяет `response.ok`, затем читает `response.value`). Раньше пилюля сразу
+ * выполняла `setData(результат)`, конверт не разбирался → `data.status` всегда undefined → метка навсегда застревала на
+ * «Квота…», а тело панели рендерилось пустым. Здесь «разбор» закрепляется тестом.
  */
-describe('额度药丸：remote 回包拆信封', () => {
+describe('Пилюля квоты: разбор конверта ответа remote', () => {
   const snapshot = {
     status: 'ok',
     updatedAt: '2026-10-17T00:00:00.000Z',
@@ -681,39 +681,39 @@ describe('额度药丸：remote 回包拆信封', () => {
     ],
   }
 
-  /** 等两轮微任务，让 readQuota → setData 链路跑完。 */
+  /** Ждём два раунда микрозадач, чтобы цепочка readQuota → setData завершилась. */
   const settle = async (): Promise<void> => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     await new Promise((resolve) => setTimeout(resolve, 0))
   }
 
-  it('ok 信封：写入 state 的是 value 本身，而不是信封', async () => {
+  it('Конверт ok: в state пишется само value, а не конверт', async () => {
     const entry = loadRegistrations({ quotaRead: async () => ({ ok: true, value: snapshot }), quotaProvider: 'antigravity-acp' }).get('antigravity-quota')
-    if (!entry) throw new Error('未注册额度药丸')
-    // 药丸的 readQuota 来自槽位注入（与真实宿主一致）：先取注入面，再以它渲染。
+    if (!entry) throw new Error('Пилюля квоты не зарегистрирована')
+    // readQuota пилюли приходит из внедрения слота (как в настоящем хосте): сначала берётся внедрённая поверхность, затем по ней идёт рендер.
     const inject = entry.row.inject
-    if (typeof inject !== 'function') throw new Error('额度药丸槽位未声明 inject')
+    if (typeof inject !== 'function') throw new Error('Слот пилюли квоты не объявляет inject')
     const props = inject('session-1') as {
       store: unknown
       readQuota: (force?: boolean) => Promise<unknown>
     }
     entry.component(props)
     await settle()
-    // 断言：写进 state 的是拆开后的快照（带 status/groups），而不是 { ok, value } 信封。
+    // Проверка: в state пишется разобранный снимок (с status/groups), а не конверт { ok, value }.
     const written = [...lastStateCalls].reverse().find((value) => value !== null && typeof value === 'object' && 'status' in value) as Record<string, unknown>
     expect(written.status).toBe('ok')
     expect(written.groups).toEqual(snapshot.groups)
     expect(written).not.toHaveProperty('ok')
   })
 
-  it('失败信封：失败调用不通知其它药丸覆盖成功快照', async () => {
+  it('Конверт с ошибкой: неудачный вызов не уведомляет другие пилюли перекрыть успешный снимок', async () => {
     const entry = loadRegistrations({
       quotaRead: async () => ({ ok: false, error: { message: 'remote denied' } }),
       quotaProvider: 'antigravity-acp',
     }).get('antigravity-quota')
-    if (!entry) throw new Error('未注册额度药丸')
+    if (!entry) throw new Error('Пилюля квоты не зарегистрирована')
     const inject = entry.row.inject
-    if (typeof inject !== 'function') throw new Error('额度药丸槽位未声明 inject')
+    if (typeof inject !== 'function') throw new Error('Слот пилюли квоты не объявляет inject')
     const props = inject('session-1') as {
       store: unknown
       readQuota: ((force?: boolean) => Promise<unknown>) & { subscribe(listener: (value: unknown) => void): () => void }
@@ -727,15 +727,15 @@ describe('额度药丸：remote 回包拆信封', () => {
 })
 
 /**
- * 贡献型 remote 的客户端挂载（2026-10-17 回归）。
+ * Монтирование вкладного remote на клиенте (регрессия 2026-10-17).
  *
- * 实测契约（对照同宿主上正常工作的 dsh-subusage）：贡献型 remote 必须在客户端显式
- * `ctx.remote.$mount({ package, descriptors })`，之后 `ctx.get("remote.<ns>")` 才查得到。
- * 只做 Host 侧注册而漏挂载 → 药丸永远等不到服务（空着）；把 `remote.<ns>` 写进 inject
- * 等它出现 → 注入永不满足，**药丸彻底消失**。两条都踩过，这里把它们钉住。
+ * Практический контракт (в сравнении с нормально работающим на том же хосте dsh-subusage): вкладной remote должен на клиенте явно
+ * выполнить `ctx.remote.$mount({ package, descriptors })`, и только затем `ctx.get("remote.<ns>")` его находит.
+ * Регистрация только на стороне Host без монтирования → пилюля никогда не дождётся службы (пусто); внесение `remote.<ns>` в inject
+ * в ожидании его появления → внедрение никогда не удовлетворится, **пилюля исчезает полностью**. Оба случая уже случались, здесь они зафиксированы.
  */
-describe('额度药丸：remote 客户端挂载', () => {
-  it('apply 时以本包名义 $mount，且 descriptor 指向 agyQuota/read', () => {
+describe('Пилюля квоты: монтирование клиента remote', () => {
+  it('При apply выполняется $mount от имени этого пакета, а descriptor указывает на agyQuota/read', () => {
     loadRegistrations()
     expect(lastMountCalls).toHaveLength(1)
     const call = lastMountCalls[0]!
@@ -751,10 +751,10 @@ describe('额度药丸：remote 客户端挂载', () => {
     expect(call.descriptors?.[0]?.method).toBe('read')
   })
 
-  it('药丸的 inject 不得依赖 remote.agyQuota（否则注入永不满足、药丸消失）', () => {
+  it('inject пилюли не должен зависеть от remote.agyQuota (иначе внедрение никогда не выполнится и пилюля исчезнет)', () => {
     loadRegistrations()
     const requiresRemote = lastInjectDeps.some((deps) => deps.includes('remote.agyQuota'))
-    expect(requiresRemote, `实际声明：${JSON.stringify(lastInjectDeps)}`).toBe(false)
+    expect(requiresRemote, `Фактическое объявление: ${JSON.stringify(lastInjectDeps)}`).toBe(false)
     const registersPillWithoutRemote = lastInjectDeps.some(
       (deps) => deps.includes('slots') && deps.includes('modelDirectories'),
     )

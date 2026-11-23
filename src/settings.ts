@@ -1,20 +1,21 @@
 /**
- * 插件配置接口与 schemastery Schema。
- * schema 写法对准已安装 @deepseek-ai/schemastery 3.18.x 的实际导出。
+ * Интерфейс конфигурации плагина и schemastery Schema.
+ * Запись schema соответствует фактическим экспортам установленного
+ * @deepseek-ai/schemastery 3.18.x.
  */
 import Schema from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
 import { DEFAULT_ACP_SERVER_VERSION } from './runtime/binary.js'
 
-/** 单个模型目录条目上的用户设置；键是 DSH 模型选择器里的模型 ID。 */
+/** Пользовательские настройки одной записи каталога моделей; ключ — ID модели в выборе моделей DSH. */
 export interface ModelOverride {
-  /** 是否出现在 DSH 模型选择器；省略等同启用。停用不删除目录条目，仍可被会话请求。 */
+  /** Показывать ли в выборе моделей DSH; отсутствие поля означает «включено». Отключение не удаляет запись каталога — её по-прежнему может запросить сессия. */
   enabled?: boolean
-  /** 该模型的默认思考档位；未在 DSH 思考强度菜单选择时使用，省略按官方默认（medium）。 */
+  /** Уровень рассуждений по умолчанию для этой модели; используется, когда в меню силы рассуждений DSH ничего не выбрано, при отсутствии — официальный по умолчанию (medium). */
   effort?: 'low' | 'medium' | 'high'
-  /** 显示名覆盖；省略用官方目录名称。 */
+  /** Переопределение отображаемого имени; при отсутствии берётся официальное имя каталога. */
   name?: string
-  /** 映射到官方模型 ID，原样写入 ACP 会话，优先于家族 + 档位路由。 */
+  /** Сопоставление с официальным ID модели: пишется в ACP-сессию как есть и приоритетнее маршрутизации «семейство + уровень». */
   target?: string
 }
 
@@ -25,79 +26,93 @@ export interface AntigravityHostConfig {
   queueTimeoutMs?: number
   /** Explicit official CLI path, re-detected for manual reads. */
   agyCliPath?: string
-  /** 插件启用时提前启动 ACP 连接并保留给聊天使用；不发送模型消息。 */
+  /** Предварительно запускать ACP-соединение при включении плагина и держать его для чата; сообщения модели при этом не отправляются. */
   autoWarmup?: boolean
-  /** 官方 agy-acp-server 可执行文件路径；优先级高于 AGY_ACP_BIN 与自动下载。 */
+  /** Путь к официальному исполняемому файлу agy-acp-server; приоритетнее AGY_ACP_BIN и автозагрузки. */
   binaryPath?: string
-  /** 未找到本地二进制时是否自动从 dl.google.com 下载（默认 true）。 */
+  /** Скачивать ли автоматически с dl.google.com, если локальный бинарник не найден (по умолчанию true). */
   autoDownload?: boolean
-  /** 传给 ACP server 的额外命令行参数。 */
+  /** Дополнительные аргументы командной строки, передаваемые ACP server. */
   extraArgs?: string[]
-  /** 自动下载的目标版本（默认 1.5.2）。 */
+  /** Целевая версия автозагрузки (по умолчанию 1.5.2). */
   acpVersion?: string
-  /** 单个 ACP 请求默认超时（毫秒）。 */
+  /** Таймаут одного ACP-запроса по умолчанию (мс). */
   requestTimeoutMs?: number
-  /** initialize 握手等待上限（毫秒）；官方进程冷启动可达 1 分钟。 */
+  /** Предел ожидания рукопожатия initialize (мс); холодный старт официального процесса может занимать до 1 минуты. */
   handshakeTimeoutMs?: number
   /**
-   * authenticate（oauth-personal，需人工在浏览器完成授权）的等待上限（毫秒）。
-   * 独立于 requestTimeoutMs，默认 5 分钟。
+   * Предел ожидания authenticate (oauth-personal; требуется ручное завершение
+   * авторизации в браузере), мс. Не зависит от requestTimeoutMs, по умолчанию
+   * 5 минут.
    */
   authTimeoutMs?: number
-  /** 单轮 session/prompt 的等待上限（毫秒）；ACP 回合可能很长，默认 30 分钟。 */
+  /** Предел ожидания одного session/prompt (мс); ACP-раунд может быть долгим, по умолчанию 30 минут. */
   promptTimeoutMs?: number
-  /** 并发 MCP tools/call 的聚合窗口（毫秒），决定同一轮携带多少 tool-call block。 */
+  /** Окно агрегации параллельных MCP tools/call (мс): определяет, сколько tool-call block несёт один раунд. */
   bridgeParkSettleMs?: number
   /**
-   * 按模型 ID 的目录设置：是否出现在 DSH 模型选择器、默认思考档位、显示名、
-   * 官方模型 ID 映射。只作用于目录中已存在的条目，不新增自造模型。
+   * Настройки каталога по ID модели: показывать ли в выборе моделей DSH,
+   * уровень рассуждений по умолчанию, отображаемое имя, сопоставление с
+   * официальным ID модели. Действуют только на существующие записи каталога и
+   * не создают собственных моделей.
    */
   modelOverrides?: Record<string, ModelOverride>
   /**
-   * 官方进程出网代理（如 http://127.0.0.1:7890）。留空继承宿主代理，宿主未配置才直连；
-   * 填入后同时注入大小写两套 *_PROXY 与 NO_PROXY。
+   * Прокси выхода в сеть официального процесса (например http://127.0.0.1:7890).
+   * Пусто — наследуется прокси хоста, прямое соединение только если хост тоже не
+   * настроен; после заполнения внедряются оба регистра *_PROXY и NO_PROXY.
    */
   proxyUrl?: string
   /**
-   * 代理排除列表（逗号分隔）。localhost/127.0.0.1/::1 始终自动排除，
-   * 因为私有 MCP 桥与 OAuth 回调都在 loopback 上。
+   * Список исключений прокси (через запятую). localhost/127.0.0.1/::1 исключаются
+   * всегда, потому что приватный MCP-мост и OAuth-колбэк работают на loopback.
    */
   proxyBypass?: string
   /**
-   * 复用同一个 ACP 会话：同一 DSH 对话的后续回合只发送新增消息，不再每轮
-   * `session/new` 并重放全部历史。历史被压缩/回退、模型或工具目录变化时
-   * 仍会受控重建。关闭后回到「每轮新会话 + 全量重放」的旧行为。
+   * Переиспользовать одну ACP-сессию: последующие раунды того же диалога DSH
+   * отправляют только новые сообщения, а не `session/new` с полным повтором
+   * истории каждый раунд. При сжатии/откате истории, смене модели или каталога
+   * инструментов сессия всё равно контролируемо пересоздаётся. Отключено —
+   * прежнее поведение «новая сессия + полный повтор каждый раунд».
    */
   reuseSessions?: boolean
   /**
-   * 跨进程恢复 ACP 会话：插件/宿主重启后，若上次留下会话映射，尝试用
-   * `session/load` 恢复该对话而不是从零重建。依赖 agent 的 `loadSession`
-   * 能力；agent 侧历史可能与 DSH 当前历史不一致，失败时自动回退重建。
+   * Восстановление ACP-сессии между процессами: после перезапуска плагина/хоста,
+   * если осталось сохранённое сопоставление сессии, попытаться восстановить диалог
+   * через `session/load`, а не строить его с нуля. Зависит от способности
+   * `loadSession` агента; история на стороне агента может расходиться с текущей
+   * историей DSH, при сбое автоматический откат к пересозданию.
    */
   resumeSessions?: boolean
   /**
-   * 用户取消（停止按钮）后是否保留官方进程：默认关闭（立即回收，下一轮冷启动）。
-   * 开启后先等 `cancelGraceMs` 让 agent 确认停止；确认了就只丢弃会话、保留进程。
+   * Сохранять ли официальный процесс после отмены пользователем (кнопка «Стоп»):
+   * по умолчанию выключено (сразу освобождается, следующий раунд — холодный старт).
+   * После включения сначала ждём `cancelGraceMs`, чтобы агент подтвердил остановку;
+   * подтвердил — отбрасываем только сессию, процесс оставляем.
    */
   keepProcessAfterCancel?: boolean
-  /** 取消后的确认宽限（毫秒）；0 表示不等待、立即回收。 */
+  /** Льготное время подтверждения после отмены (мс); 0 — не ждать и сразу освободить. */
   cancelGraceMs?: number
-  /** 保留进程的最长空闲时间（毫秒），超时回收；0 表示不设上限。 */
+  /** Максимальное время простоя сохраняемого процесса (мс), по истечении освобождается; 0 — без предела. */
   idleRecycleMs?: number
   /**
-   * 代理模式开关（默认关闭）：开启后本 bundle 的第二行组件
-   * `antigravity-proxy-router` 接管模型生成——直接持有 OAuth 凭据、
-   * 以 agy CLI 线身份直连 Cloud Code Assist，不再经过官方 ACP 进程；
-   * 同时宿主行注销 `antigravity-acp` 路由，两种模式互斥。
-   * 关闭（默认）时一切行为与现在相同：生成走官方 ACP。
+   * Переключатель режима прокси (по умолчанию выключен): после включения
+   * генерацию моделей берёт на себя второй компонент этого bundle —
+   * `antigravity-proxy-router`: он сам держит учётные данные OAuth и подключается
+   * к Cloud Code Assist под идентичностью линии agy CLI, минуя официальный
+   * процесс ACP; одновременно строка хоста снимает маршрут `antigravity-acp`,
+   * режимы взаимоисключающи. При выключении (по умолчанию) поведение прежнее:
+   * генерация идёт через официальный ACP.
    */
   proxyMode?: boolean
   /**
-   * 是否允许额度取数调用本机官方 agy CLI（默认关闭）。
-   * 关闭时任何模式都不 spawn agy：代理模式套餐额度用代理账户，ACP 模式走
-   * Cloud Code Assist HTTP，AI Credits 不查询。
-   * 开启后 ACP 模式才运行 `agy -p /usage` 与 `agy -p /credits`；代理模式
-   * 套餐额度仍用代理账户，只有 AI Credits 调用 `agy -p /credits`。
+   * Разрешать ли получению квоты вызывать локальный официальный agy CLI
+   * (по умолчанию выключено). Пока выключено, ни один режим не запускает agy:
+   * квота тарифа в режиме прокси берётся из аккаунта прокси, режим ACP идёт
+   * через Cloud Code Assist HTTP, AI Credits не запрашиваются. После включения
+   * режим ACP запускает `agy -p /usage` и `agy -p /credits`; в режиме прокси
+   * квота тарифа по-прежнему берётся из аккаунта прокси, а `agy -p /credits`
+   * вызывается только для AI Credits.
    */
   cliQuotaEnabled?: boolean
 }
@@ -137,51 +152,52 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
   }
 }
 
-/** 官方思考档位；与 runtime/agy-cli.ts 的 AGY_REASONING_EFFORTS 一致。 */
+/** Официальные уровни рассуждений; совпадают с AGY_REASONING_EFFORTS в runtime/agy-cli.ts. */
 export const MODEL_EFFORTS = ['low', 'medium', 'high'] as const
 
 /**
- * modelOverrides 的 schema。
+ * schema для modelOverrides.
  *
- * TS2742 规避：`Schema.dict` 的推断类型引用 schemastery 依赖的 cosmokit
- * `Dict`；npm ci 在版本分叉时会把 cosmokit 嵌套进
- * `@deepseek-ai/schemastery/node_modules`，导出类型无法命名该路径（本机
- * 扁平提升才看不出来）。末尾的显式标注把 Config 的类型收敛到本包
- * `ModelOverride`，只经过可移植路径。
+ * Обход TS2742: выведенный тип `Schema.dict` ссылается на cosmokit `Dict`, от
+ * которого зависит schemastery; npm ci при расхождении версий вкладывает
+ * cosmokit в `@deepseek-ai/schemastery/node_modules`, и экспортируемый тип не
+ * может назвать этот путь (при плоском подъёме на этой машине это незаметно).
+ * Явная аннотация в конце сводит тип Config к `ModelOverride` этого пакета и
+ * проходит только через переносимые пути.
  */
 const ModelOverrideSchema = Schema.object({
-  enabled: Schema.boolean().default(true).description('是否出现在 DSH 模型选择器'),
-  effort: Schema.union(MODEL_EFFORTS).description('默认思考档位：low / medium / high'),
-  name: Schema.string().description('显示名覆盖'),
-  target: Schema.string().description('映射到的官方模型 ID，优先于家族 + 档位路由'),
+  enabled: Schema.boolean().default(true).description('Показывать в выборе моделей DSH'),
+  effort: Schema.union(MODEL_EFFORTS).description('Уровень рассуждений по умолчанию: low / medium / high'),
+  name: Schema.string().description('Переопределение отображаемого имени'),
+  target: Schema.string().description('Официальный ID модели для сопоставления; приоритетнее маршрутизации «семейство + уровень»'),
 })
 
 export const Config = Schema.object({
-  maxConcurrentSessions: Schema.natural().min(1).max(4).default(2).description('最大并发 ACP 连接数（1–4），按需启动；不同对话互不占用工具审批回合'),
-  queueTimeoutMs: Schema.natural().min(1000).default(120000).description('等待空闲 ACP 连接的最长时间（毫秒），排队期间可取消'),
-  agyCliPath: Schema.string().volatile().description('官方 agy CLI 路径；留空依次查 AGY_CLI_BIN、PATH 和默认安装目录'),
-  autoWarmup: Schema.boolean().default(true).volatile().description('插件启用时预热并保留 ACP 连接，减少首次聊天启动等待；复用本机登录态，不发送模型消息'),
-  binaryPath: Schema.string().description('官方 agy-acp-server 可执行文件路径；留空则按 AGY_ACP_BIN → 缓存 → 自动下载解析'),
-  autoDownload: Schema.boolean().default(true).description('未找到本地二进制时自动从 dl.google.com 下载（仅 https + 官方域名 + 拒绝重定向）'),
-  extraArgs: Schema.array(Schema.string()).default([]).description('传给 ACP server 的额外命令行参数'),
-  acpVersion: Schema.string().default(DEFAULT_ACP_SERVER_VERSION).description('自动下载的 ACP server 版本'),
-  requestTimeoutMs: Schema.natural().default(30_000).description('单个 ACP 请求默认超时（毫秒）'),
-  handshakeTimeoutMs: Schema.natural().min(1000).default(120_000).description('initialize 握手等待上限（毫秒）；官方进程冷启动（解压、杀软扫描）可能超过 1 分钟'),
-  authTimeoutMs: Schema.natural().default(300_000).description('authenticate（需人工在浏览器完成 OAuth 授权）的等待上限（毫秒）'),
-  promptTimeoutMs: Schema.natural().default(1_800_000).description('单轮 session/prompt 的等待上限（毫秒）'),
-  bridgeParkSettleMs: Schema.natural().default(50).description('并发 MCP tools/call 的聚合窗口（毫秒）'),
-  modelOverrides: Schema.dict(ModelOverrideSchema).default({}).volatile().description('按模型 ID 的目录设置（是否显示、默认思考档位、显示名、官方模型 ID 映射）；只作用于目录中已存在的模型') as Schema<
+  maxConcurrentSessions: Schema.natural().min(1).max(4).default(2).description('Максимум одновременных ACP-соединений (1–4), запускаются по требованию; разные диалоги не занимают раунд подтверждения инструментов друг друга'),
+  queueTimeoutMs: Schema.natural().min(1000).default(120000).description('Максимальное время ожидания свободного ACP-соединения (мс); в очереди можно отменить'),
+  agyCliPath: Schema.string().volatile().description('Путь к официальному agy CLI; пусто — последовательно проверяются AGY_CLI_BIN, PATH и каталог установки по умолчанию'),
+  autoWarmup: Schema.boolean().default(true).volatile().description('Прогревать и держать ACP-соединение при включении плагина, чтобы сократить ожидание первого чата; использует локальное состояние входа и не отправляет сообщения модели'),
+  binaryPath: Schema.string().description('Путь к официальному исполняемому файлу agy-acp-server; пусто — разбор по AGY_ACP_BIN → кэш → автозагрузка'),
+  autoDownload: Schema.boolean().default(true).description('Скачивать автоматически с dl.google.com, если локальный бинарник не найден (только https + официальный домен + запрет редиректов)'),
+  extraArgs: Schema.array(Schema.string()).default([]).description('Дополнительные аргументы командной строки для ACP server'),
+  acpVersion: Schema.string().default(DEFAULT_ACP_SERVER_VERSION).description('Версия ACP server для автозагрузки'),
+  requestTimeoutMs: Schema.natural().default(30_000).description('Таймаут одного ACP-запроса по умолчанию (мс)'),
+  handshakeTimeoutMs: Schema.natural().min(1000).default(120_000).description('Предел ожидания рукопожатия initialize (мс); холодный старт официального процесса (распаковка, антивирусное сканирование) может превысить 1 минуту'),
+  authTimeoutMs: Schema.natural().default(300_000).description('Предел ожидания authenticate (требуется ручное завершение OAuth-авторизации в браузере), мс'),
+  promptTimeoutMs: Schema.natural().default(1_800_000).description('Предел ожидания одного session/prompt (мс)'),
+  bridgeParkSettleMs: Schema.natural().default(50).description('Окно агрегации параллельных MCP tools/call (мс)'),
+  modelOverrides: Schema.dict(ModelOverrideSchema).default({}).volatile().description('Настройки каталога по ID модели (показывать, уровень рассуждений по умолчанию, отображаемое имя, сопоставление с официальным ID модели); действуют только на существующие модели каталога') as Schema<
     Record<string, ModelOverride>,
     Record<string, ModelOverride>,
     'volatile-defined'
   >,
-  proxyUrl: Schema.string().volatile().description('官方进程出网代理，如 http://127.0.0.1:7890（缺 scheme 按 http 处理）。留空继承宿主代理，宿主也未配置时才直连'),
-  proxyBypass: Schema.string().volatile().description('代理排除列表，逗号分隔，如 example.internal,*.internal；不支持 CIDR。localhost/127.0.0.1/::1 始终自动排除'),
-  reuseSessions: Schema.boolean().default(true).volatile().description('复用同一个 ACP 会话，后续回合只发送新增消息；历史被压缩/回退或模型、工具目录变化时自动重建。关闭则每轮新会话并重放全部历史'),
-  resumeSessions: Schema.boolean().default(false).volatile().description('重启后尝试用 session/load 恢复上次的 ACP 会话；依赖 agent 的 loadSession 能力，恢复失败会自动重建'),
-  keepProcessAfterCancel: Schema.boolean().default(false).volatile().description('用户取消后保留官方进程：宽限内确认 agent 已停止就只丢弃会话，下一轮不必冷启动；默认关闭'),
-  cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('取消后等待 agent 确认停止的上限（毫秒）；0 表示不等待、立即回收'),
-  idleRecycleMs: Schema.natural().max(3_600_000).default(300_000).volatile().description('保留进程的最长空闲时间（毫秒），超时回收；0 表示不设上限。默认 5 分钟是本插件的资源回收策略，不代表上游缓存 TTL'),
-  proxyMode: Schema.boolean().default(false).volatile().description('代理模式（默认关闭）：开启后模型生成改由本 bundle 的代理路由直连上游（自有 OAuth 登录态 + agy 线身份），并停用官方 ACP 路由；关闭恢复 ACP 模式'),
-  cliQuotaEnabled: Schema.boolean().default(false).volatile().description('允许额度取数调用本机 agy CLI（默认关闭）。关闭时不启动 agy，套餐额度走内置直连，AI Credits 不查询。开启后 ACP 模式运行 agy -p /usage 与 agy -p /credits；代理模式套餐额度仍用代理账户，仅 AI Credits 调用 agy -p /credits'),
+  proxyUrl: Schema.string().volatile().description('Прокси выхода в сеть официального процесса, например http://127.0.0.1:7890 (без scheme считается http). Пусто — наследуется прокси хоста, прямое соединение только если хост тоже не настроен'),
+  proxyBypass: Schema.string().volatile().description('Список исключений прокси через запятую, например example.internal,*.internal; CIDR не поддерживается. localhost/127.0.0.1/::1 исключаются всегда'),
+  reuseSessions: Schema.boolean().default(true).volatile().description('Переиспользовать одну ACP-сессию: последующие раунды отправляют только новые сообщения; при сжатии/откате истории или смене модели и каталога инструментов сессия пересоздаётся автоматически. Отключено — новая сессия и полный повтор истории каждый раунд'),
+  resumeSessions: Schema.boolean().default(false).volatile().description('После перезапуска пытаться восстановить прошлую ACP-сессию через session/load; зависит от способности loadSession агента, при сбое автоматическое пересоздание'),
+  keepProcessAfterCancel: Schema.boolean().default(false).volatile().description('Сохранять официальный процесс после отмены пользователем: если в пределах льготного времени агент подтвердил остановку, отбрасывается только сессия и следующий раунд не требует холодного старта; по умолчанию выключено'),
+  cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('Предел ожидания подтверждения остановки агентом после отмены (мс); 0 — не ждать и сразу освободить'),
+  idleRecycleMs: Schema.natural().max(3_600_000).default(300_000).volatile().description('Максимальное время простоя сохраняемого процесса (мс), по истечении освобождается; 0 — без предела. Значение по умолчанию 5 минут — политика освобождения ресурсов этого плагина, а не TTL кэша вышестоящего API'),
+  proxyMode: Schema.boolean().default(false).volatile().description('Режим прокси (по умолчанию выключен): после включения генерация моделей идёт через маршрут прокси этого bundle напрямую к вышестоящему API (собственное состояние входа OAuth + идентичность линии agy), а официальный маршрут ACP снимается; выключение возвращает режим ACP'),
+  cliQuotaEnabled: Schema.boolean().default(false).volatile().description('Разрешать получению квоты вызывать локальный agy CLI (по умолчанию выключено). Пока выключено, agy не запускается, квота тарифа берётся из встроенного прямого соединения, AI Credits не запрашиваются. После включения режим ACP запускает agy -p /usage и agy -p /credits; в режиме прокси квота тарифа по-прежнему берётся из аккаунта прокси, и только AI Credits вызывает agy -p /credits'),
 })

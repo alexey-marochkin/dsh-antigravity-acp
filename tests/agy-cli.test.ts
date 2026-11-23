@@ -1,7 +1,7 @@
 /**
- * 官方 agy CLI 只读取数通道（src/runtime/agy-cli.ts）的单元测试：
- * 假 CliRun，不 spawn 任何进程。夹具取自 2026-10-16 真实探针输出的**形态**，
- * 数值为虚构，不含任何凭据。
+ * Юнит-тесты канала только для чтения официального agy CLI (src/runtime/agy-cli.ts):
+ * Фальшивый CliRun, процессы не запускаются. Фикстуры повторяют **форму** реального вывода зонда от 2026-10-16,
+ * значения вымышлены и не содержат учётных данных.
  */
 import { describe, expect, it } from 'vitest'
 import {
@@ -21,7 +21,7 @@ import {
 } from '../src/runtime/agy-cli.js'
 import type { CliRun, CliRunResult } from '../src/runtime/agy-cli.js'
 
-/** 真实 `agy models` 输出形态（id<TAB>名称）。 */
+/** Форма реального вывода `agy models` (id<TAB>имя). */
 const MODELS_TSV = [
   'gemini-4-argon-medium\tGemini 4 Argon (Medium)',
   'gemini-4-argon-high\tGemini 4 Argon (High)',
@@ -30,7 +30,7 @@ const MODELS_TSV = [
   'gpt-oss-120b-medium\tGPT-OSS 120B (Medium)',
 ].join('\n')
 
-/** 真实 `-p /usage --output-format json` 输出形态（字段名与官方一致）。 */
+/** Форма реального вывода `-p /usage --output-format json` (имена полей совпадают с официальными). */
 const USAGE_JSON = {
   conversation_id: '',
   status: 'SUCCESS',
@@ -75,10 +75,10 @@ const USAGE_JSON = {
   },
 }
 
-/** 取数组元素；测试里缺位即失败，避免 noUncheckedIndexedAccess 噪声。 */
+/** Берёт элемент массива; в тестах отсутствие сразу проваливает тест, чтобы не ловить шум noUncheckedIndexedAccess. */
 function at<T>(list: readonly T[], index: number): T {
   const value = list[index]
-  if (value === undefined) throw new Error(`索引 ${index} 不存在`)
+  if (value === undefined) throw new Error(`Индекс ${index} не существует`)
   return value
 }
 
@@ -93,8 +93,8 @@ function fakeRun(responses: Record<string, Partial<CliRunResult>>): { run: CliRu
   return { run, calls }
 }
 
-describe('agy models 解析', () => {
-  it('解析 id/名称并去重，缺名称时用 id 兜底', () => {
+describe('Разбор agy models', () => {
+  it('Разбор id/имени с дедупликацией; при отсутствии имени используется id', () => {
     const models = parseAgyModels(`${MODELS_TSV}\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\nno-tab-id\n`)
     expect(models.map((m) => m.id)).toEqual([
       'gemini-4-argon-medium',
@@ -108,21 +108,21 @@ describe('agy models 解析', () => {
     expect(models.at(-1)?.name).toBe('no-tab-id')
   })
 
-  it('Opus 5.5 / Sonnet 5.5 / Argon 都在官方清单里（用户点名要进选择器的型号）', () => {
+  it('Opus 5.5 / Sonnet 5.5 / Argon есть в официальном списке (модели, которые пользователь просил включить в селектор)', () => {
     const ids = parseAgyModels(MODELS_TSV).map((m) => m.id)
     expect(ids).toContain('claude-opus-5-5-low')
     expect(ids).toContain('claude-sonnet-5-5-medium')
     expect(ids).toContain('gemini-4-argon-high')
   })
 
-  it('空输出返回空数组', () => {
+  it('Пустой вывод даёт пустой массив', () => {
     expect(parseAgyModels('')).toEqual([])
     expect(parseAgyModels('\n  \n')).toEqual([])
   })
 })
 
-describe('agy /usage 解析', () => {
-  it('从 command.data.groups 映射分组/额度窗', () => {
+describe('Разбор agy /usage', () => {
+  it('Группы и окна квоты отображаются из command.data.groups', () => {
     const groups = parseAgyUsage(USAGE_JSON)
     expect(groups).toHaveLength(2)
     expect(at(groups, 0).name).toBe('Gemini Models')
@@ -132,7 +132,7 @@ describe('agy /usage 解析', () => {
     expect(at(at(groups, 0).buckets, 1).window).toBe('5h')
   })
 
-  it('remaining_fraction 越界/缺失时不编造百分比', () => {
+  it('При выходе remaining_fraction за границы или его отсутствии процент не выдумывается', () => {
     const groups = parseAgyUsage({
       command: { data: { groups: [{ name: 'G', buckets: [{ id: 'a', remaining_fraction: 1.5 }, { id: 'b' }] }] } },
     })
@@ -140,7 +140,7 @@ describe('agy /usage 解析', () => {
     expect(at(at(groups, 0).buckets, 1).remainingPct).toBeUndefined()
   })
 
-  it('非法负载返回空组而不是抛错', () => {
+  it('Некорректная нагрузка возвращает пустую группу, а не ошибку', () => {
     expect(parseAgyUsage(null)).toEqual([])
     expect(parseAgyUsage({})).toEqual([])
     expect(parseAgyUsage({ command: {} })).toEqual([])
@@ -148,14 +148,14 @@ describe('agy /usage 解析', () => {
 })
 
 describe('fetchAgyUsage', () => {
-  it('成功路径：解析 groups 并保持 ok 快照', async () => {
+  it('Успешный путь: groups разбираются, снимок остаётся ok', async () => {
     const { run } = fakeRun({ '-p /usage --output-format json': { stdout: JSON.stringify(USAGE_JSON) } })
     const snapshot = await fetchAgyUsage(run, 'C:\\agy\\bin\\agy.exe')
     expect(snapshot.status).toBe('ok')
     expect(at(at(snapshot.groups, 0).buckets, 0).window).toBe('weekly')
   })
 
-  it('应用层失败或错误的本地命令不能当成有效额度', async () => {
+  it('Сбой уровня приложения или ошибочная локальная команда не считаются валидной квотой', async () => {
     for (const payload of [
       { ...USAGE_JSON, status: 'ERROR' },
       { ...USAGE_JSON, command: { ...USAGE_JSON.command, name: 'credits' } },
@@ -164,11 +164,11 @@ describe('fetchAgyUsage', () => {
       const snapshot = await fetchAgyUsage(run, 'x')
       expect(snapshot.status).toBe('error')
       expect(snapshot.groups).toEqual([])
-      expect(snapshot.error?.message).toContain('未返回成功')
+      expect(snapshot.error?.message).toContain('не вернул успешный локальный отчёт')
     }
   })
 
-  it('非零退出码折叠为可读错误', async () => {
+  it('Ненулевой код выхода сворачивается в читаемую ошибку', async () => {
     const { run } = fakeRun({ '-p /usage --output-format json': { exitCode: 2, stderr: 'boom' } })
     const snapshot = await fetchAgyUsage(run, 'C:\\agy\\bin\\agy.exe')
     expect(snapshot.status).toBe('error')
@@ -176,14 +176,14 @@ describe('fetchAgyUsage', () => {
     expect(snapshot.error?.message).toContain('boom')
   })
 
-  it('输出不是 JSON / 没有额度分组时折叠为错误', async () => {
+  it('Если вывод не JSON или в нём нет групп квоты, это сворачивается в ошибку', async () => {
     const { run } = fakeRun({ '-p /usage --output-format json': { stdout: '<html>oops</html>' } })
     expect((await fetchAgyUsage(run, 'x')).status).toBe('error')
     const { run: empty } = fakeRun({ '-p /usage --output-format json': { stdout: '{"command":{"data":{"groups":[]}}}' } })
     expect((await fetchAgyUsage(empty, 'x')).status).toBe('error')
   })
 
-  it('spawn 异常折叠为错误（含脱敏）', async () => {
+  it('Исключение spawn сворачивается в ошибку (с обезличиванием)', async () => {
     const run: CliRun = async () => {
       throw new Error('spawn Bearer ya29.secret-token-value failed')
     }
@@ -194,14 +194,14 @@ describe('fetchAgyUsage', () => {
 })
 
 describe('fetchAgyModels', () => {
-  it('成功解析官方清单', async () => {
+  it('Успешный разбор официального списка', async () => {
     const { run, calls } = fakeRun({ models: { stdout: MODELS_TSV } })
     const models = await fetchAgyModels(run, 'C:\\agy\\bin\\agy.exe')
     expect(models.map((m) => m.id)).toContain('claude-opus-5-5-low')
     expect(at(calls, 0)).toEqual(['C:\\agy\\bin\\agy.exe', 'models'])
   })
 
-  it('失败/空输出抛 AgyCliError', async () => {
+  it('Сбой или пустой вывод выбрасывают AgyCliError', async () => {
     const { run } = fakeRun({ models: { exitCode: 1, stderr: 'nope' } })
     await expect(fetchAgyModels(run, 'x')).rejects.toBeInstanceOf(AgyCliError)
     const { run: empty } = fakeRun({ models: { stdout: '' } })
@@ -209,7 +209,7 @@ describe('fetchAgyModels', () => {
   })
 })
 
-describe('家族折叠与思考强度路由', () => {
+describe('Свёртка в семейства и маршрутизация силы рассуждений', () => {
   const RAW = parseAgyModels([
     'gemini-4-argon-medium\tGemini 4 Argon (Medium)',
     'gemini-4-argon-high\tGemini 4 Argon (High)',
@@ -226,7 +226,7 @@ describe('家族折叠与思考强度路由', () => {
     'gpt-oss-120b-medium\tGPT-OSS 120B (Medium)',
   ].join('\n'))
 
-  it('档位 id 折叠成家族：选择器只出家族，不把思考强度放进模型', () => {
+  it('id уровней сворачиваются в семейства: селектор показывает только семьи, сила рассуждений не выносится в модель', () => {
     const { models } = foldAgyModelFamilies(RAW)
     expect(models.map((m) => m.id)).toEqual([
       'gemini-4-argon',
@@ -242,26 +242,26 @@ describe('家族折叠与思考强度路由', () => {
     ])
   })
 
-  it('gpt-oss-120b 整族排除（临近下架，用户指示不进选择器）', () => {
+  it('Всё семейство gpt-oss-120b исключено (близко к снятию, пользователь просил не включать в селектор)', () => {
     expect(AGY_MODEL_EXCLUDED_FAMILIES.has('gpt-oss-120b')).toBe(true)
     const { models, tiers } = foldAgyModelFamilies(RAW)
     expect(models.some((m) => m.id.includes('gpt-oss'))).toBe(false)
     expect(tiers.has('gpt-oss-120b')).toBe(false)
   })
 
-  it('记录各家族支持的档位', () => {
+  it('Фиксируются поддерживаемые уровни каждого семейства', () => {
     const { tiers } = foldAgyModelFamilies(RAW)
     expect([...(tiers.get('claude-opus-5-5') ?? [])]).toEqual(['low', 'medium', 'high'])
   })
 
-  it('路由：家族 + 思考强度 → 对应档位模型', () => {
+  it('Маршрут: семейство + сила рассуждений → соответствующая модель уровня', () => {
     expect(routeTieredModelId('claude-opus-5-5', 'high')).toBe('claude-opus-5-5-high')
     expect(routeTieredModelId('gemini-4-argon', 'low')).toBe('gemini-4-argon-low')
     const onlyMedium = new Set(['medium'] as const)
     expect(routeTieredModelId('x', 'high', onlyMedium)).toBe('x-medium')
   })
 
-  it('家族/档位识别：无后缀的 id 原样作为家族', () => {
+  it('Распознавание семейства/уровня: id без суффикса считается семейством как есть', () => {
     expect(tierForModelId('claude-opus-5-5-high')).toBe('high')
     expect(tierForModelId('claude-opus-5-5')).toBeUndefined()
     expect(modelFamilyId('gemini-3.8-flash-low')).toBe('gemini-3.8-flash')
@@ -269,15 +269,15 @@ describe('家族折叠与思考强度路由', () => {
   })
 })
 
-describe('CLI 调用面', () => {
-  it('argv 是只读命令（额度 slash 命令 + models 列表），默认超时已定义', () => {
+describe('Поверхность вызовов CLI', () => {
+  it('argv — команды только для чтения (slash-команда квоты + список models), тайм-аут по умолчанию задан', () => {
     expect(AGY_CLI_TIMEOUT_MS).toBeGreaterThan(10_000)
     const { run, calls } = fakeRun({ '-p /usage --output-format json': { stdout: JSON.stringify(USAGE_JSON) } })
     void fetchAgyUsage(run, 'agy')
     expect(at(calls, 0).slice(1)).toEqual(['-p', '/usage', '--output-format', 'json'])
   })
 
-  it('cliEnv 只透传系统/用户/代理键，不带 DSH_* 内部键', () => {
+  it('cliEnv передаёт только системные/пользовательские/прокси-ключи, без внутренних ключей DSH_*', () => {
     const env = cliEnv({
       SystemRoot: 'C:\\Windows',
       ComSpec: 'C:\\Windows\\system32\\cmd.exe',
@@ -290,7 +290,7 @@ describe('CLI 调用面', () => {
     })
     expect(env).toMatchObject({
       SystemRoot: 'C:\\Windows',
-      // Windows 的 CLI 可能按这种大小写拼写读取 ComSpec。
+      // В Windows CLI может читать ComSpec в таком написании регистра.
       ComSpec: 'C:\\Windows\\system32\\cmd.exe',
       PATH: 'C:\\bin',
       HTTPS_PROXY: 'http://127.0.0.1:7890',
@@ -300,13 +300,13 @@ describe('CLI 调用面', () => {
     expect(Object.keys(env)).not.toContain('RANDOM_KEY')
   })
 
-  it('候选路径：AGY_CLI_BIN 覆盖优先', () => {
+  it('Кандидаты путей: переопределение AGY_CLI_BIN в приоритете', () => {
     expect(agyCliCandidates({ AGY_CLI_BIN: 'D:\\custom\\agy.exe' })).toEqual(['D:\\custom\\agy.exe'])
     const candidates = agyCliCandidates({ LOCALAPPDATA: 'C:\\Users\\x\\AppData\\Local' }, 'C:\\Users\\x', undefined, 'win32')
     expect(candidates[0]).toContain('AppData\\Local\\agy\\bin\\agy.exe')
   })
 
-  it('显式配置优先于环境变量；PATH 支持 Homebrew、系统目录，排除工作区相对项', () => {
+  it('Явная конфигурация приоритетнее переменных окружения; PATH включает Homebrew и системные каталоги и исключает относительные пути рабочей области', () => {
     expect(agyCliCandidates({ AGY_CLI_BIN: '/env/agy' }, '/home/u', '/configured/agy', 'linux')).toEqual(['/configured/agy'])
     expect(agyCliCandidates({ PATH: '/opt/homebrew/bin:/usr/local/bin:.:relative:' }, '/home/u', undefined, 'darwin')).toEqual([
       '/opt/homebrew/bin/agy', '/usr/local/bin/agy', '/home/u/.local/bin/agy', '/home/u/bin/agy',
@@ -316,14 +316,14 @@ describe('CLI 调用面', () => {
 })
 
 /**
- * cliEnv 的代理补齐（2026-10-16 回归）。
+ * Дополнение прокси в cliEnv (регрессия 2026-10-16).
  *
- * 实测：`agy -p /usage` 启动时会做登录/配置刷新，**没有代理会一直挂在网络上**
- * （无代理变体 60s 未返回，有代理变体 5–8s 返回额度表）。而 DSH 的 subprocess 会
- * scrub 父环境，宿主进程也未必导出代理变量——插件配置的 proxyUrl 才是权威来源。
- * 规则必须与官方 ACP 进程一致：**配置优先，其次宿主环境**。
+ * На практике: при запуске `agy -p /usage` обновляет вход/конфигурацию; **без прокси он зависает в сети**
+ * (вариант без прокси не вернулся за 60s, с прокси вернул таблицу квоты за 5–8s). А subprocess DSH
+ * вычищает родительское окружение, и процесс хоста не обязательно экспортирует прокси-переменные — авторитетный источник именно proxyUrl из конфигурации плагина.
+ * Правило должно совпадать с официальным процессом ACP: **сначала конфигурация, затем окружение хоста**.
  */
-describe('cliEnv 代理补齐', () => {
+describe('Дополнение прокси в cliEnv', () => {
   const parent = {
     SystemRoot: 'C:\Windows',
     PATH: 'C:\Windows\system32',
@@ -334,30 +334,30 @@ describe('cliEnv 代理补齐', () => {
     UNRELATED_SECRET: 'should-not-pass',
   }
 
-  it('配置了 proxyUrl 时注入大小写两套代理，并始终排除 loopback', () => {
+  it('При заданном proxyUrl прокси вставляется в обе регистровые формы, loopback всегда исключается', () => {
     const env = cliEnv(parent, { url: 'http://127.0.0.1:7890' })
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
     expect(env.https_proxy).toBe('http://127.0.0.1:7890')
     expect(env.HTTP_PROXY).toBe('http://127.0.0.1:7890')
-    // 配置的代理覆盖宿主环境里的同名值。
+    // Настроенный прокси перекрывает одноимённое значение из окружения хоста.
     expect(env.HTTPS_PROXY).not.toBe(parent.HTTPS_PROXY)
-    // loopback 必须绕过（私有 MCP 桥、OAuth 回调都在本机）。
+    // loopback должен обходиться (приватный мост MCP и колбэк OAuth находятся на этой машине).
     expect(env.NO_PROXY).toContain('127.0.0.1')
   })
 
-  it('未配置 proxyUrl 时转发宿主环境自身的代理', () => {
+  it('Без proxyUrl передаётся прокси из окружения хоста', () => {
     const env = cliEnv(parent)
     expect(env.HTTPS_PROXY).toBe('http://ambient:8080')
     expect(env.NO_PROXY).toContain('127.0.0.1')
     expect(env.NO_PROXY).toContain('example.com')
   })
 
-  it('两边都没有代理时不注入任何代理键', () => {
+  it('Если прокси нет ни там, ни там, прокси-ключи не вставляются', () => {
     const env = cliEnv({ SystemRoot: 'C:\Windows' })
     expect(Object.keys(env).filter((key) => /proxy/i.test(key))).toEqual([])
   })
 
-  it('白名单之外的环境变量一律不透传', () => {
+  it('Переменные окружения вне белого списка не передаются никогда', () => {
     expect(cliEnv(parent)).not.toHaveProperty('UNRELATED_SECRET')
     expect(cliEnv(parent).SystemRoot).toBe('C:\Windows')
     expect(cliEnv(parent).USERPROFILE).toBe('C:\Users\tester')

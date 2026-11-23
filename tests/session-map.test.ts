@@ -18,8 +18,8 @@ function entry(index = 1): SessionMapEntry {
   return { sessionId: `acp-${index}`, cwd: '/workspace', sentCount: index, sentHash: 'a'.repeat(64), outputHash: 'b'.repeat(64), route: 'c'.repeat(64), updatedAt: index }
 }
 
-describe('会话映射文件', () => {
-  it('往返、只存指纹、缺文件与坏 JSON 安全降级', async () => {
+describe('Файл отображения сессий', () => {
+  it('Круговой обмен, хранение только отпечатков, безопасная деградация при отсутствии файла и плохом JSON', async () => {
     const dir = await directory()
     expect(await readSessionMap(dir)).toEqual({})
     expect(await writeSessionMap(dir, { chat: entry() })).toBe(true)
@@ -31,7 +31,7 @@ describe('会话映射文件', () => {
     await writeFile(join(dir, 'sessions.json'), '{')
     expect(await readSessionMap(dir)).toEqual({})
   })
-  it('拒绝旧格式、非法计数/指纹，只保留有效条目', async () => {
+  it('Отклоняются старый формат и некорректные счётчики/отпечатки, сохраняются только валидные записи', async () => {
     const dir = await directory()
     const file = join(dir, 'sessions.json')
     await writeFile(file, JSON.stringify({ format: 1, entries: { old: entry() } }))
@@ -42,7 +42,7 @@ describe('会话映射文件', () => {
     } }))
     expect(await readSessionMap(dir)).toEqual({ good: entry() })
   })
-  it('最多写最近 64 条，rename 失败返回 false 且只清理本次临时文件', async () => {
+  it('Пишутся не более 64 последних записей; при сбое rename возвращается false и удаляются только временные файлы этой операции', async () => {
     const dir = await directory()
     await writeSessionMap(dir, Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`chat-${i}`, entry(i)])))
     const rows = await readSessionMap(dir)
@@ -57,8 +57,8 @@ describe('会话映射文件', () => {
   })
 })
 
-describe('跨 Host 文件租约', () => {
-  it('并发实例不读取/覆盖另一实例的映射，关闭外来实例不删除原租约', async () => {
+describe('Межхостовые файловые аренды', () => {
+  it('Параллельный экземпляр не читает и не перекрывает отображение другого; закрытие чужого экземпляра не удаляет исходную аренду', async () => {
     const dir = await directory(), warning = vi.fn()
     const first = createFileSessionMapStore(dir), second = createFileSessionMapStore(dir, warning)
     const a = Symbol(), b = Symbol()
@@ -78,8 +78,8 @@ describe('跨 Host 文件租约', () => {
   })
 })
 
-describe('共享 SessionMapStore 所有权与串行提交', () => {
-  it('并发 claim/set 不丢条目，save 严格串行且快照隔离', async () => {
+describe('Общее владение SessionMapStore и последовательная фиксация', () => {
+  it('Параллельные claim/set не теряют записи, save строго последователен и изолирован по снимкам', async () => {
     let disk: Record<string, SessionMapEntry> = {}, active = 0, maximum = 0
     const store = new SessionMapStore({ load: async () => ({}), save: async rows => {
       maximum = Math.max(maximum, ++active)
@@ -92,7 +92,7 @@ describe('共享 SessionMapStore 所有权与串行提交', () => {
     expect(maximum).toBe(1)
     expect(disk).toEqual({ a: entry(1), b: entry(2) })
   })
-  it('旧 worker 不得覆盖或删除已被接管的键，接管不恢复仍在旧进程里的会话', async () => {
+  it('Старый worker не может перезаписать или удалить перехваченный ключ; перехват не возрождает сессию, оставшуюся в старом процессе', async () => {
     let disk: Record<string, SessionMapEntry> = {}
     const store = new SessionMapStore({ load: async () => ({}), save: rows => { disk = rows } })
     const a = Symbol(), b = Symbol()
@@ -103,7 +103,7 @@ describe('共享 SessionMapStore 所有权与串行提交', () => {
     expect(disk.chat?.sentCount).toBe(3)
     expect(disk.other?.sentCount).toBe(2)
   })
-  it('卸载 release 保留磁盘记录，新的 owner 可恢复；坏写入不毒化队列', async () => {
+  it('release при выгрузке сохраняет дисковую запись, новый owner может восстановить; испорченная запись не отравляет очередь', async () => {
     let disk = { chat: entry(1) } as Record<string, SessionMapEntry>
     const onError = vi.fn(), save = vi.fn().mockRejectedValueOnce(new Error('full')).mockImplementation(async rows => { disk = rows })
     const store = new SessionMapStore({ load: async () => disk, save, onError })
@@ -116,7 +116,7 @@ describe('共享 SessionMapStore 所有权与串行提交', () => {
     expect(disk.chat).toEqual(entry(3))
   })
 
-  it('unclaim 只归还所有权并保留条目，失败路径不会把键永久挂在本 worker 名下', async () => {
+  it('unclaim только возвращает владение, сохраняя запись; путь сбоя не оставляет ключ навсегда за этим worker', async () => {
     const disk = { chat: entry(1) } as Record<string, SessionMapEntry>
     const store = new SessionMapStore({ load: async () => disk, save: rows => { Object.assign(disk, rows) } })
     const a = Symbol(), b = Symbol()
@@ -124,10 +124,10 @@ describe('共享 SessionMapStore 所有权与串行提交', () => {
     expect(store.owns('chat', a)).toBe(true)
     store.unclaim('chat', a)
     expect(store.owns('chat', a)).toBe(false)
-    // 另一个 worker 立刻可以接管同一条目（条目内容没被否定）。
+    // Другой worker сразу может перехватить ту же запись (содержимое записи не опровергнуто).
     expect(await store.claim('chat', b)).toEqual(entry(1))
     expect(store.owns('chat', b)).toBe(true)
-    // 非 owner 的 unclaim 是空操作，不会抢走当前所有权。
+    // unclaim не-owner — пустая операция и текущее владение не отбирает.
     store.unclaim('chat', a)
     expect(store.owns('chat', b)).toBe(true)
   })

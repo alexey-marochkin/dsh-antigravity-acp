@@ -1,98 +1,102 @@
 /**
- * DSH 请求历史 → ACP `session/prompt` 内容的序列化（原创实现）。
+ * Сериализация истории запросов DSH → содержимого ACP `session/prompt` (собственная реализация).
  *
- * 设计前提（硬约束）：**DSH 是历史权威**。本文件不建任何会话存储、数据库
- * 或文件——新轮把 `GenerateOptions.messages` + `options.system` 完整编码进
- * ACP prompt，工具续轮则直接通过 MCP 返回结果，不重复发送历史。
+ * Предпосылка решения (жёсткое ограничение): **историей владеет DSH**. Этот файл не создаёт ни
+ * хранилища сессий, ни базы данных, ни файлов — новый ход полностью кодирует
+ * `GenerateOptions.messages` + `options.system` в prompt ACP, а продолжение после инструментов
+ * возвращает результат прямо через MCP и не пересылает историю.
  *
- * 载体格式：ACP 的 `PromptRequest.prompt` 是 `ContentBlock[]`，本实现把每条
- * DSH 消息编码成一个 `TextContent` 信封块：
+ * Формат носителя: `PromptRequest.prompt` в ACP — это `ContentBlock[]`; наша реализация кодирует
+ * каждое сообщение DSH в один конверт-блок `TextContent`:
  *
  *     <dsh-message role="user">{"content":[{"type":"text","text":"hi"}]}</dsh-message>
  *
- * 信封用尖括号标签（与 JSON 字符串正文互不干扰：标签本身不是合法 JSON），
- * role 属性保留了角色边界，正文是该消息 content 块的 JSON 数组。
- * `parsePromptTranscript` 可无损还原 role 与 content，因此映射是**可逆**的；
- * 需要建立新轮时，历史里的 tool-call / tool result 同样以信封进入 prompt，
- * agent 得以看到完整的 DSH 侧工具轨迹。
+ * Конверт использует угловые теги (JSON-телу они не мешают: сам тег не является корректным
+ * JSON), атрибут role сохраняет границу роли, а тело — JSON-массив блоков content этого
+ * сообщения. `parsePromptTranscript` восстанавливает role и content без потерь, поэтому
+ * отображение **обратимо**; при создании нового хода tool-call / tool result из истории тоже
+ * входят в prompt в конверте, и agent видит полный след работы с инструментами со стороны DSH.
  *
- * `options.system` 单独编码为一个 `<dsh-system>` 块放在最前。
+ * `options.system` кодируется отдельно как блок `<dsh-system>` и ставится первым.
  */
 import type { ContentBlock, TextContent } from '@agentclientprotocol/sdk'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { llmError } from '../runtime/llm-error.js'
 import { renderToolSignatures } from './tool-args.js'
 
-/** 消息信封的起始标签前缀（后跟 `role="…"` 与 `>`）。 */
+/** Префикс открывающего тега конверта сообщения (далее `role="…"` и `>`). */
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
 const MESSAGE_CLOSE = '</dsh-message>'
 const SYSTEM_OPEN = '<dsh-system>'
 const SYSTEM_CLOSE = '</dsh-system>'
-/** 工具策略说明块的哨兵（固定文本，不参与消息逆解析）。 */
+/** Маркер блока описания политики инструментов (фиксированный текст, в обратном разборе сообщений не участвует). */
 const POLICY_OPEN = '<dsh-tool-policy>'
 const POLICY_CLOSE = '</dsh-tool-policy>'
-/** 工具参数签名块的哨兵（固定文本，不参与消息逆解析）。 */
+/** Маркер блока сигнатур параметров инструментов (фиксированный текст, в обратном разборе не участвует). */
 const SIGNATURES_OPEN = '<dsh-tool-signatures>'
 const SIGNATURES_CLOSE = '</dsh-tool-signatures>'
-/** 历史重放说明块的哨兵（固定文本，不参与消息逆解析）。 */
+/** Маркер блока пояснения о переигровке истории (фиксированный текст, в обратном разборе не участвует). */
 export const HISTORY_OPEN = '<dsh-conversation-history>'
 export const HISTORY_CLOSE = '</dsh-conversation-history>'
-/** 历史裁剪提示块的哨兵（固定文本，不参与消息逆解析）。 */
+/** Маркер блока уведомления об усечении истории (фиксированный текст, в обратном разборе не участвует). */
 export const HISTORY_TRUNCATED_OPEN = '<dsh-history-truncated>'
 export const HISTORY_TRUNCATED_CLOSE = '</dsh-history-truncated>'
-/** 当前请求头部锚点的哨兵（纯文本，不参与消息逆解析）。 */
+/** Маркер заголовочного якоря текущего запроса (чистый текст, в обратном разборе сообщений не участвует). */
 export const CURRENT_REQUEST_ANCHOR_OPEN = '<dsh-current-request-anchor>'
 export const CURRENT_REQUEST_ANCHOR_CLOSE = '</dsh-current-request-anchor>'
-/** 当前请求强调块的哨兵（纯文本，不参与消息逆解析）。 */
+/** Маркер блока акцента текущего запроса (чистый текст, в обратном разборе сообщений не участвует). */
 export const CURRENT_REQUEST_OPEN = '<dsh-current-request>'
 export const CURRENT_REQUEST_CLOSE = '</dsh-current-request>'
 
 /**
- * agy.exe 对单次 session/prompt 的 UTF-8 字节硬上限为 192,001 字节。
- * 预留约 16 KB 安全余量给块间换行与传输开销，在组装阶段提前控制体积，
- * 避免上游静默从尾部切掉最新指令。
+ * Жёсткий предел agy.exe для одного session/prompt — 192 001 байт UTF-8.
+ * Около 16 KB оставлено запасом на переводы строк между блоками и накладные расходы передачи,
+ * чтобы объём контролировался уже на этапе сборки и вышестоящая сторона молча не отрезала
+ * свежие инструкции с конца.
  */
 export const ACP_PROMPT_BYTE_BUDGET = 176_000
 const HEAD_ANCHOR_MAX_CHARS = 2_000
 
 /**
- * 每次 prompt 都会附带的一段工具策略说明。
+ * Пояснение о политике инструментов, прилагаемое к каждому prompt.
  *
- * 会话同时关闭 AGY 内置工具和 ACP fs/terminal，并加载 DSH 的 MCP schema。
- * 此处说明工具入口与结果语义，避免模型沿用原生工具习惯或误解 DSH 的拒绝。
+ * Сессия одновременно закрывает встроенные инструменты AGY и ACP fs/terminal и загружает схему
+ * MCP от DSH. Здесь описаны точка входа инструментов и семантика результатов, чтобы модель не
+ * переносила привычки нативных инструментов и не понимала отказы DSH превратно.
  */
 export const TOOL_POLICY_TEXT = [
-  '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
-  '- 随本会话提供的工具列表就是你的工具入口；读写文件、执行命令、搜索代码请一律使用它们，它们与 DSH 的权限与审计一致。',
-  '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。',
-  '- 不要反复索要原生能力；直接改用等价的随会话工具完成。',
-  '- 随会话 MCP 工具由 DSH 审批和执行，结果会在当前 ACP prompt 内返回；isError=true 的拒绝/失败是权威结果，不要绕过审批或重复执行。',
-  '- ACP 权限拒绝可能发生在插件转交 DSH 之前。仅凭 Denied by user 或 pre-tool hook 文本，不能断言 DSH 全局禁用了工具，也不能建议关闭沙箱或审批。请明确报告拒绝来源尚未核实。',
+  'Эта сессия работает в интеграции с DSH (DeepSeek Harness), инструменты согласованы с DSH:',
+  '- Список инструментов этой сессии и есть ваш вход инструментов; для чтения и записи файлов, исполнения команд и поиска по коду используйте только их: права и аудит у них те же, что в DSH.',
+  '- Нативные инструменты agy (read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name и т.п.) в этой интеграции недоступны: сессия закрыла встроенные инструменты и клиентские возможности fs/terminal.',
+  '- Не запрашивайте нативные возможности повторно; сразу выполняйте задачу эквивалентными инструментами этой сессии.',
+  '- Инструменты MCP этой сессии подтверждает и исполняет DSH, результат возвращается внутри текущего prompt ACP; отказ или сбой с isError=true — окончательный результат, не обходите подтверждение и не повторяйте исполнение.',
+  '- Отказ в правах ACP может произойти ещё до передачи плагину DSH. По тексту Denied by user или pre-tool hook нельзя утверждать, что DSH глобально запретил инструменты, и нельзя предлагать отключить песочницу или подтверждение. Явно сообщайте, что источник отказа не проверен.',
 ].join('\n')
 
 /**
- * 历史重放说明。新轮会把整段 DSH 历史（含大量工具轨迹）编码进同一条 ACP
- * prompt；官方 agent 每轮新建会话、没有原生对话历史，只能靠这段文字判断
- * 「现在要做什么」。不声明边界时它会顺着历史里未完成的任务继续跑，表现为
- * 「用户后续的话没传过去」。
+ * Пояснение о переигровке истории. Новый ход кодирует всю историю DSH (с обширным следом работы
+ * инструментов) в один prompt ACP; официальный agent каждый ход создаёт сессию заново,
+ * собственной истории диалога у него нет, и «что делать сейчас» он определяет только по этому
+ * тексту. Без явной границы он продолжает незавершённую задачу из истории, и это выглядит как
+ * «следующие слова пользователя не передались».
  */
 export const HISTORY_NOTICE_TEXT = [
-  '下面是本次请求之前已经发生的对话与工具轨迹，作为背景资料重放；它们不是新的任务请求。',
-  '不要因为历史里还有未完成的步骤就继续它。',
+  'Ниже — диалог и след работы инструментов, имевшие место до этого запроса; они переигрываются как справочный материал и не являются новым заданием.',
+  'Не продолжайте незавершённые шаги только потому, что они есть в истории.',
 ].join('\n')
 
-/** 当前请求说明：把最新一条真实用户消息从历史里单独强调出来。 */
+/** Пояснение к текущему запросу: последнее настоящее сообщение пользователя выделяется из истории отдельно. */
 export const CURRENT_REQUEST_NOTICE_TEXT = [
-  '当前需要回应的最新用户消息如下（以此为准，优先级高于上面的历史）。',
-  '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
+  'Ниже — самое свежее сообщение пользователя, на которое нужно ответить (ориентируйтесь на него, приоритет выше истории выше).',
+  'Отвечайте прямо на него; продолжать незавершённую работу из истории можно, только если оно явно просит продолжить.',
 ].join('\n')
 
-/** 解析出的单条消息信封。 */
+/** Разобранный конверт одного сообщения. */
 export interface TranscriptEntry {
-  /** DSH 消息角色。 */
+  /** Роль сообщения DSH. */
   role: string
-  /** 该消息的 content 块（JSON 还原，形状与 DSH ContentBlock 一致）。 */
+  /** Блоки content этого сообщения (восстановлены из JSON, форма совпадает с DSH ContentBlock). */
   content: unknown[]
   toolCallId?: string
   isError?: boolean
@@ -102,7 +106,7 @@ function textBlock(text: string): TextContent & { type: 'text' } {
   return { type: 'text', text }
 }
 
-/** 把一条 DSH 请求消息编码成信封文本。 */
+/** Кодирует одно сообщение запроса DSH в текст конверта. */
 export function encodeMessage(message: RequestMessage): string {
   const payload = JSON.stringify(message.role === 'tool'
     ? { content: message.content, toolCallId: message.toolCallId, isError: message.isError === true }
@@ -116,7 +120,7 @@ export interface BudgetedMessages {
   omittedBytes: number
 }
 
-/** 计算一组 ACP ContentBlock 中所有文本块的 UTF-8 字节总数。 */
+/** Считает суммарный объём UTF-8 всех текстовых блоков набора ACP ContentBlock. */
 export function promptContentUtf8Bytes(blocks: readonly ContentBlock[]): number {
   let bytes = 0
   for (const block of blocks) {
@@ -125,19 +129,20 @@ export function promptContentUtf8Bytes(blocks: readonly ContentBlock[]): number 
   return bytes
 }
 
-/** 若组装后的 prompt 仍超出 ACP 单次字节上限，显式报错而非让上游静默截断。 */
+/** Если собранный prompt всё равно превышает предел байт ACP, выдаёт явную ошибку, а не позволяет вышестоящей стороне молча усечь его. */
 export function assertPromptWithinBudget(blocks: readonly ContentBlock[], maxBytes = ACP_PROMPT_BYTE_BUDGET): void {
   const bytes = promptContentUtf8Bytes(blocks)
   if (bytes <= maxBytes) return
   throw llmError(
-    `单次 ACP prompt 体积（${bytes} UTF-8 字节）超出 agy 安全上限（${maxBytes} 字节 / 硬限 192,001 字节），已阻止发送以避免静默截断；请精简当前输入、开启新对话或启用压缩`,
+    `Объём одного prompt ACP (${bytes} байт UTF-8) превышает безопасный предел agy (${maxBytes} байт / жёсткий предел 192 001 байт), отправка заблокирована, чтобы избежать молчаливого усечения; сократите текущий ввод, начните новый диалог или включите компактификацию`,
     'AGY_PROMPT_TOO_LARGE',
   )
 }
 
 /**
- * 按字节预算从最新消息往回保留历史：优先保证固定块（system / 工具策略 /
- * 签名 / 当前请求锚点）与最近对话完整送达，只裁掉最旧的历史轨迹。
+ * Сохраняет историю с конца по бюджету байт: в первую очередь целиком доставляются фиксированные
+ * блоки (system / политика инструментов / сигнатуры / якорь текущего запроса) и недавний диалог,
+ * отсекается только самый старый след истории.
  */
 export function fitMessagesToPromptBudget(
   messages: readonly RequestMessage[],
@@ -150,7 +155,7 @@ export function fitMessagesToPromptBudget(
   const budget = maxBytes - fixedBytes
   if (totalHistoryBytes <= budget) return { messages, omittedCount: 0, omittedBytes: 0 }
 
-  // 预留裁剪提示块的字节空间。
+  // Резервируем байты под блок уведомления об усечении.
   const noticeReserve = 512
   const available = Math.max(0, budget - noticeReserve)
   let used = 0
@@ -171,9 +176,10 @@ export function fitMessagesToPromptBudget(
 }
 
 /**
- * 构造一次 ACP prompt 的 content 块序列：system（若给出）在前，随后工具策略、
- * 工具签名、当前请求头部锚点、历史重放说明、预算内最近 DSH 消息信封，
- * 最后是最新用户请求的完整强调块。
+ * Собирает последовательность блоков content одного prompt ACP: сначала system (если задан),
+ * затем политика инструментов, сигнатуры инструментов, заголовочный якорь текущего запроса,
+ * пояснение о переигровке истории, конверты недавних сообщений DSH в пределах бюджета и в конце —
+ * полный блок акцента с самым свежим запросом пользователя.
  */
 export function buildPromptContent(
   system: string | undefined,
@@ -183,10 +189,11 @@ export function buildPromptContent(
 ): ContentBlock[] {
   const head: ContentBlock[] = []
   if (system !== undefined && system !== '') head.push(textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`))
-  // 工具策略紧随 system：告诉模型原生 fs/terminal 在这里拿不到权限，请用随会话工具。
+  // Политика инструментов идёт сразу за system: модель узнаёт, что нативные fs/terminal здесь прав не получают и нужно пользоваться инструментами сессии.
   head.push(textBlock(`${POLICY_OPEN}${TOOL_POLICY_TEXT}${POLICY_CLOSE}`))
-  // 官方只把 MCP 工具 schema 落成磁盘文件，模型常常不读就猜参数；把紧凑签名直接放进
-  // prompt，让必填项与参数名在调用时就可见。
+  // Официальная сторона лишь записывает схему инструментов MCP в файл на диске, а модель часто
+  // угадывает параметры, не прочитав его; компактные сигнатуры кладутся прямо в prompt, чтобы
+  // обязательные пункты и имена параметров были видны при вызове.
   const signatures = renderToolSignatures(tools)
   if (signatures !== undefined) head.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
 
@@ -208,34 +215,35 @@ export function buildPromptContent(
   blocks.push(historyNotice)
   if (fitted.omittedCount > 0) blocks.push(historyTruncatedBlock(fitted.omittedCount, fitted.omittedBytes))
   for (const message of fitted.messages) blocks.push(textBlock(encodeMessage(message)))
-  // 最新用户请求放到最后：它前面可能还跟着 time-context / hindsight 等注入块，
-  // 不强调时模型会把注意力停在旧任务上。
+  // Самый свежий запрос пользователя ставится в конец: перед ним могут идти вставленные блоки
+  // time-context / hindsight и т.п., и без акцента внимание модели остаётся на старой задаче.
   if (current) blocks.push(current)
   return blocks
 }
 
-/** 历史重放说明块；不参与消息逆解析。 */
+/** Блок пояснения о переигровке истории; в обратном разборе сообщений не участвует. */
 export function historyNoticeBlock(): ContentBlock {
   return textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`)
 }
 
-/** 历史前段被预算裁剪时的提示块；不参与消息逆解析。 */
+/** Блок уведомления, когда начало истории отсечено бюджетом; в обратном разборе сообщений не участвует. */
 export function historyTruncatedBlock(omittedCount: number, omittedBytes: number): ContentBlock {
   return textBlock([
     HISTORY_TRUNCATED_OPEN,
-    `因单次 ACP prompt 存在约 192 KB 字节上限，已自动省略最早的 ${omittedCount} 条历史消息（约 ${Math.ceil(omittedBytes / 1024)} KB），仅保留最近上下文与当前请求。`,
-    '请直接基于以下最近上下文与最新用户请求继续执行，不要回头重复已省略的旧任务。',
+    `Из-за предела около 192 KB на один prompt ACP автоматически опущены самые ранние ${omittedCount} сообщений истории (около ${Math.ceil(omittedBytes / 1024)} KB); сохранены только недавний контекст и текущий запрос.`,
+    'Продолжайте сразу на основе недавнего контекста ниже и самого свежего запроса пользователя; не возвращайтесь к опущенным старым задачам.',
     HISTORY_TRUNCATED_CLOSE,
   ].join('\n'))
 }
 
 /**
- * 最新的真实用户请求。
+ * Самый свежий настоящий запрос пользователя.
  *
- * DSH 会在用户消息之后继续追加 `user` 角色的注入块（time-context /
- * runtime-context / hindsight / 技能目录…），它们带自己的 `source.kind`；
- * 只看 role 会把最后一条注入块误当请求。一次性请求（RequestUserInput）没有
- * source，按用户输入处理。
+ * DSH дописывает после сообщения пользователя вставленные блоки с ролью `user`
+ * (time-context / runtime-context / hindsight / каталог навыков…), у них есть собственный
+ * `source.kind`; если смотреть только на role, последний вставленный блок будет принят за
+ * запрос. У разового запроса (RequestUserInput) источника нет, он считается вводом
+ * пользователя.
  */
 export function latestUserRequest(messages: readonly RequestMessage[]): RequestMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -253,34 +261,37 @@ function latestUserRequestText(messages: readonly RequestMessage[]): string | un
   const parts: string[] = []
   for (const block of latest.content) {
     if (block.type === 'text') parts.push(block.text)
-    else if (block.type === 'image') parts.push('[本条消息附带图片，见上文对应的消息块]')
-    else parts.push(`[本条消息附带 ${block.type} 内容，见上文对应的消息块]`)
+    else if (block.type === 'image') parts.push('[К этому сообщению приложено изображение; см. соответствующий блок сообщения выше]')
+    else parts.push(`[К этому сообщению приложено содержимое ${block.type}; см. соответствующий блок сообщения выше]`)
   }
   const body = parts.join('\n').trim()
-  return body === '' ? '（本条消息没有文本内容）' : body
+  return body === '' ? '(в этом сообщении нет текста)' : body
 }
 
 /**
- * 头部请求锚点：在历史重放前先声明本次要回应的用户请求，防止任何极端截断
- * 把末尾强调块切掉后，模型退化为重复历史里最早的任务。
+ * Заголовочный якорь запроса: до переигровки истории объявляет, на какой запрос пользователя
+ * нужно ответить, чтобы при крайнем усечении, отрезавшем финальный блок акцента, модель не
+ * скатилась к повторению самой ранней задачи из истории.
  */
 export function currentRequestAnchorBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const body = latestUserRequestText(messages)
   if (body === undefined) return undefined
-  const preview = body.length > HEAD_ANCHOR_MAX_CHARS ? `${body.slice(0, HEAD_ANCHOR_MAX_CHARS)}…（完整内容见末尾）` : body
+  const preview = body.length > HEAD_ANCHOR_MAX_CHARS ? `${body.slice(0, HEAD_ANCHOR_MAX_CHARS)}… (полный текст см. в конце)` : body
   return textBlock([
     CURRENT_REQUEST_ANCHOR_OPEN,
-    '以下为本次需要回应的最新用户请求摘要（完整正文与强调见末尾）：',
+    'Ниже — краткое содержание самого свежего запроса пользователя, на который нужно ответить (полный текст и акцент см. в конце):',
     preview,
     CURRENT_REQUEST_ANCHOR_CLOSE,
   ].join('\n'))
 }
 
 /**
- * 当前请求强调块：纯文本复制最新用户消息的可见内容。
+ * Блок акцента текущего запроса: видимое содержимое свежего сообщения пользователя копируется
+ * как простой текст.
  *
- * 刻意不复制 `<dsh-message>` 信封——否则 `parsePromptTranscript` 会把同一条
- * 消息解析两次；这里只需要给模型一个明确的「现在回这条」信号。
+ * Конверт `<dsh-message>` намеренно не копируется — иначе `parsePromptTranscript` разобрал бы
+ * одно и то же сообщение дважды; здесь нужен только однозначный сигнал модели «отвечай вот
+ * на это».
  */
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const body = latestUserRequestText(messages)
@@ -294,8 +305,9 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
 }
 
 /**
- * 逆解析：从一组 ACP TextContent 文本中还原 system 文本与消息信封序列。
- * 供测试断言 prompt 重建结果；生产路径不依赖它。
+ * Обратный разбор: восстанавливает текст system и последовательность конвертов сообщений из
+ * набора текстов ACP TextContent.
+ * Служит для проверок в тестах; рабочий путь от него не зависит.
  */
 export function parsePromptTranscript(blocks: readonly ContentBlock[]): { system?: string; entries: TranscriptEntry[] } {
   const texts = blocks
@@ -308,8 +320,9 @@ export function parsePromptTranscript(blocks: readonly ContentBlock[]): { system
       system = text.slice(SYSTEM_OPEN.length, text.length - SYSTEM_CLOSE.length)
       continue
     }
-    // 历史说明、裁剪提示与当前请求锚点只为引导模型，不是消息本身：跳过它们，
-    // 否则当前请求的纯文本副本会被重复计入逆解析结果。
+    // Пояснение об истории, уведомление об усечении и якорь текущего запроса только направляют
+    // модель и не являются сообщениями: они пропускаются, иначе текстовая копия текущего запроса
+    // попала бы в результат обратного разбора повторно.
     if (
       text.startsWith(HISTORY_OPEN)
       || text.startsWith(HISTORY_TRUNCATED_OPEN)
@@ -346,8 +359,8 @@ function parseMessageEnvelopes(text: string): TranscriptEntry[] {
         }
       }
     } catch {
-      // 不是本模块产生的信封（非本 adapter 生成的内容）——按原文跳过，
-      // 不猜测其结构。
+      // Это не конверт нашего модуля (содержимое создано не этим adapter) — пропускаем как
+      // есть и не угадываем структуру.
     }
     cursor = bodyEnd + MESSAGE_CLOSE.length
   }
@@ -362,7 +375,7 @@ export function renderToolResultText(blocks: readonly { type: string; [key: stri
       parts.push(block.text)
       continue
     }
-    throw llmError('非文本工具结果必须使用原生内容通道，不能序列化为 JSON 文本', 'AGY_UNSUPPORTED_CONTENT')
+    throw llmError('Нетекстовый результат инструмента должен идти по нативному каналу содержимого; сериализовать его в текст JSON нельзя', 'AGY_UNSUPPORTED_CONTENT')
   }
   return parts.join('\n')
 }

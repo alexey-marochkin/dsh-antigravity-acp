@@ -1,8 +1,8 @@
 /**
- * 回归：Cordis Service 的方法经 Proxy 调用，`this` 是代理而非真实实例。
- * AgYQuotaService 以前用 ES 真私有字段（`#cli`），经 `ctx.agyQuota.read()` 调用时抛
- * “Cannot read private member #cli from an object whose class did not declare it”。
- * 这里必须经真实 Cordis Context 调用，直接 `new` 实例复现不出来。
+ * Регрессия: методы Cordis Service вызываются через Proxy, и `this` — прокси, а не настоящий экземпляр.
+ * AgYQuotaService раньше использовал настоящие приватные поля ES (`#cli`), и вызов через `ctx.agyQuota.read()` выбрасывал
+ * ошибку «не удаётся прочитать приватный член #cli у объекта, класс которого его не объявлял».
+ * Здесь вызывать нужно через настоящий Cordis Context: на прямо созданном `new` экземпляре это не воспроизводится.
  */
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -28,8 +28,8 @@ const USAGE_JSON = {
   },
 }
 
-describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
-  it('重开宿主离线读取磁盘快照；换账号后不再显示旧额度', async () => {
+describe('Вызов AgYQuotaService через Cordis Proxy', () => {
+  it('После повторного открытия хост читает снимок с диска офлайн; после смены аккаунта старая квота больше не показывается', async () => {
     const path = mkdtempSync(join(tmpdir(), 'dsh-quota-test-'))
     using directory = { path, [Symbol.dispose]: () => rmSync(path, { recursive: true, force: true }) }
     let account = 'account-a'
@@ -61,7 +61,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     } finally { await second.close() }
   })
 
-  it('不打开界面也由宿主定时拉取，卸载后停止', async () => {
+  it('Хост забирает данные по расписанию и без открытия интерфейса, после выгрузки это прекращается', async () => {
     vi.useFakeTimers()
     const ctx = new Context()
     const credential = vi.fn(async () => undefined)
@@ -77,7 +77,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
       expect(credential).toHaveBeenCalledTimes(2)
     } finally { await ctx.fiber.dispose(); vi.useRealTimers() }
   })
-  it('同一 package-face 只注册一次，同时贡献额度与代理账户两个命名空间', () => {
+  it('Один package-face регистрируется лишь раз и даёт сразу два пространства имён: квоты и аккаунта прокси', () => {
     const register = vi.fn((_contribution: unknown) => () => {})
     const scope = { get: () => ({ register }), effect: (callback: () => unknown) => callback() }
     const ctx = { inject: (_services: string[], callback: (scope: unknown) => void) => callback(scope) } as unknown as Context
@@ -89,7 +89,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     expect(contribution.invocations.filter(item => item.namespace === 'agyProxyAccount').map(item => item.method)).toEqual(['account'])
   })
 
-  it('首次导入提高 revision 后只重取一次，后续读取可命中缓存', async () => {
+  it('Первичный импорт повышает revision, после чего данные запрашиваются один раз, а последующие чтения попадают в кэш', async () => {
     const ctx = new Context()
     let revision = 0
     const credential = vi.fn(async () => {
@@ -112,7 +112,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
       expect(summaries).toBe(2)
     } finally { await fiber.dispose(); await ctx.fiber.dispose() }
   })
-  it('同 proxy 模式退出/重登后丢弃旧账户额度与 stale 回退', async () => {
+  it('В том же режиме proxy после выхода и повторного входа старая квота аккаунта и stale-откат отбрасываются', async () => {
     const ctx = new Context()
     let revision = 1
     let signedIn = true
@@ -135,7 +135,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     } finally { await fiber.dispose(); await ctx.fiber.dispose() }
   })
 
-  it('同模式账户 revision 在途改变时旧结果不返回、不写缓存', async () => {
+  it('Если revision аккаунта того же режима меняется во время запроса, старый результат не возвращается и не пишется в кэш', async () => {
     const ctx = new Context()
     let revision = 1
     let release!: () => void
@@ -163,7 +163,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
       expect(summaries).toBe(2)
     } finally { release(); await fiber.dispose(); await ctx.fiber.dispose() }
   })
-  it('切换模式后的取数失败不会返回另一账户的旧额度', async () => {
+  it('Сбой получения после смены режима не возвращает старую квоту другого аккаунта', async () => {
     const ctx = new Context()
     let mode: 'acp' | 'proxy' = 'acp'
     const run: CliRun = async request => ({ exitCode: 0, stderr: '', stdout: JSON.stringify(request.argv.includes('/credits') ? CREDITS_JSON : USAGE_JSON) })
@@ -179,7 +179,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     } finally { await fiber.dispose(); await ctx.fiber.dispose() }
   })
 
-  it('切换时仍在途的旧模式读取不会被新模式请求复用，也不会把旧结果交给药丸', async () => {
+  it('Незавершённое чтение старого режима при переключении не переиспользуется запросом нового режима, и старый результат не передаётся пилюле', async () => {
     const ctx = new Context()
     let mode: 'acp' | 'proxy' = 'acp'
     let release!: () => void
@@ -206,7 +206,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     } finally { release(); await fiber.dispose(); await ctx.fiber.dispose() }
   })
 
-  it('额度响应携带公开模型与已保存的官方路由，供药丸匹配实际家族', async () => {
+  it('Ответ квоты несёт публичные модели и сохранённый официальный маршрут, чтобы пилюля сопоставила фактическое семейство', async () => {
     const ctx = new Context()
     const run: CliRun = async request => ({ exitCode: 0, stderr: '', stdout: JSON.stringify(request.argv.includes('/credits') ? CREDITS_JSON : USAGE_JSON) })
     const fiber = await ctx.plugin(AgYQuotaService, { cli: { run, cliPath: '/fake/agy' }, cliQuotaEnabled: () => true,
@@ -217,20 +217,20 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     } finally { await fiber.dispose(); await ctx.fiber.dispose() }
   })
 
-  it('请求来源与当前模式不一致时拒绝，不把另一模式额度误标给旧模型', async () => {
+  it('При несовпадении источника запроса с текущим режимом следует отказ, квота другого режима не приписывается старой модели', async () => {
     const ctx = new Context()
     const run = vi.fn<CliRun>(async request => ({ exitCode: 0, stderr: '', stdout: JSON.stringify(request.argv.includes('/credits') ? CREDITS_JSON : USAGE_JSON) }))
     const fiber = await ctx.plugin(AgYQuotaService, { mode: () => 'proxy', cli: { run, cliPath: '/fake/agy' }, cliQuotaEnabled: () => true,
       proxyQuota: { credential: { credential: async () => undefined }, transport: { request: async () => new Response('{}') } } })
     try {
       const service = ctx.get(AGY_QUOTA_SERVICE) as AgYQuotaService
-      await expect(service.read({ source: 'acp' })).rejects.toThrow('重新选择模型')
+      await expect(service.read({ source: 'acp' })).rejects.toThrow('Режим выбранной модели не совпадает с текущим режимом генерации')
       expect(run).not.toHaveBeenCalled()
       expect((await service.read({ source: 'proxy' })).status).toBe('error')
     } finally { await fiber.dispose(); await ctx.fiber.dispose() }
   })
 
-  it('设置控制面可经真实 Cordis 代理调用，非法 action 不能变成登录', async () => {
+  it('Управляющий интерфейс настроек вызывается через настоящий Cordis-прокси, а некорректный action не превращается во вход', async () => {
     let connected = 0
     let warmed = 0
     const control = new SettingsControl({ connect: async () => { connected++ }, warmup: async () => { warmed++ }, models: async () => [{ id: 'gemini-test', name: 'Gemini' }] })
@@ -257,7 +257,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     await control.dispose()
   })
 
-  it('ctx.agyQuota.refresh() 经真实 Cordis 调用并走 CLI 取数', async () => {
+  it('ctx.agyQuota.refresh() вызывается через настоящий Cordis и получает данные через CLI', async () => {
     const calls: string[][] = []
     const run: CliRun = async (request) => {
       calls.push([...request.argv])
@@ -280,9 +280,9 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     expect(calls).toHaveLength(2)
     expect(calls[0]).toEqual(['/fake/agy', '-p', '/usage', '--output-format', 'json'])
     expect(calls[1]).toEqual(['/fake/agy', '-p', '/credits', '--output-format', 'json'])
-    expect(logs).toContain('antigravity-acp: 正在刷新额度快照')
+    expect(logs).toContain('antigravity-acp: обновляем снимок квоты')
   })
-  it('过期读取只标记陈旧，不触发上游刷新', async () => {
+  it('Чтение устаревших данных только помечает их как stale и не запускает обновление вышестоящей стороны', async () => {
     vi.useFakeTimers()
     try {
       vi.setSystemTime(new Date('2026-10-25T00:00:00Z'))
@@ -306,7 +306,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     } finally { vi.useRealTimers() }
   })
 
-  it('一次强制刷新后，新数据立即进入独立缓存', async () => {
+  it('После одного принудительного обновления новые данные сразу попадают в отдельный кэш', async () => {
     let runs = 0
     const run: CliRun = async (request) => {
       runs += 1
@@ -323,7 +323,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
 
   })
 
-  it('并发 refresh 合并取数，read 不等待在途刷新', async () => {
+  it('Параллельные refresh объединяют получение данных, а read не ждёт незавершённого обновления', async () => {
     let runs = 0
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -341,12 +341,12 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     expect((await service.read()).error?.code).toBe('not-fetched')
     release?.()
     const results = await Promise.all([first, second])
-    expect(runs).toBe(2) // 并发读取合并：/usage 与 /credits 各一次。
+    expect(runs).toBe(2) // Параллельные чтения объединяются: /usage и /credits по одному разу.
     expect(results.map((item) => item.status)).toEqual(['ok', 'ok'])
   })
 
-  it('默认不调用 agy：有 CLI 但开关关闭时走内置直连，Credits 为 unavailable', async () => {
-    const run = vi.fn<CliRun>(async () => { throw new Error('不应 spawn agy') })
+  it('agy по умолчанию не вызывается: при наличии CLI и выключенном переключателе используется встроенный прямой запрос, Credits — unavailable', async () => {
+    const run = vi.fn<CliRun>(async () => { throw new Error('agy не должен запускаться') })
     const fetchImpl = vi.fn(async () => { throw new Error('ENOENT-token') })
     const ctx = new Context()
     ctx.plugin(AgYQuotaService, {
@@ -358,10 +358,10 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     const snapshot = await service.refresh()
     expect(run).not.toHaveBeenCalled()
     expect(snapshot.credits).toMatchObject({ status: 'unavailable', error: { code: 'cli-disabled' } })
-    expect(snapshot.credits?.error?.message).toContain('未开启 agy CLI 取数')
+    expect(snapshot.credits?.error?.message).toContain('Получение данных через agy CLI отключено')
   })
 
-  it('代理模式取数不依赖 agy：默认只走代理账户，打开开关后仅 Credits 调用 CLI', async () => {
+  it('Получение данных в режиме прокси не зависит от agy: по умолчанию только аккаунт прокси, после включения переключателя CLI вызывается только для Credits', async () => {
     let enabled = false
     const run = vi.fn<CliRun>(async (request) => ({ exitCode: 0, stderr: '', stdout: JSON.stringify(request.argv.includes('/credits') ? CREDITS_JSON : USAGE_JSON) }))
     const request = vi.fn(async ({ url }: { url: string }) => new Response(JSON.stringify(url.includes('loadCodeAssist')
@@ -374,12 +374,12 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     })
     await new Promise((resolve) => setTimeout(resolve, 0))
     const service = ctx.get(AGY_QUOTA_SERVICE) as AgYQuotaService
-    // 默认关闭：本机有没有 agy 都不影响，套餐额度来自代理账户，一次都不 spawn。
+    // По умолчанию выключено: наличие agy на машине не влияет, квота тарифа берётся из аккаунта прокси, spawn не выполняется ни разу.
     const off = await service.refresh()
     expect(off.groups[0]?.name).toBe('proxy-account')
     expect(off.credits).toMatchObject({ status: 'unavailable', error: { code: 'cli-disabled' } })
     expect(run).not.toHaveBeenCalled()
-    // 打开开关：只有 AI Credits 走 CLI；套餐额度仍由代理账户提供，不被 CLI 账户顶替。
+    // После включения: через CLI идут только AI Credits; квоту тарифа по-прежнему даёт аккаунт прокси и её не подменяет аккаунт CLI.
     enabled = true
     const on = await service.refresh()
     expect(on.groups[0]?.name).toBe('proxy-account')
@@ -387,7 +387,7 @@ describe('AgYQuotaService 经 Cordis Proxy 调用', () => {
     expect(run.mock.calls.map(([call]) => call.argv)).toEqual([expect.arrayContaining(['/credits'])])
   })
 
-  it('打开开关后才 spawn agy；关掉后旧 CLI 快照失效且不再 spawn', async () => {
+  it('agy запускается только после включения переключателя; после выключения старый снимок CLI аннулируется и запуск прекращается', async () => {
     let enabled = false
     const run = vi.fn<CliRun>(async (request) => ({ exitCode: 0, stderr: '', stdout: JSON.stringify(request.argv.includes('/credits') ? CREDITS_JSON : USAGE_JSON) }))
     const ctx = new Context()

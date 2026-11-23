@@ -1,18 +1,22 @@
 /**
- * 代理模式的 OAuth 登录流：PKCE + loopback 回调 + token 换发。
+ * OAuth-поток входа режима прокси: PKCE + loopback-колбэк + перевыпуск token.
  *
- * 口径与 dsh-tool-antigravity 0.5.2 的 oauth-flow 一致：
- * - 授权端点 `https://accounts.google.com/o/oauth2/v2/auth`，S256 挑战；
- * - 回调固定 `http://localhost:51121/oauth-callback`（官方 OAuth client 登记的 redirect），
- *   监听只绑 127.0.0.1；
- * - client 元数据取自 `@cortexkit/antigravity-auth-core` 常量（官方安装型客户端的公开标识）。
+ * Трактовка совпадает с oauth-flow из dsh-tool-antigravity 0.5.2:
+ * - эндпоинт авторизации `https://accounts.google.com/o/oauth2/v2/auth`, S256-челлендж;
+ * - колбэк фиксирован: `http://localhost:51121/oauth-callback` (redirect,
+ *   зарегистрированный официальным OAuth client), прослушивание только на 127.0.0.1;
+ * - метаданные client берутся из констант `@cortexkit/antigravity-auth-core`
+ *   (публичный идентификатор официального установленного клиента).
  *
- * 与参考实现的差异：换发与 token 交换走本插件的**代理感知 fetch**
- * （`runtime/proxied-fetch` 的 live fetch），而不是 core 的裸 socket 传输——
- * 代理模式必须尊重设置页的 proxyUrl，否则「开了代理却登录不了」无法自洽。
+ * Отличие от эталонной реализации: перевыпуск и обмен token идут через
+ * **осведомлённый о прокси fetch** этого плагина (live fetch из
+ * `runtime/proxied-fetch`), а не через голый socket-транспорт core: режим
+ * прокси обязан уважать proxyUrl со страницы настроек, иначе «прокси включён,
+ * а войти нельзя» не согласуется.
  *
- * 一次性流程：start() 生成一代 flow；回调校验 state 后交换 token 并 commit；
- * 过期 / 取消 / dispose 都会关闭监听并作废在途 flow。
+ * Одноразовый поток: start() создаёт одно поколение flow; колбэк проверяет
+ * state, обменивает token и делает commit; истечение / отмена / dispose
+ * закрывают слушатель и аннулируют поток в полёте.
  */
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
@@ -64,7 +68,7 @@ export interface ProxyOAuthStatus {
   authorizationUrl?: string
   expiresAt?: string
   errorCode?: ProxyOAuthErrorCode
-  /** 仅由本地受控错误生成，不包含上游响应或凭据。 */
+  /** Формируется только из локальных контролируемых ошибок; ответ вышестоящего API и учётные данные в неё не попадают. */
   errorMessage?: string
 }
 
@@ -82,7 +86,7 @@ export interface ProxyOAuthFlowOptions {
   randomBytesImpl?: (size: number) => Uint8Array
   listenerFactory?: ProxyLoopbackListenerFactory
   exchangeCode?: (input: { code: string; verifier: string; signal: AbortSignal }) => Promise<ProxyOAuthToken>
-  /** 登录成功后的落盘回调（写 ProxyAccountStore）。 */
+  /** Колбэк записи на диск после успешного входа (пишет ProxyAccountStore). */
   commit?: (token: ProxyOAuthToken, signal: AbortSignal) => Promise<ProxyCredential>
 }
 
@@ -165,17 +169,17 @@ export function createProxyOAuthFlow(options: ProxyOAuthFlowOptions = {}): Proxy
     candidate.active = false
     if (pending === candidate) pending = undefined
     clearTimeout(candidate.timeout)
-    candidate.controller.abort(new ProxyOAuthError(phase, phase === 'expired' ? '代理模式登录已过期' : '代理模式登录已取消'))
+    candidate.controller.abort(new ProxyOAuthError(phase, phase === 'expired' ? 'Вход в режим прокси истёк' : 'Вход в режим прокси отменён'))
     status = { phase, errorCode: phase }
     await closeListener(candidate)
   }
 
   return {
     start: async () => {
-      if (disposed) throw new ProxyOAuthError('internal', '代理模式登录流已卸载')
+      if (disposed) throw new ProxyOAuthError('internal', 'Поток входа режима прокси выгружен')
       const generation = ++startGeneration
       if (pending) await cancelPending(pending, 'cancelled')
-      if (disposed || generation !== startGeneration) throw new ProxyOAuthError('cancelled', '代理模式登录已取消')
+      if (disposed || generation !== startGeneration) throw new ProxyOAuthError('cancelled', 'Вход в режим прокси отменён')
       const verifier = Buffer.from(random(32)).toString('base64url')
       const state = Buffer.from(random(32)).toString('base64url')
       const challenge = createHash('sha256').update(verifier).digest('base64url')
@@ -202,11 +206,11 @@ export function createProxyOAuthFlow(options: ProxyOAuthFlowOptions = {}): Proxy
       status = { phase: 'pending', authorizationUrl: candidate.authorizationUrl, expiresAt: new Date(candidate.expiresAt).toISOString() }
       try {
         await listenerClosing
-        if (!candidate.active || pending !== candidate) throw new ProxyOAuthError('cancelled', '代理模式登录已取消')
+        if (!candidate.active || pending !== candidate) throw new ProxyOAuthError('cancelled', 'Вход в режим прокси отменён')
         candidate.listener = await listenerFactory.listen((request) => handleCallback(request))
         if (!candidate.active || pending !== candidate) {
           await closeListener(candidate)
-          throw new ProxyOAuthError('cancelled', '代理模式登录已取消')
+          throw new ProxyOAuthError('cancelled', 'Вход в режим прокси отменён')
         }
       } catch (error) {
         clearTimeout(candidate.timeout)
@@ -222,12 +226,12 @@ export function createProxyOAuthFlow(options: ProxyOAuthFlowOptions = {}): Proxy
     status: () => status,
     completeCallbackUrl: async (callbackUrl) => {
       if (typeof callbackUrl !== 'string' || callbackUrl.length === 0 || callbackUrl.length > MAX_CALLBACK_VALUE_LENGTH) {
-        throw new ProxyOAuthError('invalid-callback-url', '回调 URL 无效')
+        throw new ProxyOAuthError('invalid-callback-url', 'Недопустимый URL колбэка')
       }
       let parsed: URL
-      try { parsed = new URL(callbackUrl) } catch { throw new ProxyOAuthError('invalid-callback-url', '回调 URL 无效') }
+      try { parsed = new URL(callbackUrl) } catch { throw new ProxyOAuthError('invalid-callback-url', 'Недопустимый URL колбэка') }
       if (parsed.protocol !== 'http:' || parsed.username || parsed.password || parsed.hash) {
-        throw new ProxyOAuthError('invalid-callback-url', '回调 URL 无效')
+        throw new ProxyOAuthError('invalid-callback-url', 'Недопустимый URL колбэка')
       }
       const result = await completeCallback({ method: 'GET', host: parsed.host, url: `${parsed.pathname}${parsed.search}` })
       return result
@@ -252,40 +256,40 @@ export function createProxyOAuthFlow(options: ProxyOAuthFlowOptions = {}): Proxy
       if (result.completed) return callbackResponse(200, 'success')
       return callbackResponse(result.errorCode === 'cancelled' ? 409 : 400, result.errorCode ?? 'failed')
     } catch (error) {
-      const safe = error instanceof ProxyOAuthError ? error : new ProxyOAuthError('internal', '回调处理失败')
+      const safe = error instanceof ProxyOAuthError ? error : new ProxyOAuthError('internal', 'Не удалось обработать колбэк')
       return callbackResponse(safe.code === 'port-conflict' ? 409 : 400, safe.code)
     }
   }
 
   async function completeCallback(request: ProxyLoopbackCallbackRequest): Promise<{ completed: boolean; errorCode?: ProxyOAuthErrorCode }> {
-    if (disposed) throw new ProxyOAuthError('internal', '代理模式登录流已卸载')
+    if (disposed) throw new ProxyOAuthError('internal', 'Поток входа режима прокси выгружен')
     const candidate = pending
-    if (!candidate || !candidate.active) throw new ProxyOAuthError('internal', '没有进行中的代理模式登录')
-    if (request.method !== 'GET') throw new ProxyOAuthError('invalid-callback-url', '回调方法不受支持')
+    if (!candidate || !candidate.active) throw new ProxyOAuthError('internal', 'Нет активного входа в режим прокси')
+    if (request.method !== 'GET') throw new ProxyOAuthError('invalid-callback-url', 'Метод колбэка не поддерживается')
     if (typeof request.host !== 'string' || !CALLBACK_HOSTS.includes(request.host.toLowerCase())) {
-      throw new ProxyOAuthError('invalid-callback-url', '回调主机不受支持')
+      throw new ProxyOAuthError('invalid-callback-url', 'Хост колбэка не поддерживается')
     }
     let parsed: URL
-    try { parsed = new URL(request.url, `http://${request.host}`) } catch { throw new ProxyOAuthError('invalid-callback-url', '回调路径无效') }
+    try { parsed = new URL(request.url, `http://${request.host}`) } catch { throw new ProxyOAuthError('invalid-callback-url', 'Недопустимый путь колбэка') }
     if (parsed.pathname !== PROXY_OAUTH_CALLBACK_PATH || parsed.username || parsed.password || parsed.hash) {
-      throw new ProxyOAuthError('invalid-callback-url', '回调路径不受支持')
+      throw new ProxyOAuthError('invalid-callback-url', 'Путь колбэка не поддерживается')
     }
     const params = parsed.searchParams
     const state = params.get('state')
     const code = params.get('code')
     const oauthError = params.get('error')
-    // state 不匹配不能消耗在途 flow：浏览器可能送来上一个标签页的旧回调。
+    // Несовпадение state не должно расходовать поток в полёте: браузер может прислать старый колбэк из предыдущей вкладки.
     if (state !== candidate.state) {
       return { completed: false, errorCode: 'state-mismatch' }
     }
     candidate.active = false
-    // 回调已消费，但 token 交换仍属于当前流程，取消/过期需要继续中止它。
+    // Колбэк уже обработан, но обмен token относится к текущему потоку, поэтому отмена/истечение должны его прервать.
     status = { phase: 'finishing', expiresAt: new Date(candidate.expiresAt).toISOString() }
     void closeListener(candidate)
     if (oauthError !== null) {
       pending = undefined
       clearTimeout(candidate.timeout)
-      candidate.controller.abort(new ProxyOAuthError('oauth-error', '授权被拒绝'))
+      candidate.controller.abort(new ProxyOAuthError('oauth-error', 'Авторизация отклонена'))
       status = { phase: 'failed', errorCode: 'oauth-error' }
       return { completed: false, errorCode: 'oauth-error' }
     }
@@ -297,7 +301,7 @@ export function createProxyOAuthFlow(options: ProxyOAuthFlowOptions = {}): Proxy
     }
     try {
       const token = await withProxyAccountDeadline(signal => exchange({ code, verifier: candidate.verifier, signal }), candidate.controller.signal, ttlMs)
-      if (candidate.controller.signal.aborted) throw new ProxyOAuthError('cancelled', '代理模式登录已取消')
+      if (candidate.controller.signal.aborted) throw new ProxyOAuthError('cancelled', 'Вход в режим прокси отменён')
       if (options.commit) await withProxyAccountDeadline(signal => options.commit!(token, signal), candidate.controller.signal, ttlMs)
       candidate.controller.signal.throwIfAborted()
       if (pending === candidate) status = { phase: 'success' }
@@ -315,7 +319,7 @@ export function createProxyOAuthFlow(options: ProxyOAuthFlowOptions = {}): Proxy
   }
 }
 
-/** Google token 交换；响应只在 Host 内存解析，错误消息不含凭据。 */
+/** Обмен token Google; ответ разбирается только в памяти Host, сообщения об ошибках не содержат учётных данных. */
 export function createTokenExchanger(fetchImpl: typeof fetch, now: () => number = () => Date.now()) {
   return async ({ code, verifier, signal }: { code: string; verifier: string; signal: AbortSignal }): Promise<ProxyOAuthToken> => {
     return withProxyAccountDeadline(async boundedSignal => {
@@ -334,12 +338,12 @@ export function createTokenExchanger(fetchImpl: typeof fetch, now: () => number 
     })
     if (!response.ok) {
       try { await response.body?.cancel() } catch { /* best effort */ }
-      throw new ProxyOAuthError('token-exchange-failed', `授权码交换失败（HTTP ${response.status}）`)
+      throw new ProxyOAuthError('token-exchange-failed', `Обмен кода авторизации не удался (HTTP ${response.status})`)
     }
     const payload = await readJsonBounded(response, boundedSignal)
     if (!isRecord(payload) || typeof payload.access_token !== 'string' || payload.access_token.length === 0
       || typeof payload.refresh_token !== 'string' || payload.refresh_token.length === 0) {
-      throw new ProxyOAuthError('token-exchange-failed', 'token 响应缺少必需字段')
+      throw new ProxyOAuthError('token-exchange-failed', 'В ответе token нет обязательных полей')
     }
     const expiresIn = typeof payload.expires_in === 'number' && Number.isFinite(payload.expires_in) && payload.expires_in > 0 ? payload.expires_in : 3600
     return {
@@ -352,7 +356,7 @@ export function createTokenExchanger(fetchImpl: typeof fetch, now: () => number 
   }
 }
 
-/** 用 refresh_token 换发 access token（代理感知 fetch）。 */
+/** Перевыпускает access token по refresh_token (fetch, осведомлённый о прокси). */
 export async function refreshProxyAccessToken(
   refreshToken: string,
   fetchImpl: typeof fetch,
@@ -373,11 +377,11 @@ export async function refreshProxyAccessToken(
   })
   if (!response.ok) {
     try { await response.body?.cancel() } catch { /* best effort */ }
-    throw new ProxyOAuthError('token-exchange-failed', `换发 access token 失败（HTTP ${response.status}）`)
+    throw new ProxyOAuthError('token-exchange-failed', `Не удалось перевыпустить access token (HTTP ${response.status})`)
   }
   const payload = await readJsonBounded(response, boundedSignal)
   if (!isRecord(payload) || typeof payload.access_token !== 'string' || payload.access_token.length === 0) {
-    throw new ProxyOAuthError('token-exchange-failed', '换发响应缺少 access_token')
+    throw new ProxyOAuthError('token-exchange-failed', 'В ответе перевыпуска нет access_token')
   }
   const expiresIn = typeof payload.expires_in === 'number' && Number.isFinite(payload.expires_in) && payload.expires_in > 0 ? payload.expires_in : 3600
   return {
@@ -388,7 +392,7 @@ export async function refreshProxyAccessToken(
   }, signal)
 }
 
-/** 只绑 127.0.0.1；生产使用官方登记端口，测试可用随机端口而保持原 Host 校验。 */
+/** Слушает только 127.0.0.1; в проде используется официально зарегистрированный порт, в тестах допустим случайный при сохранении прежней проверки Host. */
 export function createProxyLoopbackListenerFactory(port = PROXY_OAUTH_CALLBACK_PORT): ProxyLoopbackListenerFactory {
   return {
     listen: (handler) => new Promise<ProxyLoopbackListener>((resolve, reject) => {
@@ -430,23 +434,23 @@ function emailFromTokenResponse(payload: Record<string, unknown>): { email?: str
   try {
     const claims: unknown = JSON.parse(Buffer.from(segments[1], 'base64url').toString('utf8'))
     if (isRecord(claims) && typeof claims.email === 'string' && claims.email.length > 0) return { email: claims.email }
-  } catch { /* 缺邮箱不影响登录 */ }
+  } catch { /* отсутствие почты входу не мешает */ }
   return {}
 }
 
 async function readJsonBounded(response: Response, signal: AbortSignal): Promise<unknown> {
   const text = await readProxyText(response, { signal, maxBytes: MAX_TOKEN_RESPONSE_BYTES,
     idleTimeoutMs: PROXY_ACCOUNT_REQUEST_TIMEOUT_MS, totalTimeoutMs: PROXY_ACCOUNT_REQUEST_TIMEOUT_MS })
-  try { return JSON.parse(text) as unknown } catch { throw new ProxyOAuthError('token-exchange-failed', 'token 响应不是合法 JSON') }
+  try { return JSON.parse(text) as unknown } catch { throw new ProxyOAuthError('token-exchange-failed', 'Ответ token — не корректный JSON') }
 }
 
-/** 同时约束连接与响应读取；即使注入的 fetch 忽略 signal，调用方也会按时结束。 */
+/** Ограничивает одновременно соединение и чтение ответа; даже если внедрённый fetch игнорирует signal, вызывающий завершится вовремя. */
 export async function withProxyAccountDeadline<T>(operation: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal,
   timeoutMs = PROXY_ACCOUNT_REQUEST_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController()
   const boundedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
   boundedSignal.throwIfAborted()
-  const timer = setTimeout(() => controller.abort(new ProxyOAuthError('token-exchange-failed', '代理账户请求超时')), timeoutMs)
+  const timer = setTimeout(() => controller.abort(new ProxyOAuthError('token-exchange-failed', 'Таймаут запроса к аккаунту прокси')), timeoutMs)
   let onAbort: (() => void) | undefined
   const cancelled = new Promise<never>((_, reject) => {
     onAbort = () => reject(boundedSignal.reason)
@@ -460,15 +464,15 @@ export async function withProxyAccountDeadline<T>(operation: (signal: AbortSigna
 
 function callbackResponse(status: number, outcome: string): ProxyLoopbackCallbackResponse {
   const body = outcome === 'success'
-    ? '<!doctype html><meta charset="utf-8"><title>授权完成</title><p>授权完成，可返回 DeepSeek Harness 继续使用代理模式。</p>'
-    : '<!doctype html><meta charset="utf-8"><title>授权未完成</title><p>授权未完成，请返回 DeepSeek Harness 查看原因。</p>'
+    ? '<!doctype html><meta charset="utf-8"><title>Авторизация завершена</title><p>Авторизация завершена; можно вернуться в DeepSeek Harness и продолжить работу в режиме прокси.</p>'
+    : '<!doctype html><meta charset="utf-8"><title>Авторизация не завершена</title><p>Авторизация не завершена; вернитесь в DeepSeek Harness и посмотрите причину.</p>'
   return { status, headers: RESPONSE_HEADERS, body }
 }
 
 function asListenerError(error: unknown): ProxyOAuthError {
   if (error instanceof ProxyOAuthError) return error
-  if (isRecord(error) && error.code === 'EADDRINUSE') return new ProxyOAuthError('port-conflict', `回调端口 ${PROXY_OAUTH_CALLBACK_PORT} 已被占用`)
-  return new ProxyOAuthError('internal', '回调监听启动失败')
+  if (isRecord(error) && error.code === 'EADDRINUSE') return new ProxyOAuthError('port-conflict', `Порт колбэка ${PROXY_OAUTH_CALLBACK_PORT} уже занят`)
+  return new ProxyOAuthError('internal', 'Не удалось запустить слушатель колбэка')
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

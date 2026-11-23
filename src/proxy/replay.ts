@@ -1,9 +1,10 @@
 /**
- * 代理模式的 replay 元数据：块对齐的 thoughtSignature 保留。
+ * replay-метаданные режима прокси: сохранение выровненных по блокам thoughtSignature.
  *
- * 口径与 dsh-tool-antigravity 的 replay.ts 相同（只保留上游签名的有界子集），
- * provider 标识为 `antigravity-proxy`，因此 ACP 模式的 replay 状态不会被
- * 代理模式误用，反之亦然。
+ * Трактовка совпадает с replay.ts из dsh-tool-antigravity (сохраняется только
+ * ограниченное подмножество подписей вышестоящего API), идентификатор provider —
+ * `antigravity-proxy`, поэтому состояние replay режима ACP не переиспользуется
+ * режимом прокси, и наоборот.
  */
 import type { Message, ReplayEnvelope, ToolSchema } from '@deepseek-ai/dsh-llm'
 
@@ -65,7 +66,7 @@ export function createProxyReplayState(
   }
 }
 
-/** 校验历史消息上的 replay 元数据；不兼容返回 undefined（按无签名重放）。 */
+/** Проверяет replay-метаданные на сообщениях истории; при несовместимости возвращает undefined (переигрываем без подписи). */
 export function compatibleProxyReplayState(
   message: Message,
   model: string,
@@ -112,13 +113,15 @@ export function compatibleProxyReplayState(
   }
 }
 
-/** DSH 工具 schema → 上游 functionDeclarations 子集（有界、可序列化）。 */
+/** Схема инструмента DSH → подмножество functionDeclarations вышестоящего API (ограниченное, сериализуемое). */
 export function buildProxyFunctionDeclarations(tools: readonly ToolSchema[] | undefined): readonly Record<string, unknown>[] {
   if (tools === undefined) return []
   return [...tools].slice(0, 384).map((tool) => {
-    // 本地 $ref 指向同一个工具 schema 的内部：DSH 的工具参数就带这种引用
-    // （magpie 的直连实现专门为它写了展开，issue #4561）。不展开会把整个
-    // 节点退化成空对象，模型与上游都看不到真实参数结构。
+    // Локальный $ref указывает внутрь той же схемы инструмента: параметры
+    // инструментов DSH несут такие ссылки (в прямой реализации magpie для них
+    // написан отдельный разворот, issue #4561). Без разворота весь узел
+    // вырождается в пустой объект, и ни модель, ни вышестоящий API не видят
+    // реальной структуры параметров.
     const scope: SchemaScope = { root: tool.parameters, defs: collectLocalDefs(tool.parameters) }
     return {
       name: boundedName(tool.name),
@@ -129,13 +132,13 @@ export function buildProxyFunctionDeclarations(tools: readonly ToolSchema[] | un
 }
 
 interface SchemaScope {
-  /** 该工具 parameters 的根，供 `#` 与 `#/…` 指针解析。 */
+  /** Корень parameters этого инструмента для разбора указателей `#` и `#/…`. */
   readonly root: unknown
-  /** 根上的 `$defs` / `definitions`，供名字或指针末段回退。 */
+  /** `$defs` / `definitions` на корне — запасной вариант по имени или последнему сегменту указателя. */
   readonly defs: ReadonlyMap<string, unknown>
 }
 
-/** 收集根上的 `$defs` / `definitions`；两个键都存在时后者不覆盖前者。 */
+/** Собирает `$defs` / `definitions` с корня; если есть оба ключа, второй не перекрывает первый. */
 function collectLocalDefs(root: unknown): ReadonlyMap<string, unknown> {
   const defs = new Map<string, unknown>()
   if (!isRecord(root)) return defs
@@ -147,7 +150,7 @@ function collectLocalDefs(root: unknown): ReadonlyMap<string, unknown> {
   return defs
 }
 
-/** 解析本地 `$ref`：`#`、JSON Pointer（`#/properties/x/items`）或末段名字。 */
+/** Разбирает локальный `$ref`: `#`, JSON Pointer (`#/properties/x/items`) или имя в последнем сегменте. */
 function resolveLocalRef(ref: string, scope: SchemaScope): unknown {
   if (ref === '#') return scope.root
   const name = ref.slice(ref.lastIndexOf('/') + 1)
@@ -163,7 +166,7 @@ function resolveLocalRef(ref: string, scope: SchemaScope): unknown {
     else { current = undefined; break }
     if (current === undefined) break
   }
-  // 指针没走通时退回「最后一段作为 $defs / definitions 名字」。
+  // Если указатель не разрешился, берём последний сегмент как имя в $defs / definitions.
   return current === undefined ? scope.defs.get(name) : current
 }
 
@@ -178,15 +181,17 @@ function isNullBranch(branch: unknown): boolean {
 }
 
 function sanitizeSchema(value: unknown, depth = 0, scope?: SchemaScope, isRoot = false): Record<string, unknown> | undefined {
-  // 布尔 schema：true 是「任意值」（按 {} 处理，随后按形状推断），false 是
-  // 「没有值」，整个节点/属性/分支被删掉。Google 会因为 `items: true` 这类节点
-  // 拒绝整个请求（"Invalid value at '…items.items' …, true"）。
+  // Булева схема: true — «любое значение» (трактуем как {}, форму выводим
+  // дальше), false — «значения нет», и весь узел/свойство/ветка удаляется.
+  // Google отвергает весь запрос из-за узлов вида `items: true`
+  // ("Invalid value at '…items.items' …, true").
   if (value === false) return undefined
   if (value === true) value = {}
   if (depth > 8 || !isRecord(value)) return { type: isRoot ? 'object' : 'string' }
   let source = value
-  // 本地 $ref：循环解链（zod/生成器会产生别名链），并保留本节点的兄弟键
-  // （description / nullable / enum …）——只挑 description 会让兄弟约束消失。
+  // Локальный $ref: раскручиваем цепочки (zod/генераторы создают цепочки
+  // псевдонимов) и сохраняем соседние ключи узла (description / nullable / enum …) —
+  // выбор только description терял бы соседние ограничения.
   if (typeof source.$ref === 'string' && source.$ref.length > 0 && scope !== undefined) {
     const seen = new Set<string>()
     let ref: string | undefined = source.$ref
@@ -220,12 +225,14 @@ function sanitizeSchema(value: unknown, depth = 0, scope?: SchemaScope, isRoot =
   let unionRequired: string[] | undefined
   let unionProperties: Record<string, unknown> | undefined
   if (rawUnion !== undefined) {
-    // foldUnion（照 magpie 的直连实现）：**本节点自己说的算**，union 只贡献能合并
-    // 的部分——null 分支给 nullable；对象形态下分支声明的字段并进 properties
-    // （第一个声明它的分支决定形状）；只有所有非 null 分支都要求的字段才算
-    // required；「哪些字段能一起给」和 not 这类规则在上游的 schema 子集里表达
-    // 不了，丢弃。照 union 折叠整个节点会丢掉对象结构与显式 type，上游随即 400
-    // （"input_schema.type: Input should be 'object'"）。
+    // foldUnion (как в прямой реализации magpie): **решает сам узел**, union даёт
+    // только то, что можно объединить: ветка null даёт nullable; в объектной форме
+    // поля, объявленные ветками, сливаются в properties (форму определяет первая
+    // объявившая их ветка); required — только поля, которых требуют все не-null
+    // ветки; правила «какие поля можно давать вместе» и not в подмножестве схем
+    // вышестоящего API не выражаются и отбрасываются. Свёртка всего узла по union
+    // потеряла бы структуру объекта и явный type, и вышестоящий API ответил бы 400.
+    // ("input_schema.type: Input should be 'object'").
     const objectLike = source.type === 'object' || isRecord(source.properties)
       || (Array.isArray(source.type) && source.type.some((item) => typeof item === 'string' && item.toLowerCase() === 'object'))
     const props: Record<string, unknown> = {}
@@ -269,8 +276,9 @@ function sanitizeSchema(value: unknown, depth = 0, scope?: SchemaScope, isRoot =
     hints.push(`Must be ${String(source.const)}`)
     explicitType ??= typeof source.const
   } else if (Array.isArray(source.enum)) {
-    // 空串与纯空白都是上游眼里的空枚举值（"enum[3]: cannot be empty"）；
-    // 数字 / 布尔 0 与 false 不是空值，不能一起过滤掉。
+    // Пустая строка и одни пробелы — пустые значения enum в глазах вышестоящего
+    // API ("enum[3]: cannot be empty"); числовой/булев 0 и false пустыми не
+    // являются и не должны отфильтровываться вместе с ними.
     const rawEnum = source.enum.slice(0, 128).filter((item) => ['string', 'number', 'boolean'].includes(typeof item)
       && !(typeof item === 'string' && item.trim() === ''))
     if (rawEnum.length > 0) {
@@ -282,11 +290,12 @@ function sanitizeSchema(value: unknown, depth = 0, scope?: SchemaScope, isRoot =
       }
     }
   }
-  // items 只出现在 array 上、properties 只出现在 object 上：节点有 items 就是
-  // array、有 properties 就是 object，**优先于**显式 type 与从 enum/const 推断的
-  // 类型（未类型化的数组 `{items:{type:'string'}, enum:[…]}` 被推成 string 后，
-  // items 挂在 string 上会让上游整轮 400）。形状说不清的节点回退 string，只有
-  // 工具参数的根一定是 object。
+  // items бывает только у array, properties — только у object: узел с items — это
+  // array, с properties — object, **приоритетнее** явного type и типа, выведенного
+  // из enum/const (нетипизированный массив `{items:{type:'string'}, enum:[…]}`
+  // после вывода в string вешает items на string, и вышестоящий API отвечает 400
+  // на весь раунд). Узлы с неясной формой откатываются в string; только корень
+  // параметров инструмента всегда object.
   const hasProperties = isRecord(source.properties)
   const type = source.items !== undefined ? 'array' : hasProperties ? 'object' : explicitType ?? (isRoot ? 'object' : 'string')
   const output: Record<string, unknown> = { type }
@@ -302,7 +311,7 @@ function sanitizeSchema(value: unknown, depth = 0, scope?: SchemaScope, isRoot =
     for (const [key, item] of Object.entries(declared).slice(0, 128)) {
       if (hasControl(key) || key.length === 0) continue
       const cleaned = sanitizeSchema(item, depth + 1, scope)
-      // false schema 的属性整体删掉：模型看不到一个「不存在的参数」。
+      // Свойства с false-схемой удаляются целиком: модель не должна видеть «несуществующий параметр».
       if (cleaned !== undefined) properties[key.slice(0, 128)] = cleaned
     }
     output.properties = properties

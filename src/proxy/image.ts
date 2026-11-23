@@ -1,12 +1,17 @@
 /**
- * 代理模式的图片准入：把 DSH 附件引用读成上游 `inlineData` part。
+ * Допуск изображений в режиме прокси: ссылка на вложение DSH читается как part
+ * `inlineData` вышестоящего API.
  *
- * 口径与 dsh-tool-antigravity 0.5.2 的私有路由一致：
- * - 单图请求版本上限 4MP / 1MB（`readImageRequest` 由宿主附件服务投影与压缩）；
- * - 整请求内联图片预算 12MB（base64 表示字节），超预算按「最旧优先」协商
- *   `IMAGE_OFFLOAD_REQUIRED`，由宿主 offload 后重试；
- * - 已被宿主 offload 的图片投影成占位文本（`offloadedImageText`），不谎称发送了像素；
- * - 附件服务缺席时图片输入报 `UNSUPPORTED_MODALITY`，文本能力不受影响。
+ * Трактовка совпадает с приватным маршрутом dsh-tool-antigravity 0.5.2:
+ * - версия одного изображения: не более 4MP / 1MB (`readImageRequest` проецирует
+ *   и сжимает сервис вложений хоста);
+ * - бюджет inline-изображений на запрос 12MB (в байтах base64); при превышении
+ *   согласуется `IMAGE_OFFLOAD_REQUIRED` по принципу «сначала самое старое», и
+ *   после offload на хосте запрос повторяется;
+ * - уже выгруженные хостом изображения проецируются в текст-заглушку
+ *   (`offloadedImageText`) и не выдают себя за отправленные пиксели;
+ * - без сервиса вложений ввод изображений даёт `UNSUPPORTED_MODALITY`, текстовая
+ *   возможность при этом не страдает.
  */
 import { Buffer } from 'node:buffer'
 import { requestImageDimensions } from '@deepseek-ai/dsh-attachment'
@@ -18,7 +23,7 @@ import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 
 export const PROXY_REQUEST_IMAGE_MAX_PIXELS = 4 * 1024 * 1024
 export const PROXY_REQUEST_IMAGE_MAX_BYTES = 1024 * 1024
-/** 内联图片预算：base64 表示字节；超出即协商 offload。 */
+/** Бюджет inline-изображений: байты в представлении base64; при превышении согласуется offload. */
 export const PROXY_INLINE_IMAGE_BYTES = 12 * 1024 * 1024
 
 export type ProxyAttachmentReader = Pick<AttachmentStore, 'readImage'> & {
@@ -35,24 +40,24 @@ export function proxyImageRequestTarget(ref: ImageAttachmentRef): ImageRequestTa
   return { ...requestImageDimensions(ref.width, ref.height, PROXY_REQUEST_IMAGE_MAX_PIXELS), maxBytes: PROXY_REQUEST_IMAGE_MAX_BYTES }
 }
 
-/** 把已 offload 的图片投影成占位文本；未 offload 的保持原样。 */
+/** Проецирует выгруженное изображение в текст-заглушку; невыгруженное остаётся как есть. */
 export function projectProxyOffloadedImages(messages: readonly RequestMessage[]): readonly RequestMessage[] {
   return projectOffloadedImages(messages, (ref: ImageAttachmentRef) => offloadedImageText(ref))
 }
 
-/** 读取一张请求版本图片；优先 `readImageRequest`（带尺寸与字节上限）。 */
+/** Читает одно изображение запроса; предпочтителен `readImageRequest` (с лимитами размера и байтов). */
 export async function readProxyImage(
   attachments: ProxyAttachmentReader,
   ref: ImageAttachmentRef,
   signal: AbortSignal | undefined,
 ): Promise<ProxyImageRead> {
-  if (signal?.aborted) throw llmError('代理模式请求已取消', 'CANCELLED')
+  if (signal?.aborted) throw llmError('Запрос режима прокси отменён', 'CANCELLED')
   if (typeof attachments.readImageRequest === 'function') {
     const stored = await withImageAbort(attachments.readImageRequest(ref, proxyImageRequestTarget(ref), signal), signal)
     validateImageBytes(stored.data, stored.mediaType)
     return { mediaType: stored.mediaType, encoded: Buffer.from(stored.data).toString('base64'), bytes: stored.data.byteLength }
   }
-  if (ref.width * ref.height > PROXY_REQUEST_IMAGE_MAX_PIXELS) throw llmError('宿主附件服务未提供请求图片缩放，图片超出像素上限', 'UNSUPPORTED_MODALITY')
+  if (ref.width * ref.height > PROXY_REQUEST_IMAGE_MAX_PIXELS) throw llmError('Сервис вложений хоста не предоставил масштабирование изображения запроса; изображение превышает лимит пикселей', 'UNSUPPORTED_MODALITY')
   const stored = await withImageAbort(attachments.readImage(ref as never, signal), signal)
   validateImageBytes(stored.data, stored.ref.mediaType)
   return { mediaType: stored.ref.mediaType, encoded: Buffer.from(stored.data).toString('base64'), bytes: stored.data.byteLength }
@@ -60,7 +65,7 @@ export async function readProxyImage(
 
 function validateImageBytes(data: Uint8Array, mediaType: string): void {
   if (data.byteLength === 0 || data.byteLength > PROXY_REQUEST_IMAGE_MAX_BYTES || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mediaType)) {
-    throw llmError('代理模式请求图片超出字节上限或媒体类型不受支持', 'UNSUPPORTED_MODALITY')
+    throw llmError('Изображение запроса режима прокси превышает лимит байтов или его тип не поддерживается', 'UNSUPPORTED_MODALITY')
   }
 }
 
@@ -69,7 +74,7 @@ async function withImageAbort<T>(operation: Promise<T>, signal?: AbortSignal): P
   let onAbort: (() => void) | undefined
   try {
     return await Promise.race([operation, new Promise<never>((_, reject) => {
-      onAbort = () => reject(llmError('代理模式请求已取消', 'CANCELLED'))
+      onAbort = () => reject(llmError('Запрос режима прокси отменён', 'CANCELLED'))
       if (signal.aborted) onAbort()
       else signal.addEventListener('abort', onAbort, { once: true })
     })])
@@ -77,8 +82,10 @@ async function withImageAbort<T>(operation: Promise<T>, signal?: AbortSignal): P
 }
 
 /**
- * 还需 offload 多少张最旧的保留图片才能让内联预算成立；0 表示当前请求放得下。
- * `sentBytes` 是本次实际发送的每张附件字节（base64 前），缺省时按引用上的 bytes 估。
+ * Сколько самых старых сохраняемых изображений ещё нужно выгрузить, чтобы влезть
+ * в inline-бюджет; 0 — текущий запрос помещается.
+ * `sentBytes` — фактически отправленные байты каждого вложения (до base64); при
+ * отсутствии оцениваются по bytes из ссылки.
  */
 export function requiredProxyImageOffload(
   messages: readonly RequestMessage[],

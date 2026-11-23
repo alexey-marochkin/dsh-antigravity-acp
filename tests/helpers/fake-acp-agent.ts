@@ -1,20 +1,20 @@
 /**
- * 进程内假 ACP agent（测试桩，非产品代码）。
+ * Внутрипроцессный фальшивый ACP agent (тестовый стенд, не продуктовый код).
  *
- * 与既有 tests/agent-link.test.ts 同模式：用两条交叉的 TransformStream 组成
- * 一条双向 JSON-RPC 通道注入 AgentLink，**不启动真实官方二进制、不触碰
- * child_process**。本桩额外提供：
- * - 按方法注册的应答器（返回值即 JSON-RPC result；返回 NO_REPLY 则挂起该
- *   请求，交由测试手动应答）；
- * - agent → client 的请求（用于 session/request_permission 与非预期原生请求）；
- * - 客户端请求/通知的记录，供断言。
+ * Тот же приём, что в tests/agent-link.test.ts: два перекрёстных TransformStream образуют
+ * двунаправленный канал JSON-RPC, внедряемый в AgentLink; **реальный официальный бинарник не запускается,
+ * child_process не затрагивается**. Стенд дополнительно даёт:
+ * - ответчики, регистрируемые по методу (возвращаемое значение — JSON-RPC result; при NO_REPLY запрос
+ *   зависает и отвечается тестом вручную);
+ * - запросы agent → client (для session/request_permission и неожиданных нативных запросов);
+ * - записи клиентских запросов и уведомлений для проверок.
  *
- * 构造时可注入外部消息级双向流（例如由假 subprocess 的字节通道转型而来），
- * 缺省仍自建内部通道对。
+ * При создании можно внедрить внешний двунаправленный поток сообщений (например, преобразованный из байтового канала фальшивого subprocess),
+ * по умолчанию строится собственная внутренняя пара каналов.
  */
 import type { AnyMessage, JsonRpcId, Stream } from '@agentclientprotocol/sdk'
 
-/** 应答器返回该符号表示「本次不自动应答」。 */
+/** Ответчик, возвращающий этот символ, означает «на этот раз без автоматического ответа». */
 export const NO_REPLY = Symbol('no-reply')
 
 type AnyMessageView = AnyMessage & { method?: string; params?: unknown; id?: JsonRpcId | null }
@@ -28,13 +28,13 @@ export interface RecordedRequest {
 export type RequestHandler = (params: Record<string, unknown>) => unknown | Promise<unknown>
 
 export class FakeAcpAgent {
-  /** 注入给 AgentLink 的双向流。 */
+  /** Двунаправленный поток, внедряемый в AgentLink. */
   readonly stream: Stream
-  /** client → agent 的请求记录（按到达顺序）。 */
+  /** Записи запросов client → agent (в порядке поступления). */
   readonly requests: RecordedRequest[] = []
-  /** client → agent 的通知记录（按到达顺序）。 */
+  /** Записи уведомлений client → agent (в порядке поступления). */
   readonly notifications: Array<{ method: string; params: Record<string, unknown> }> = []
-  /** 尚未应答的 client 请求 id。 */
+  /** id клиентских запросов без ответа. */
   readonly unanswered = new Set<JsonRpcId>()
 
   #reader: ReadableStreamDefaultReader<AnyMessage>
@@ -58,50 +58,50 @@ export class FakeAcpAgent {
     void this.#pump()
   }
 
-  /** 注册某个 client → agent 请求方法的自动应答器。 */
+  /** Регистрирует автоматический ответчик для метода запроса client → agent. */
   on(method: string, handler: RequestHandler): this {
     this.#handlers.set(method, handler)
     return this
   }
 
-  /** 取某个方法已收到的全部请求。 */
+  /** Возвращает все полученные запросы метода. */
   requestsFor(method: string): RecordedRequest[] {
     return this.requests.filter((request) => request.method === method)
   }
 
-  /** 取某个方法收到的通知。 */
+  /** Возвращает полученные уведомления метода. */
   notificationsFor(method: string): Array<{ method: string; params: Record<string, unknown> }> {
     return this.notifications.filter((notification) => notification.method === method)
   }
 
-  /** 手动应答某个方法的第 index 个请求。 */
+  /** Вручную отвечает на index-й запрос метода. */
   async reply(method: string, result: unknown, index = 0): Promise<void> {
     const request = this.requestsFor(method)[index]
-    if (!request) throw new Error(`假 agent 未收到 ${method} 请求（index=${index}）`)
+    if (!request) throw new Error(`Фальшивый агент не получил запрос ${method} (index=${index})`)
     this.unanswered.delete(request.id)
     await this.#write({ jsonrpc: '2.0', id: request.id, result })
   }
 
-  /** 以 JSON-RPC error 应答某个方法的第 index 个请求。 */
+  /** Отвечает JSON-RPC error на index-й запрос метода. */
   async replyError(method: string, error: { code: number; message: string }, index = 0): Promise<void> {
     const request = this.requestsFor(method)[index]
-    if (!request) throw new Error(`假 agent 未收到 ${method} 请求（index=${index}）`)
+    if (!request) throw new Error(`Фальшивый агент не получил запрос ${method} (index=${index})`)
     this.unanswered.delete(request.id)
     await this.#write({ jsonrpc: '2.0', id: request.id, error })
   }
 
-  /** 主动发出一个 client 通知（如 session/update）。 */
+  /** Сам отправляет уведомление client (например, session/update). */
   async notify(method: string, params: Record<string, unknown>): Promise<void> {
     await this.#write({ jsonrpc: '2.0', method, params })
   }
 
-  /** 主动发起一个 agent → client 请求并等待 client 的应答。 */
+  /** Сам инициирует запрос agent → client и ждёт ответа client. */
   async callClient(method: string, params: Record<string, unknown>, timeoutMs = 2_000): Promise<AnyMessageView> {
     const id: JsonRpcId = `agent-req-${this.#clientRequestSeq++}`
     const waiter = new Promise<AnyMessageView>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#clientCallWaiters.delete(id)
-        reject(new Error(`假 agent 发起的 ${method} 等待 client 应答超时`))
+        reject(new Error(`Инициированный фальшивым агентом ${method} ждёт ответа client до тайм-аута`))
       }, timeoutMs)
       this.#clientCallWaiters.set(id, (message) => {
         clearTimeout(timer)

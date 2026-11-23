@@ -1,16 +1,16 @@
 /**
- * 额度 remote：把 `src/runtime/quota.ts` 的套餐额度快照经 Typert Gateway 暴露给
- * 浏览器端药丸（`remote.agyQuota.read`）。
+ * Remote квоты: снимок квоты тарифа из `src/runtime/quota.ts` публикуется через Typert Gateway для
+ * браузерного индикатора квоты (`remote.agyQuota.read`).
  *
- * 接线手法参考 dsh-subusage（同宿主上已验证可用）：Service 继承
- * `TypertRemoteService`，再向 `typert.register` 提交 generated-contribution
- * 形态的 `invocations` 描述符。描述符按 `@deepseek-ai/dsh-typert-protocol`
- * 的 `InvocationDescriptor` / `TypertCodec` 实际类型书写，不臆造字段。
+ * Способ подключения взят из dsh-subusage (проверен на этом же хосте): Service наследует
+ * `TypertRemoteService` и передаёт в `typert.register` дескрипторы `invocations`
+ * в форме generated-contribution. Дескрипторы написаны по фактическим типам
+ * `InvocationDescriptor` / `TypertCodec` из `@deepseek-ai/dsh-typert-protocol`, поля не выдумываются.
  *
- * `typert.register` 的 contribution 形态（package/face/schemas/model/invocations）
- * 以已安装壳的 `TypertContribution` 与 dsh-subusage 0.13.3 的实际调用为准；本包
- * 工作区依赖的 dsh-typert-protocol 只导出窄契约，故此处用结构化接口 + 类型守卫
- * 收窄，不用 `any` 掩盖。
+ * Форма contribution у `typert.register` (package/face/schemas/model/invocations)
+ * определяется по `TypertContribution` установленной оболочки и фактическому вызову dsh-subusage 0.13.3;
+ * зависимость рабочей области dsh-typert-protocol экспортирует только узкий контракт, поэтому здесь используются структурные
+ * интерфейсы и type guards, без маскировки через `any`.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
@@ -30,17 +30,17 @@ import { cliQuotaIdentity, markQuotaAge, quotaIdentity, QuotaSnapshotStore } fro
 import type { QuotaMode } from './snapshot-store.js'
 
 export const PACKAGE_NAME = 'dsh-bundle-antigravity-host'
-/** Typert service / wire namespace。 */
+/** Typert service / wire namespace. */
 export const AGY_QUOTA_SERVICE = 'agyQuota'
 
-/** 额度 read/refresh 共用的请求体；force 仅供 models 使用。 */
+/** Тело запроса для read и refresh квоты; force используется только в models. */
 export interface AgYQuotaRequest {
   force?: boolean
   source?: 'acp' | 'proxy'
   model?: string
 }
 
-/** 结构化校验：失败抛 TypeError，交由 Gateway 转成 RemoteError。 */
+/** Структурная проверка: при сбое бросается TypeError, Gateway превращает его в RemoteError. */
 function parseRequest(value: unknown): AgYQuotaRequest | undefined {
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Invalid AgYQuotaRequest')
@@ -89,7 +89,7 @@ function parseModels(value: unknown): unknown {
   return value
 }
 
-/** 本包贡献的 invocation 描述符（直连一元调用）。 */
+/** Дескрипторы invocation, добавляемые пакетом (прямой унарный вызов). */
 export const AGY_QUOTA_INVOCATIONS: readonly InvocationDescriptor[] = [
   ...(['read', 'refresh'] as const).map((method): InvocationDescriptor => ({
     id: `${PACKAGE_NAME}#${AGY_QUOTA_SERVICE}/${method}`,
@@ -112,7 +112,7 @@ export const AGY_QUOTA_INVOCATIONS: readonly InvocationDescriptor[] = [
   })),
 ]
 
-/** 宿主 typert 注册面（对准已安装壳的 TypertContribution 形态）。 */
+/** Интерфейс регистрации typert хоста (в форме TypertContribution установленной оболочки). */
 interface TypertContribution {
   readonly package: string
   readonly face: 'host' | 'client'
@@ -134,15 +134,15 @@ function isRegistrar(value: unknown): value is HostTypertRegistrar {
     && typeof (value as { register?: unknown }).register === 'function'
 }
 
-/** 把 contribution 提交给 Gateway；typert 服务缺席时静默跳过（无 Web 的 profile 也能加载）。 */
+/** Передаёт contribution в Gateway; при отсутствии службы typert молча пропускается (профиль без Web тоже загружается). */
 export function registerAgYQuotaRemote(ctx: Context): void {
   ctx.inject(['typert'], (scope) => {
     scope.effect(() => {
       const candidate: unknown = scope.get('typert')
       if (!isRegistrar(candidate)) {
-        // 必须留痕：typert 缺席时以前是「静默跳过」，出问题时无法与「注册成功但
-        // 客户端没挂上」区分（2026-10-17 排查额度药丸就卡在这里）。
-        ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，额度 remote 未注册')
+        // Нужен след: раньше при отсутствии typert было «молча пропустить», и при проблеме нельзя было отличить это от «регистрация прошла,
+        // но клиент не подключился» (2026-10-17 разбор индикатора квоты упёрся именно в это).
+        ctx.logger?.warn?.('antigravity-acp: служба typert недоступна, remote квоты не зарегистрирован')
         return () => undefined
       }
       let dispose: () => void | Promise<void>
@@ -155,11 +155,11 @@ export function registerAgYQuotaRemote(ctx: Context): void {
           invocations: [...AGY_QUOTA_INVOCATIONS, ...AGY_PROXY_ACCOUNT_INVOCATIONS],
         })
       } catch (error) {
-        ctx.logger?.warn?.('antigravity-acp: 额度 remote 注册失败', error)
+        ctx.logger?.warn?.('antigravity-acp: регистрация remote квоты не удалась', error)
         return () => undefined
       }
       ctx.logger?.info?.(
-        `antigravity-acp: 额度 remote 已注册（package=${PACKAGE_NAME} service=${AGY_QUOTA_SERVICE} method=read）`,
+        `antigravity-acp: remote квоты зарегистрирован (package=${PACKAGE_NAME} service=${AGY_QUOTA_SERVICE} method=read)`,
       )
       return dispose
     }, 'antigravity-acp: quota remote')
@@ -169,39 +169,39 @@ export function registerAgYQuotaRemote(ctx: Context): void {
 export interface AgYQuotaServiceOptions {
   control?: SettingsControl
 
-  /** 测试注入面（fetch/文件/时钟等），生产不传。 */
+  /** Точки внедрения для тестов (fetch, файлы, часы и т.п.), в продакшене не передаются. */
   deps?: QuotaDeps
   /**
-   * 官方 CLI 只读取数通道（`agy -p /usage` 与 `agy -p /credits`）。
-   * 仅当 {@link cliQuotaEnabled} 返回 true 时才会被使用；缺省 / 关闭时
-   * 任何模式都不 spawn agy（套餐额度走内置直连，AI Credits 不查询）。
+   * Канал только для чтения официального CLI (`agy -p /usage` и `agy -p /credits`).
+   * Используется только когда {@link cliQuotaEnabled} возвращает true; по умолчанию или при отключении
+   * agy не запускается ни в одном режиме (квота тарифа идёт встроенным прямым запросом, AI Credits не запрашиваются).
    */
   cli?: { run: CliRun; cliPath: string }
   /** Re-detect installations without restarting the host. */
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
-  /** 是否允许调用本机 agy CLI 取数；默认不允许（实时读取，可随设置即时切换）。 */
+  /** Разрешено ли брать данные у локального agy CLI; по умолчанию нет (читается на месте, переключается сразу вместе с настройкой). */
   cliQuotaEnabled?: () => boolean
-  /** 当前生成模式；代理模式下套餐额度改走代理账户取数。 */
+  /** Текущий режим генерации; в режиме прокси квота тарифа берётся у аккаунта прокси. */
   mode?: () => 'acp' | 'proxy'
-  /** 已保存的官方模型映射，供药丸按实际家族选择额度组。 */
+  /** Сохранённое сопоставление официальных моделей, чтобы индикатор выбирал группу квоты по фактическому семейству. */
   modelTarget?: (model: string) => string | undefined
-  /** 代理模式额度取数面（凭据 + agy 线传输）；缺省时代理模式回落 ACP 口径。 */
+  /** Поверхность получения квоты в режиме прокси (учётные данные + передача линии agy); без неё режим прокси откатывается к схеме ACP. */
   proxyQuota?: { credential: ProxyCredentialSource & { revision?(): number }; transport: ProxyTransport }
   /** Stable, read-only proxy account fingerprint; never obtains or refreshes access. */
   proxyIdentity?: () => Promise<string | undefined>
   snapshotDirectory?: string
   background?: boolean
   onScopeChange?: (tick: () => void) => () => void
-  /** 宿主日志（index.ts 接 `ctx.logger`）；用于记录每次取数的来源与结果。 */
+  /** Журнал хоста (`ctx.logger` подключается в index.ts); фиксирует источник и результат каждого получения данных. */
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
 /**
- * 额度取数服务：`read(request)` 返回快照，失败折叠成 `status: 'error'` 而不抛。
+ * Служба получения квоты: `read(request)` возвращает снимок, сбой сворачивается в `status: 'error'` без бросания.
  *
- * 字段刻意用 TS `private` 而非 ES `#私有`：Cordis Service 的方法经 Proxy 调用，
- * `this` 是代理而非真实实例，`#x` 会抛 “Cannot read private member #x from an
- * object whose class did not declare it”。
+ * Поля намеренно объявлены TS `private`, а не ES `#private`: методы Cordis Service вызываются через Proxy,
+ * `this` — это прокси, а не сам экземпляр, и `#x` бросит "Cannot read private member #x from an
+ * object whose class did not declare it".
  */
 export class AgYQuotaService extends TypertRemoteService {
   private readonly _snapshots: QuotaSnapshotStore
@@ -235,7 +235,7 @@ export class AgYQuotaService extends TypertRemoteService {
     this._control = options.control
     if (options.background) {
       ctx.effect(() => {
-        const tick = () => { void this.refresh().catch(error => this._log?.warn('antigravity-acp: 额度刷新失败：' + redactSensitiveText(String(error)))) }
+        const tick = () => { void this.refresh().catch(error => this._log?.warn('antigravity-acp: обновление квоты не удалось: ' + redactSensitiveText(String(error)))) }
         let start: ReturnType<typeof setTimeout> | undefined
         const schedule = () => { clearTimeout(start); start = setTimeout(tick, 0); start.unref() }
         const off = options.onScopeChange?.(schedule)
@@ -248,12 +248,12 @@ export class AgYQuotaService extends TypertRemoteService {
   }
 
   account(request?: { action: 'status' | 'login' | 'warmup' | 'cancel' }): AccountSnapshot {
-    if (!this._control) throw new Error('账户控制服务未就绪')
+    if (!this._control) throw new Error('Служба управления аккаунтом не готова')
     return this._control.account(parseAccountRequest(request).action)
   }
 
   async models(request?: AgYQuotaRequest): Promise<ModelSnapshot> {
-    if (!this._control) throw new Error('模型管理服务未就绪')
+    if (!this._control) throw new Error('Служба управления моделями не готова')
     return this._control.models(parseRequest(request)?.force === true)
   }
 
@@ -303,7 +303,7 @@ export class AgYQuotaService extends TypertRemoteService {
 
   private async snapshotScope(request?: AgYQuotaRequest): Promise<{ mode: QuotaMode; epoch: string; key: string; persistent: boolean; cliOn: boolean }> {
     const mode = this.currentMode()
-    if (request?.source !== undefined && request.source !== mode) throw new Error('模型所属模式与当前生成模式不一致，请在会话中重新选择模型')
+    if (request?.source !== undefined && request.source !== mode) throw new Error('Режим выбранной модели не совпадает с текущим режимом генерации; выберите модель заново в сессии')
     const cliOn = this._cliQuotaEnabled?.() === true
     const epoch = this.epoch()
     const [cli, proxy] = await Promise.all([
@@ -318,12 +318,12 @@ export class AgYQuotaService extends TypertRemoteService {
 
   private emptySnapshot(): QuotaSnapshot {
     return { status: 'error', updatedAt: new Date((this._deps.now ?? Date.now)()).toISOString(), groups: [],
-      error: { code: 'not-fetched', message: '暂无额度快照，可手动拉取' } }
+      error: { code: 'not-fetched', message: 'Снимка квоты пока нет; его можно запросить вручную' } }
   }
 
   private creditsUnavailable(cliOn: boolean, updatedAt: string): CreditsSnapshot {
     return { status: 'unavailable', updatedAt, error: { code: cliOn ? 'cli-unavailable' : 'cli-disabled',
-      message: cliOn ? '未找到官方 agy CLI，无法查询 AI Credits' : '未开启 agy CLI 取数，不查询 AI Credits' } }
+      message: cliOn ? 'Официальный agy CLI не найден, запрос AI Credits невозможен' : 'Получение данных через agy CLI отключено, AI Credits не запрашиваются' } }
   }
 
   private async pull(scope: Awaited<ReturnType<AgYQuotaService['snapshotScope']>>): Promise<boolean> {
@@ -334,11 +334,11 @@ export class AgYQuotaService extends TypertRemoteService {
     const latest = await this.snapshotScope()
     if (this._lifetime.signal.aborted || scope.epoch !== latest.epoch || scope.key !== latest.key) return false
     const credits = freshCredits.status === 'error' && previous?.credits?.status === 'ok'
-      ? { ...previous.credits, stale: true, staleReason: freshCredits.error?.message ?? '余额刷新失败' } : freshCredits
+      ? { ...previous.credits, stale: true, staleReason: freshCredits.error?.message ?? 'Не удалось обновить баланс' } : freshCredits
     const snapshot = fresh.status === 'error' && previous?.status === 'ok'
-      ? { ...previous, stale: true, staleReason: fresh.error?.message ?? '刷新失败' } : fresh
+      ? { ...previous, stale: true, staleReason: fresh.error?.message ?? 'Обновление не удалось' } : fresh
     try { await this._snapshots.put(scope.mode, scope.key, { ...snapshot, credits }, scope.persistent) }
-    catch { this._log?.warn('antigravity-acp: 额度快照写入失败；本次额度仍可在当前宿主读取') }
+    catch { this._log?.warn('antigravity-acp: не удалось записать снимок квоты; текущая квота всё ещё доступна в этом хосте') }
     return true
   }
 
@@ -347,17 +347,17 @@ export class AgYQuotaService extends TypertRemoteService {
     try {
       const cli = cliOn ? (this._resolveCli?.() ?? this._cli) : undefined
       const proxy = this._proxyQuota
-      this._log?.info('antigravity-acp: 正在刷新额度快照')
+      this._log?.info('antigravity-acp: обновляем снимок квоты')
       return await Promise.all([
         mode === 'proxy'
-          ? proxy === undefined ? Promise.resolve<QuotaSnapshot>({ status: 'error', updatedAt, groups: [], error: { code: 'request-failed', message: '代理额度服务未就绪' } })
+          ? proxy === undefined ? Promise.resolve<QuotaSnapshot>({ status: 'error', updatedAt, groups: [], error: { code: 'request-failed', message: 'Служба квоты прокси не готова' } })
             : fetchProxyQuotaSnapshot({ credential: proxy.credential, transport: proxy.transport, log: this._log }, this._lifetime.signal)
           : cli ? fetchAgyUsage(cli.run, cli.cliPath) : fetchQuotaSnapshot({}, this._deps),
         cli ? fetchAgyCredits(cli.run, cli.cliPath) : Promise.resolve(this.creditsUnavailable(cliOn, updatedAt)),
       ])
     } catch (error) {
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      this._log?.warn('antigravity-acp: 额度刷新失败：' + message)
+      this._log?.warn('antigravity-acp: обновление квоты не удалось: ' + message)
       return [{ status: 'error', updatedAt, groups: [], error: { code: error instanceof QuotaError ? error.code : 'request-failed', message } },
         { status: 'error', updatedAt, error: { code: 'request-failed', message } }]
     }

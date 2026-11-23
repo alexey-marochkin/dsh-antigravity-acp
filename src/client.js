@@ -24,8 +24,6 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     /* @include client-i18n/en-ui.js */
     /* @include client-i18n/en-host.js */
-    /* @include client-i18n/ru-ui.js */
-    /* @include client-i18n/ru-host.js */
     /* @include client-i18n/core.js */
     const PROVIDER = 'antigravity-acp'
     const PROXY_PROVIDER = 'antigravity-proxy'
@@ -33,53 +31,53 @@ window.__ModuleLoader__.load({
     const ENTRY_ID = 'llm-antigravity-acp'
     /** Live fields owned by this card; ordinary fields stay in the host config editor. */
     const FIELDS = [
-      { key: 'proxyMode', group: 'mode', checkbox: true, label: msg('使用代理模式'), hint: msg('直连上游；需启用代理路由并连接代理账户。') },
-      { key: 'cliQuotaEnabled', group: 'quota', checkbox: true, label: msg('使用 agy CLI 补充额度'), hint: msg('默认不启动 agy；开启后才读取 AI Credits。') },
-      { key: 'autoWarmup', group: 'general', checkbox: true, defaultChecked: true, acpOnly: true, label: msg('启动时自动预热'), hint: msg('不发送消息；下次启用插件时生效。') },
-      { key: 'reuseSessions', group: 'general', checkbox: true, defaultChecked: true, acpOnly: true, label: msg('复用 ACP 会话'), hint: msg('只发送新增消息；上下文不一致时自动重建。') },
-      { key: 'proxyUrl', group: 'network', label: msg('出网代理'), placeholder: 'http://127.0.0.1:7890', hint: msg('留空继承宿主代理环境。') },
-      { key: 'agyCliPath', group: 'network', label: msg('官方 CLI 路径'), placeholder: msg('留空自动查找 agy'), hint: msg('仅用于模型目录和可选的 CLI 额度查询。') },
-      { key: 'resumeSessions', group: 'advanced', checkbox: true, acpOnly: true, label: msg('重启后恢复 ACP 会话'), hint: msg('需开启会话复用；恢复失败时自动重建。') },
-      { key: 'keepProcessAfterCancel', group: 'advanced', checkbox: true, acpOnly: true, label: msg('取消后保留进程'), hint: msg('仅在官方进程确认停止后保留。') },
-      { key: 'cancelGraceMs', group: 'advanced', numeric: true, defaultValue: 30000, min: 0, max: 60000, acpOnly: true, label: msg('取消确认宽限（毫秒）'), hint: msg('0 表示立即回收。') },
-      { key: 'idleRecycleMs', group: 'advanced', numeric: true, defaultValue: 300000, min: 0, max: 3600000, acpOnly: true, label: msg('进程空闲回收（毫秒）'), hint: msg('默认 5 分钟；0 表示禁用。') },
+      { key: 'proxyMode', group: 'mode', checkbox: true, label: msg('Использовать режим прокси'), hint: msg('Прямое подключение к upstream; нужен включённый маршрутизатор прокси и подключённый прокси-аккаунт.') },
+      { key: 'cliQuotaEnabled', group: 'quota', checkbox: true, label: msg('Дополнять квоту через agy CLI'), hint: msg('agy не запускается по умолчанию; AI Credits считываются только после включения.') },
+      { key: 'autoWarmup', group: 'general', checkbox: true, defaultChecked: true, acpOnly: true, label: msg('Автоматический прогрев при запуске'), hint: msg('Сообщения не отправляются; вступит в силу при следующем включении плагина.') },
+      { key: 'reuseSessions', group: 'general', checkbox: true, defaultChecked: true, acpOnly: true, label: msg('Переиспользовать ACP-сессии'), hint: msg('Отправляются только новые сообщения; при расхождении контекста сессия пересоздаётся автоматически.') },
+      { key: 'proxyUrl', group: 'network', label: msg('Прокси для исходящих запросов'), placeholder: 'http://127.0.0.1:7890', hint: msg('Оставьте пустым, чтобы наследовать прокси-окружение хоста.') },
+      { key: 'agyCliPath', group: 'network', label: msg('Путь к официальному CLI'), placeholder: msg('Оставьте пустым для автообнаружения agy'), hint: msg('Используется только для каталога моделей и необязательного запроса квоты через CLI.') },
+      { key: 'resumeSessions', group: 'advanced', checkbox: true, acpOnly: true, label: msg('Восстанавливать ACP-сессии после перезапуска'), hint: msg('Требует включённого переиспользования сессий; при сбое восстановления сессия пересоздаётся.') },
+      { key: 'keepProcessAfterCancel', group: 'advanced', checkbox: true, acpOnly: true, label: msg('Оставлять процесс после отмены'), hint: msg('Процесс остаётся только после подтверждённой остановки официального процесса.') },
+      { key: 'cancelGraceMs', group: 'advanced', numeric: true, defaultValue: 30000, min: 0, max: 60000, acpOnly: true, label: msg('Задержка подтверждения отмены (мс)'), hint: msg('0 — немедленная очистка.') },
+      { key: 'idleRecycleMs', group: 'advanced', numeric: true, defaultValue: 300000, min: 0, max: 3600000, acpOnly: true, label: msg('Очистка простаивающего процесса (мс)'), hint: msg('По умолчанию 5 минут; 0 — отключено.') },
     ]
 
     /**
-     * 普通（非 volatile）配置：并发、二进制与各段超时。
+     * Обычная (не volatile) конфигурация: параллельность, бинарник и тайм-ауты по этапам.
      *
-     * 宿主只把 volatile 字段投影进 `settings.describe()`，并拒绝用 `mutate` 写非
-     * volatile 路径（`Config field "X" is not volatile`）。把它们渲染成可编辑输入
-     * 框只会得到「值不是真值、保存整批失败」，所以这里只在卡片上给出指引，实际
-     * 修改走插件的普通配置编辑器，保存后由宿主重载生效。
+     * Хост проецирует в settings.describe() только volatile-поля и отклоняет запись не-volatile
+     * путей через mutate (Config field "X" is not volatile). Отрисовка их редактируемыми полями
+     * даёт лишь «значение не является истинным значением, сохранение всей пачки завершается ошибкой»,
+     * поэтому здесь только подсказка, а менять их нужно в обычном редакторе конфигурации.
      */
     const PLAIN_FIELD_LABELS = [
-      msg('最大 ACP 连接数（maxConcurrentSessions）'),
-      msg('连接排队超时（queueTimeoutMs）'),
-      msg('普通请求超时（requestTimeoutMs）'),
-      msg('握手超时（handshakeTimeoutMs）'),
-      msg('浏览器登录超时（authTimeoutMs）'),
-      msg('单轮生成超时（promptTimeoutMs）'),
-      msg('工具调用聚合窗口（bridgeParkSettleMs）'),
-      msg('ACP Server 路径（binaryPath）'),
-      msg('自动下载 ACP Server（autoDownload）'),
-      msg('ACP Server 版本（acpVersion）'),
-      msg('ACP 额外启动参数（extraArgs）'),
+      msg('Максимум ACP-подключений (maxConcurrentSessions)'),
+      msg('Тайм-аут очереди подключений (queueTimeoutMs)'),
+      msg('Тайм-аут обычного запроса (requestTimeoutMs)'),
+      msg('Тайм-аут рукопожатия (handshakeTimeoutMs)'),
+      msg('Тайм-аут входа в браузере (authTimeoutMs)'),
+      msg('Тайм-аут генерации одного хода (promptTimeoutMs)'),
+      msg('Окно агрегации вызовов инструментов (bridgeParkSettleMs)'),
+      msg('Путь к ACP Server (binaryPath)'),
+      msg('Автозагрузка ACP Server (autoDownload)'),
+      msg('Версия ACP Server (acpVersion)'),
+      msg('Дополнительные параметры запуска ACP (extraArgs)'),
     ]
 
-    /** 逐模型设置：键是 DSH 选择器里的模型 ID，值是开关、默认档位、显示名与官方 ID 映射。 */
+    /** Настройки по моделям: ключ — ID модели в выборе DSH, значение — переключатель, уровень по умолчанию, отображаемое имя и привязка к официальному ID. */
     const OVERRIDES_KEY = 'modelOverrides'
-    const OVERRIDES_LABEL = msg('模型列表设置')
+    const OVERRIDES_LABEL = msg('Настройки списка моделей')
     const EFFORT_OPTIONS = [
-      { value: '', label: msg('跟随官方') },
-      { value: 'low', label: msg('低') },
-      { value: 'medium', label: msg('中') },
-      { value: 'high', label: msg('高') },
+      { value: '', label: msg('Как у официального') },
+      { value: 'low', label: msg('Низкий') },
+      { value: 'medium', label: msg('Средний') },
+      { value: 'high', label: msg('Высокий') },
     ]
     const EFFORT_IDS = new Set(EFFORT_OPTIONS.map((entry) => entry.value).filter(Boolean))
-    const MODALITY_LABELS = { text: msg('文本'), image: msg('图片'), audio: msg('音频'), video: msg('视频'), file: msg('文件') }
+    const MODALITY_LABELS = { text: msg('Текст'), image: msg('Изображение'), audio: msg('Аудио'), video: msg('Видео'), file: msg('Файл') }
 
-    /** 只保留有意义的字段：启用是默认值，空串等于未设置。 */
+    /** Оставляем только значимые поля: включение — значение по умолчанию, пустая строка равна «не задано». */
     function canonicalOverride(row) {
       const source = row && typeof row === 'object' ? row : {}
       const result = {}
@@ -91,7 +89,7 @@ window.__ModuleLoader__.load({
       if (target) result.target = target
       return result
     }
-    /** 稳定序列化：键序不影响脏值判断。 */
+    /** Стабильная сериализация: порядок ключей не влияет на определение изменений. */
     function canonicalOverrides(value) {
       const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
       const result = {}
@@ -108,7 +106,7 @@ window.__ModuleLoader__.load({
       const row = overrides && typeof overrides === 'object' ? overrides[id] : undefined
       return row && typeof row === 'object' ? row : {}
     }
-    /** 目录条目 + 已配置但当前目录没有的 ID，都要能在此编辑。 */
+    /** Записи каталога и настроенные ID, которых нет в текущем каталоге, — всё должно редактироваться здесь. */
     function modelRows(models, overrides) {
       const rows = models.map(({ id, name, inputModalities, contextWindow, maxOutputTokens }) => ({ id, name, inputModalities, contextWindow, maxOutputTokens, inCatalog: true }))
       const known = new Set(rows.map((row) => row.id))
@@ -121,17 +119,17 @@ window.__ModuleLoader__.load({
     function unwrap(result) {
       if (result && typeof result === 'object' && 'ok' in result) {
         if (result.ok) return result.value
-        throw new Error(t(result.error?.message) || t('未知错误'))
+        throw new Error(t(result.error?.message) || t('Неизвестная ошибка'))
       }
       return result
     }
 
     const RUNTIME_PHASES = {
-      idle: msg('尚未启动'), binary: msg('准备运行文件'), credentials: msg('准备登录态'), spawn: msg('启动进程'),
-      initialize: msg('等待握手'), authenticate: msg('等待登录'), ready: msg('连接就绪'), connection: msg('准备连接'),
-      session: msg('建立会话'), model: msg('选择模型'), prompt: msg('等待模型首块'), streaming: msg('正在输出'),
-      'waiting-tools': msg('等待 DSH 工具结果'), continuing: msg('等待工具后的回复'), recycling: msg('回收进程'),
-      stopped: msg('已停止'), error: msg('连接异常'), disposed: msg('插件已卸载'),
+      idle: msg('Ещё не запущено'), binary: msg('Подготовка исполняемого файла'), credentials: msg('Подготовка учётных данных'), spawn: msg('Запуск процесса'),
+      initialize: msg('Ожидание рукопожатия'), authenticate: msg('Ожидание входа'), ready: msg('Подключение готово'), connection: msg('Подготовка подключения'),
+      session: msg('Создание сессии'), model: msg('Выбор модели'), prompt: msg('Ожидание первого фрагмента от модели'), streaming: msg('Потоковая передача'),
+      'waiting-tools': msg('Ожидание результатов инструментов DSH'), continuing: msg('Ожидание ответа после инструментов'), recycling: msg('Очистка процесса'),
+      stopped: msg('Остановлено'), error: msg('Ошибка подключения'), disposed: msg('Плагин выгружен'),
     }
     const phaseName = (phase) => t(RUNTIME_PHASES[phase] ?? phase)
     function runtimeBusy(runtime) {
@@ -142,32 +140,32 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(ms)) return '—'
       if (ms < 1000) return Math.round(ms) + ' ms'
       if (ms < 60000) return (ms / 1000).toFixed(2) + ' s'
-      return t('{minutes} 分 {seconds} 秒', { minutes: Math.floor(ms / 60000), seconds: Math.floor(ms % 60000 / 1000) })
+      return t('{minutes} мин {seconds} с', { minutes: Math.floor(ms / 60000), seconds: Math.floor(ms % 60000 / 1000) })
     }
-    /** 连接中且进程仍在启动时，给出阶段、已用时间与冷启动提示（官方进程冷启动可达 1 分钟）。 */
+    /** Пока идёт подключение и процесс запускается, показываем этап, прошедшее время и подсказку о холодном старте (до 1 минуты). */
     function startupHint(account) {
       const runtime = account?.runtime
       if (account?.state !== 'connecting' || !runtime || !['binary', 'credentials', 'spawn', 'initialize', 'authenticate', 'session'].includes(runtime.phase)) return undefined
-      const slow = ['spawn', 'initialize'].includes(runtime.phase) ? t('；官方进程冷启动首次可能需要约 1 分钟，请耐心等待') : ''
-      return t('{phase}… 已用 {time}{slow}', { phase: phaseName(runtime.phase), time: duration(runtime.phaseElapsedMs), slow })
+      const slow = ['spawn', 'initialize'].includes(runtime.phase) ? t('; при первом холодном запуске официального процесса может потребоваться около 1 минуты, пожалуйста, подождите') : ''
+      return t('{phase}… прошло {time}{slow}', { phase: phaseName(runtime.phase), time: duration(runtime.phaseElapsedMs), slow })
     }
     function connectionStatus(account, registered) {
       const runtime = account?.runtime
       const ready = runtime?.phase === 'ready'
       const busy = runtimeBusy(runtime) || ['connecting', 'cancelling'].includes(account?.state)
       const error = account?.state === 'error' || runtime?.phase === 'error' || registered === false
-      const label = t(registered === false ? 'Provider 未注册'
-        : error ? '连接需要检查'
-          : busy ? account?.state === 'cancelling' ? '正在取消连接' : '正在准备连接'
-            : ready ? account?.state === 'connected' ? '账户已验证' : 'ACP 已预热'
-              : account?.state === 'cancelled' || runtime?.phase === 'stopped' ? '连接已停止'
-                : account?.state === 'connected' ? '账户已验证' : '尚未验证连接')
+      const label = t(registered === false ? 'Провайдер не зарегистрирован'
+        : error ? 'Подключение требует внимания'
+          : busy ? account?.state === 'cancelling' ? 'Отмена подключения' : 'Подготовка подключения'
+            : ready ? account?.state === 'connected' ? 'Аккаунт подтверждён' : 'ACP прогрет'
+              : account?.state === 'cancelled' || runtime?.phase === 'stopped' ? 'Подключение остановлено'
+                : account?.state === 'connected' ? 'Аккаунт подтверждён' : 'Подключение ещё не проверено')
       const description = account?.runtime?.phase === 'stopped'
-        ? t('ACP 连接已停止，可以重新预热。')
+        ? t('ACP-подключение остановлено, можно выполнить прогрев заново.')
         : account?.runtime?.phase === 'error'
-          ? t(account.runtime.error ?? account?.message ?? 'ACP 连接异常，请重试。')
-          : registered === false ? t('请确认插件已启用，Host 与 Client 均已加载。')
-            : startupHint(account) ?? t(account?.message ?? '连接后可读取模型目录，不发送聊天消息。')
+          ? t(account.runtime.error ?? account?.message ?? 'Ошибка ACP-подключения, повторите попытку.')
+          : registered === false ? t('Убедитесь, что плагин включён и загружены и хост, и клиент.')
+            : startupHint(account) ?? t(account?.message ?? 'После подключения каталог моделей можно прочитать, не отправляя сообщений.')
       return { label, description, ready, busy, error, color: error ? '#ef4444' : ready ? '#22c55e' : busy ? '#eab308' : '#94a3b8' }
     }
     function StatusDot({ color }) {
@@ -185,19 +183,19 @@ window.__ModuleLoader__.load({
         h('span', { style: { opacity: .65 } }, label), h('span', { style: { textAlign: 'right', fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' } }, value))
       const round = runtime.round
       const queue = runtime.queue
-      return h('div', { 'aria-label': t('ACP 生命周期与计时'), style: { display: 'grid', gap: '8px', fontSize: '12px', lineHeight: 1.5 } },
-        row(t('当前状态'), phaseName(runtime.phase) + ' · ' + duration(runtime.phaseElapsedMs)),
-        queue ? row(t('会话调度'), t('运行 {active} · 等待工具 {parked} · 排队 {waiting}', queue)) : null,
-        queue ? row(t('并发连接'), queue.workers + ' / ' + queue.capacity) : null,
-        runtime.processRunning ? row(t('进程已运行'), duration(runtime.uptimeMs)) : null,
-        row(t('进程统计'), t('启动 {starts} · 复用 {reuses} · 回收 {recycles}', runtime)),
-        runtime.startup ? row(t('最近启动总耗时'), duration(runtime.startup.elapsedMs)) : null,
+      return h('div', { 'aria-label': t('Жизненный цикл и тайминги ACP'), style: { display: 'grid', gap: '8px', fontSize: '12px', lineHeight: 1.5 } },
+        row(t('Текущее состояние'), phaseName(runtime.phase) + ' · ' + duration(runtime.phaseElapsedMs)),
+        queue ? row(t('Планирование сессий'), t('Выполняется {active} · ждут инструментов {parked} · в очереди {waiting}', queue)) : null,
+        queue ? row(t('Одновременные подключения'), queue.workers + ' / ' + queue.capacity) : null,
+        runtime.processRunning ? row(t('Время работы процесса'), duration(runtime.uptimeMs)) : null,
+        row(t('Статистика процесса'), t('Запусков {starts} · переиспользований {reuses} · очисток {recycles}', runtime)),
+        runtime.startup ? row(t('Общее время последнего запуска'), duration(runtime.startup.elapsedMs)) : null,
         ...Object.entries(runtime.startup?.timings ?? {}).map(([name, ms]) => row(phaseName(name), duration(ms))),
-        round ? row(t('当前 / 最近回合'), round.model + ' · ' + duration(round.elapsedMs)) : null,
+        round ? row(t('Текущий / последний ход'), round.model + ' · ' + duration(round.elapsedMs)) : null,
         ...Object.entries(round?.timings ?? {}).map(([name, ms]) => row(phaseName(name), duration(ms))),
-        round?.firstChunkMs !== undefined ? row(t('发送 prompt → 首块'), duration(round.firstChunkMs)) : null,
-        round?.firstToolMs !== undefined ? row(t('发送 prompt → 首个工具'), duration(round.firstToolMs)) : null,
-        round?.continuations ? row(t('工具续轮'), t('{count} 次 · 最近 {last}', { count: round.continuations, last: duration(round.lastContinuationMs) })) : null,
+        round?.firstChunkMs !== undefined ? row(t('Отправка prompt → первый фрагмент'), duration(round.firstChunkMs)) : null,
+        round?.firstToolMs !== undefined ? row(t('Отправка prompt → первый инструмент'), duration(round.firstToolMs)) : null,
+        round?.continuations ? row(t('Продолжения с инструментами'), t('{count} раз · последний {last}', { count: round.continuations, last: duration(round.lastContinuationMs) })) : null,
         runtime.error ? h('p', { role: 'alert', style: { margin: '4px 0 0', color: '#ef4444', overflowWrap: 'anywhere' } }, t(runtime.error)) : null)
     }
     function SectionHeading({ eyebrow, title, description, action }) {
@@ -241,25 +239,25 @@ window.__ModuleLoader__.load({
     }
     function PlainConfigDisclosure({ labels }) {
       const [open, setOpen] = React.useState(false)
-      return h('div', { className: 'agy-fold', role: 'group', 'aria-label': t('普通配置说明'), style: { border: '1px solid var(--agy-line)', borderRadius: '10px', background: 'color-mix(in srgb, currentColor 3%, transparent)', padding: '8px 12px', fontSize: '12px', lineHeight: 1.6 } },
+      return h('div', { className: 'agy-fold', role: 'group', 'aria-label': t('Описание обычных настроек'), style: { border: '1px solid var(--agy-line)', borderRadius: '10px', background: 'color-mix(in srgb, currentColor 3%, transparent)', padding: '8px 12px', fontSize: '12px', lineHeight: 1.6 } },
         h('button', { type: 'button', 'aria-expanded': open, onClick: () => setOpen((v) => !v), style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', width: '100%', padding: 0, border: 0, background: 'transparent', color: 'inherit', font: 'inherit', cursor: 'pointer', textAlign: 'left' } },
-          h('span', { style: { fontSize: '12.5px', fontWeight: 550 } }, (open ? '▾ ' : '▸ ') + t('普通配置（并发 / 二进制 / 超时）')),
-          h('small', { style: { fontSize: '11px', opacity: .58 } }, t('{count} 项', { count: labels.length }))),
+          h('span', { style: { fontSize: '12.5px', fontWeight: 550 } }, (open ? '▾ ' : '▸ ') + t('Обычные настройки (параллельность / бинарник / тайм-ауты)')),
+          h('small', { style: { fontSize: '11px', opacity: .58 } }, t('{count} шт.', { count: labels.length }))),
         h('div', { style: { display: open ? 'block' : 'none', marginTop: '10px', paddingTop: '10px', borderTop: '1px solid var(--agy-line)' } },
-          h('div', { style: { opacity: .75, fontSize: '11.5px' } }, t('这些不是即时配置：宿主只把即时字段投影到本卡片，也会拒绝在这里写入普通字段。请在插件的普通配置编辑器里修改，保存后由宿主重载生效。字段清单：')),
+          h('div', { style: { opacity: .75, fontSize: '11.5px' } }, t('Это не живые настройки: хост проецирует в эту карточку только живые поля и отклоняет запись обычных полей здесь. Изменяйте их в обычном редакторе конфигурации плагина; после сохранения хост перезагрузит плагин. Поля: ')),
           h('ul', { style: { margin: '6px 0 0', paddingLeft: '18px', opacity: .75, fontSize: '11.5px' } },
             ...labels.map((label) => h('li', { key: label }, t(label))))))
     }
     function SettingsGroup({ title, fields, fieldProps, open = false }) {
-      return h('details', { className: 'agy-fold', style: { border: '1px solid var(--agy-line)', borderRadius: '10px', background: 'color-mix(in srgb, currentColor 3%, transparent)', padding: '8px 12px' }, 'aria-label': t('{title}设置', { title }), open: open || undefined },
+      return h('details', { className: 'agy-fold', style: { border: '1px solid var(--agy-line)', borderRadius: '10px', background: 'color-mix(in srgb, currentColor 3%, transparent)', padding: '8px 12px' }, 'aria-label': t('Настройки: {title}', { title }), open: open || undefined },
         h('summary', { style: SUMMARY },
           h('span', { style: { fontSize: '12.5px', fontWeight: 550 } }, title),
-          h('small', { style: { fontSize: '11px', opacity: .58 } }, t('{count} 项', { count: fields.length }))),
+          h('small', { style: { fontSize: '11px', opacity: .58 } }, t('{count} шт.', { count: fields.length }))),
         h('div', { style: { marginTop: '10px', paddingTop: '10px', borderTop: '1px solid var(--agy-line)' } },
           h(SettingsFields, { ...fieldProps, fields })))
     }
 
-    /** 紧凑列表行；完整 ID、输入能力、改名和映射集中在单条详情里。 */
+    /** Компактная строка списка; полный ID, входные возможности, переименование и привязка — в карточке отдельной модели. */
     function ModelOverrideRow({ row, override, disabled, onEdit }) {
       const enabled = override.enabled !== false
       const inputId = 'agy-model-' + row.id.replace(/[^\w.-]/g, '_')
@@ -273,9 +271,9 @@ window.__ModuleLoader__.load({
             h('div', { title: displayName, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '13px', fontWeight: 560 } }, displayName),
             h('div', { style: { fontSize: '11px', opacity: .55, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.id)),
           h('label', { htmlFor: inputId + '-effort', style: { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11.5px' } },
-            h('span', { style: { opacity: .62 } }, t('思考')),
+            h('span', { style: { opacity: .62 } }, t('Рассуждения')),
             h('select', { id: inputId + '-effort', name: 'model-effort-' + row.id, disabled, value: EFFORT_IDS.has(override.effort) ? override.effort : '',
-              'aria-label': t('{name} 默认思考档位', { name: displayName }),
+              'aria-label': t('Уровень рассуждений по умолчанию для {name}', { name: displayName }),
               onChange: (event) => onEdit(row.id, { effort: event.target.value }),
               style: { ...inputStyle, width: 'auto', minHeight: '26px', padding: '2px 7px', fontSize: '12px', colorScheme: 'inherit', cursor: disabled ? 'not-allowed' : 'pointer' } },
               ...EFFORT_OPTIONS.map((option) => h('option', { key: option.value, value: option.value, style: { color: 'CanvasText', backgroundColor: 'Canvas' } }, t(option.label))))),
@@ -283,26 +281,26 @@ window.__ModuleLoader__.load({
             'aria-label': displayName, style: { accentColor: '#3b82f6' },
             onChange: (event) => onEdit(row.id, { enabled: event.target.checked }) })),
         h('details', { style: { marginTop: '6px' } },
-          h('summary', { style: { ...SUMMARY, justifyContent: 'flex-start', fontSize: '11px', opacity: .62 } }, t('模型设置')),
+          h('summary', { style: { ...SUMMARY, justifyContent: 'flex-start', fontSize: '11px', opacity: .62 } }, t('Настройки модели')),
           h('div', { style: { display: 'grid', gap: '10px', marginTop: '8px', paddingLeft: '12px', borderLeft: '2px solid color-mix(in srgb, #3b82f6 55%, transparent)' } },
             h('div', { style: { display: 'grid', gap: '3px' } },
-              h('span', { style: labelStyle }, t('模型 ID')),
+              h('span', { style: labelStyle }, t('ID модели')),
               h('code', { style: { fontSize: '11px', overflowWrap: 'anywhere', opacity: .78 } }, row.id),
               row.inCatalog ? h('span', { style: labelStyle }, Number.isSafeInteger(row.contextWindow)
-                ? t('上下文窗口 {tokens} tokens（上游容量）', { tokens: row.contextWindow.toLocaleString() })
-                : t('上下文窗口：尚未观测')) : null,
-              Number.isSafeInteger(row.maxOutputTokens) ? h('span', { style: labelStyle }, t('输出上限 {tokens} tokens', { tokens: row.maxOutputTokens.toLocaleString() })) : null),
+                ? t('Контекстное окно {tokens} токенов (ёмкость upstream)', { tokens: row.contextWindow.toLocaleString() })
+                : t('Контекстное окно: ещё не наблюдалось')) : null,
+              Number.isSafeInteger(row.maxOutputTokens) ? h('span', { style: labelStyle }, t('Лимит вывода {tokens} токенов', { tokens: row.maxOutputTokens.toLocaleString() })) : null),
             h('div', { style: { display: 'grid', gap: '10px', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' } },
               h('div', { style: { display: 'grid', gap: '4px', minWidth: 0 } },
-                h('label', { htmlFor: inputId + '-name', style: labelStyle }, t('显示名')),
+                h('label', { htmlFor: inputId + '-name', style: labelStyle }, t('Отображаемое имя')),
                 h('input', { id: inputId + '-name', name: 'model-name-' + row.id, type: 'text', disabled, value: override.name ?? '',
                   placeholder: row.name, onChange: (event) => onEdit(row.id, { name: event.target.value }), style: inputStyle })),
               h('div', { style: { display: 'grid', gap: '4px', minWidth: 0 } },
-                h('label', { htmlFor: inputId + '-target', style: labelStyle }, t('官方模型 ID')),
+                h('label', { htmlFor: inputId + '-target', style: labelStyle }, t('Официальный ID модели')),
                 h('input', { id: inputId + '-target', name: 'model-target-' + row.id, type: 'text', disabled, value: override.target ?? '',
-                  placeholder: t('留空自动路由'), onChange: (event) => onEdit(row.id, { target: event.target.value }), style: inputStyle }))),
+                  placeholder: t('Оставьте пустым для автоматической маршрутизации'), onChange: (event) => onEdit(row.id, { target: event.target.value }), style: inputStyle }))),
             h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 12px', fontSize: '11px', opacity: .62 } },
-              h('span', null, t(row.inCatalog ? '当前目录' : '不在当前目录')),
+              h('span', null, t(row.inCatalog ? 'В текущем каталоге' : 'Нет в текущем каталоге')),
               Array.isArray(row.inputModalities) && row.inputModalities.length
                 ? h('span', null, row.inputModalities.map((modality) => t(MODALITY_LABELS[modality] ?? modality)).join(' · ')) : null))))
     }
@@ -311,7 +309,7 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = React.useState('')
       const [filter, setFilter] = React.useState('all')
       if (rows.length === 0) {
-        return h('p', { role: 'status', style: { margin: 0, fontSize: '12px', lineHeight: 1.5, opacity: .6 } }, t('暂无模型。请先连接当前账户，再刷新目录。'))
+        return h('p', { role: 'status', style: { margin: 0, fontSize: '12px', lineHeight: 1.5, opacity: .6 } }, t('Моделей пока нет. Сначала подключите аккаунт, затем обновите каталог.'))
       }
       const hidden = rows.filter((row) => overrideFor(overrides, row.id).enabled === false).length
       const keyword = query.trim().toLowerCase()
@@ -324,30 +322,30 @@ window.__ModuleLoader__.load({
       const setVisible = (enabled) => { for (const row of visible) onEdit(row.id, { enabled }) }
       return h('div', { style: { display: 'grid', gap: '8px' } },
         h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '8px' } },
-          h('input', { type: 'search', value: query, onChange: (event) => setQuery(event.target.value), placeholder: t('搜索模型'), 'aria-label': t('搜索模型'),
+          h('input', { type: 'search', value: query, onChange: (event) => setQuery(event.target.value), placeholder: t('Поиск моделей'), 'aria-label': t('Поиск моделей'),
             style: { ...ACTION, width: '100%', minWidth: 0, boxSizing: 'border-box', cursor: 'text' } }),
-          h('select', { value: filter, onChange: (event) => setFilter(event.target.value), 'aria-label': t('筛选模型'), style: ACTION },
-            h('option', { value: 'all' }, t('全部 {count}', { count: rows.length })),
-            h('option', { value: 'enabled' }, t('已启用 {count}', { count: rows.length - hidden })),
-            h('option', { value: 'hidden' }, t('已隐藏 {count}', { count: hidden })))),
+          h('select', { value: filter, onChange: (event) => setFilter(event.target.value), 'aria-label': t('Фильтр моделей'), style: ACTION },
+            h('option', { value: 'all' }, t('Все {count}', { count: rows.length })),
+            h('option', { value: 'enabled' }, t('Включено {count}', { count: rows.length - hidden })),
+            h('option', { value: 'hidden' }, t('Скрыто {count}', { count: hidden })))),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '10px', opacity: .7 } },
-          h('span', { style: { marginRight: 'auto' } }, t('显示 {shown} / {total}', { shown: visible.length, total: rows.length })),
-          h('button', { type: 'button', disabled: disabled || visible.length === 0, onClick: () => setVisible(true), style: { ...ACTION, minHeight: '26px', padding: '2px 7px', fontSize: '10px' } }, t('全部启用')),
-          h('button', { type: 'button', disabled: disabled || visible.length === 0, onClick: () => setVisible(false), style: { ...ACTION, minHeight: '26px', padding: '2px 7px', fontSize: '10px' } }, t('全部隐藏'))),
+          h('span', { style: { marginRight: 'auto' } }, t('Показано {shown} / {total}', { shown: visible.length, total: rows.length })),
+          h('button', { type: 'button', disabled: disabled || visible.length === 0, onClick: () => setVisible(true), style: { ...ACTION, minHeight: '26px', padding: '2px 7px', fontSize: '10px' } }, t('Включить все')),
+          h('button', { type: 'button', disabled: disabled || visible.length === 0, onClick: () => setVisible(false), style: { ...ACTION, minHeight: '26px', padding: '2px 7px', fontSize: '10px' } }, t('Скрыть все'))),
         hidden === rows.length
-          ? h('p', { role: 'status', style: { margin: 0, fontSize: '11px', lineHeight: 1.5, color: '#946200' } }, t('全部隐藏后，Antigravity 将从模型选择器消失。'))
+          ? h('p', { role: 'status', style: { margin: 0, fontSize: '11px', lineHeight: 1.5, color: '#946200' } }, t('После скрытия всех моделей Antigravity исчезнет из выбора моделей.'))
           : null,
         visible.length
           ? h('div', { role: 'list', className: 'agy-list' }, ...visible.map((row) => h(ModelOverrideRow, {
             key: row.id, row, override: overrideFor(overrides, row.id), disabled, onEdit,
           })))
-          : h('p', { role: 'status', style: { margin: 0, fontSize: '12px', opacity: .6 } }, t('没有符合条件的模型。')))
+          : h('p', { role: 'status', style: { margin: 0, fontSize: '12px', opacity: .6 } }, t('Нет моделей, подходящих под условия.')))
     }
 
     /**
-     * 代理账户面板：代理模式的独立登录态（与 ACP / 官方 CLI 登录相互独立）。
-     * 状态与授权 URL 经 Host 的 remote.agyProxyAccount 读取；授权 URL 只在
-     * 点击「连接代理账户」后返回一次，展示为可打开的链接。
+     * Панель прокси-аккаунта: отдельное состояние входа режима прокси (независимо от ACP и официального CLI).
+     * Состояние и URL авторизации читаются через remote.agyProxyAccount хоста; URL авторизации
+     * возвращается один раз после нажатия «Подключить прокси-аккаунт» и показывается как ссылка.
      */
     function ProxyAccountPanel({ control, disabled, connectDisabled, onAccountChanged }) {
       const [snapshot, setSnapshot] = React.useState(undefined)
@@ -388,7 +386,7 @@ window.__ModuleLoader__.load({
         const operation = ++actionVersion.current
         ++version.current
         setBusy(true)
-        setMessage(action === 'login' ? t('正在准备授权…') : '')
+        setMessage(action === 'login' ? t('Подготовка авторизации…') : '')
         try {
           const value = unwrap(await control('account', { action }))
           if (!alive.current || operation !== actionVersion.current) return
@@ -404,22 +402,22 @@ window.__ModuleLoader__.load({
       const stage = snapshot?.connectionStage
       const connecting = busy || stage === 'preparing' || stage === 'finishing' || phase === 'pending-login'
       const dotColor = phase === 'signed-in' ? '#22c55e' : connecting ? '#eab308' : phase === 'login-failed' ? '#ef4444' : '#94a3b8'
-      const phaseLabel = t(phase === 'signed-in' ? '代理账户已连接' : stage === 'finishing' ? '正在完成登录…' : stage === 'preparing' ? '正在检查登录态…' : phase === 'pending-login' ? '等待浏览器授权…' : phase === 'login-failed' ? '登录失败' : busy ? '正在连接…' : '未连接')
+      const phaseLabel = t(phase === 'signed-in' ? 'Прокси-аккаунт подключён' : stage === 'finishing' ? 'Завершение входа…' : stage === 'preparing' ? 'Проверка состояния входа…' : phase === 'pending-login' ? 'Ожидание авторизации в браузере…' : phase === 'login-failed' ? 'Ошибка входа' : busy ? 'Подключение…' : 'Не подключено')
       return h('div', { style: { display: 'grid', gap: '12px' } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 14px', borderRadius: '12px', background: dotColor + '1a', border: '1px solid ' + dotColor + '47' } },
           h('span', { 'aria-hidden': true, style: { width: '30px', height: '30px', borderRadius: '50%', background: dotColor, color: phase === 'pending-login' ? '#1f1300' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '14px', fontWeight: 700, flex: 'none' } }, phase === 'signed-in' ? '✓' : phase === 'login-failed' ? '×' : '!'),
           h('div', { style: { minWidth: 0, flex: 1 } },
-            h('div', { style: { fontSize: '14px', fontWeight: 700, lineHeight: 1.25 } }, phaseLabel + (snapshot?.email ? ` (${snapshot.email})` : '') + (snapshot?.source === 'cli-import' ? t(' · 导入自官方 CLI') : '')),
+            h('div', { style: { fontSize: '14px', fontWeight: 700, lineHeight: 1.25 } }, phaseLabel + (snapshot?.email ? ` (${snapshot.email})` : '') + (snapshot?.source === 'cli-import' ? t(' · импортировано из официального CLI') : '')),
             h('p', { role: 'status', style: { fontSize: '11.5px', lineHeight: 1.45, opacity: .75, margin: '2px 0 0', overflowWrap: 'anywhere' } }, t(message || snapshot?.message || '')))),
         h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } },
-          h('button', { type: 'button', style: phase === 'signed-in' ? ACTION : PRIMARY, disabled: disabled || connectDisabled || connecting || phase === 'signed-in', onClick: () => act('login') }, t(connecting ? '连接中…' : '连接代理账户')),
-          connecting ? h('button', { type: 'button', style: ACTION, disabled, onClick: () => act('cancel') }, t('取消登录')) : null,
-          phase === 'signed-in' ? h('button', { type: 'button', style: ACTION, disabled: disabled || busy, onClick: () => act('logout') }, t('退出登录')) : null),
+          h('button', { type: 'button', style: phase === 'signed-in' ? ACTION : PRIMARY, disabled: disabled || connectDisabled || connecting || phase === 'signed-in', onClick: () => act('login') }, t(connecting ? 'Подключение…' : 'Подключить прокси-аккаунт')),
+          connecting ? h('button', { type: 'button', style: ACTION, disabled, onClick: () => act('cancel') }, t('Отменить вход')) : null,
+          phase === 'signed-in' ? h('button', { type: 'button', style: ACTION, disabled: disabled || busy, onClick: () => act('logout') }, t('Выйти')) : null),
         authUrl && stage !== 'finishing' ? h('div', { style: { display: 'grid', gap: '6px', justifyItems: 'start' } },
-          h('a', { href: authUrl, target: '_blank', rel: 'noopener noreferrer', style: { ...PRIMARY, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' } }, t('打开 Google 授权页')),
-          h('small', { style: { fontSize: '11px', opacity: .65, lineHeight: 1.5 } }, t('请在运行 DSH 的设备上完成授权（5 分钟内有效）。'))) : null,
-        phase === 'pending-login' && stage !== 'finishing' && !authUrl && !busy ? h('p', { role: 'status', style: { fontSize: '11.5px', margin: 0, opacity: .7 } }, t('授权页已打开；找不到时请取消后重试。')) : null,
-        h('p', { style: { opacity: .6, fontSize: '11.5px', lineHeight: 1.5, margin: 0 } }, t('生成与套餐额度使用此账户 · 无需 agy CLI · ACP 已停用')))
+          h('a', { href: authUrl, target: '_blank', rel: 'noopener noreferrer', style: { ...PRIMARY, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' } }, t('Открыть страницу авторизации Google')),
+          h('small', { style: { fontSize: '11px', opacity: .65, lineHeight: 1.5 } }, t('Выполните авторизацию на устройстве, где запущен DSH (действует 5 минут).'))) : null,
+        phase === 'pending-login' && stage !== 'finishing' && !authUrl && !busy ? h('p', { role: 'status', style: { fontSize: '11.5px', margin: 0, opacity: .7 } }, t('Страница авторизации открыта; если её не видно, отмените и повторите.')) : null,
+        h('p', { style: { opacity: .6, fontSize: '11.5px', lineHeight: 1.5, margin: 0 } }, t('Генерация и квота тарифа идут через этот аккаунт · agy CLI не нужен · ACP отключён')))
     }
 
     function AntigravitySettingsCard(props) {
@@ -438,7 +436,7 @@ window.__ModuleLoader__.load({
         if (force) manualModelPull.current = true
         const version = ++modelVersion.current
         setModelBusy(true)
-        if (force) setModelMessage(t('正在拉取模型目录…'))
+        if (force) setModelMessage(t('Загрузка каталога моделей…'))
         try {
           const value = unwrap(await props.control('models', force ? { force: true } : undefined))
           if (!alive.current || version !== modelVersion.current) return
@@ -486,7 +484,7 @@ window.__ModuleLoader__.load({
       const [dirtyKeys, setDirtyKeys] = React.useState([])
       const [conflicts, setConflicts] = React.useState([])
       const [savedProxyMode, setSavedProxyMode] = React.useState(false)
-      // 设置分页。非活动页只隐藏、不卸载：草稿、保存与控件覆盖测试都依赖字段始终挂载。
+      // Разделы настроек. Неактивные страницы только скрываются, но не размонтируются: черновик, сохранение и тесты покрытия зависят от постоянно смонтированных полей.
       const [settingsPage, setSettingsPage] = React.useState('connection')
       const settingsVersion = React.useRef(0)
       const savingRef = React.useRef(false)
@@ -531,8 +529,8 @@ window.__ModuleLoader__.load({
       }, [])
 
       /**
-       * 单条模型设置：合并成整份 modelOverrides 再交给通用编辑路径，
-       * 这样草稿、冲突与只提交改动项的行为和其它字段完全一致。
+       * Настройка одной модели: собирается в целый modelOverrides и передаётся общему пути редактирования,
+       * поэтому черновик, конфликты и отправка только изменённых полей ведут себя так же, как у остальных полей.
        */
       const editOverride = React.useCallback((id, patch) => {
         if (savingRef.current) return
@@ -553,11 +551,11 @@ window.__ModuleLoader__.load({
 
       const reload = React.useCallback(async (preserveStatus = false) => {
         const version = ++settingsVersion.current
-        // 同步段整体兜底：remote.<ns> 是代理属性，缺 inject 时连「读属性」都会抛；
-        // 这里降级为卡片内可读错误，绝不让异常穿出组件击穿 settings.section。
+        // Общая страховка синхронной части: remote.<ns> — прокси-свойство, и без inject бросает даже чтение;
+        // здесь это превращается в читаемую ошибку внутри карточки и не выходит наружу в settings.section.
         try {
           if (!remote?.settings?.describe) {
-            setStatus({ kind: 'error', text: t('宿主未提供 settings.describe，无法在此编辑配置') })
+            setStatus({ kind: 'error', text: t('Хост не предоставляет settings.describe — редактирование настроек здесь недоступно') })
             setLoading(false)
             return
           }
@@ -570,8 +568,8 @@ window.__ModuleLoader__.load({
           const [settings, rows] = await Promise.all([described, providers])
           if (!alive.current || version !== settingsVersion.current) return
           const namespaces = Array.isArray(settings?.namespaces) ? settings.namespaces : []
-          // 只按精确 namespace 匹配：按字段回退会命中别人的配置，而保存用的
-          // revision 也必须来自同一份文档（同 profile 的 dsh-proxy 即如此）。
+          // Сопоставляем только по точному namespace: откат по полям попадёт в чужую конфигурацию, а
+          // revision для сохранения должен быть из того же документа (как в dsh-proxy того же профиля).
           const found = namespaces.find((item) => item?.ns === ENTRY_ID)
           setView(found ?? null)
           const current = found?.value && typeof found.value === 'object' ? found.value : {}
@@ -581,8 +579,8 @@ window.__ModuleLoader__.load({
             ? (field.defaultChecked ? current[field.key] !== false : current[field.key] === true)
             : field.lines ? (Array.isArray(current[field.key]) ? current[field.key].join('\n') : current[field.key] ?? '')
               : current[field.key] ?? field.defaultValue ?? '']))
-          // 整份 map 作为一个字段参与脏值比较；规范化后再比，避免键序或
-          // 「显式写回默认值」被误判为未保存修改。
+          // Вся map участвует как одно поле; сравнение после нормализации, чтобы порядок ключей или
+          // «явная запись значения по умолчанию» не считались несохранёнными изменениями.
           server[OVERRIDES_KEY] = canonicalOverrides(current[OVERRIDES_KEY])
           const changed = []
           const next = { ...server }
@@ -606,7 +604,7 @@ window.__ModuleLoader__.load({
           setConflicts((previous) => [...new Set([...previous.filter((key) => dirty.current.has(key)), ...changed])])
           setWritable(settings?.writable === true)
           setRegistered(rows.some((row) => row?.id === activeProvider))
-          if (!found) setStatus({ kind: 'error', text: t('宿主尚未提供 Antigravity ACP 的可编辑设置。请确认 Host 与 Client 插件版本一致，并重新加载插件后刷新配置。') })
+          if (!found) setStatus({ kind: 'error', text: t('Хост пока не предоставил редактируемые настройки Antigravity ACP. Убедитесь, что версии плагинов хоста и клиента совпадают, перезагрузите плагин и обновите настройки.') })
           else if (!preserveStatus) setStatus(null)
         } catch (cause) {
           if (alive.current && version === settingsVersion.current) setStatus({ kind: 'error', text: cause instanceof Error ? cause.message : String(cause) })
@@ -621,15 +619,15 @@ window.__ModuleLoader__.load({
           && (!Number.isSafeInteger(draftRef.current[field.key]) || draftRef.current[field.key] < (field.min ?? 0) || (field.max !== undefined && draftRef.current[field.key] > field.max)))
         if (invalid) {
           setStatus({ kind: 'error', text: invalid.max === undefined
-            ? t('{label}必须是不小于 {min} 的整数。', { label: t(invalid.label), min: invalid.min ?? 0 })
-            : t('{label}必须是 {min}–{max} 的整数。', { label: t(invalid.label), min: invalid.min, max: invalid.max }) })
+            ? t('{label}: целое число не меньше {min}.', { label: t(invalid.label), min: invalid.min ?? 0 })
+            : t('{label}: целое число от {min} до {max}.', { label: t(invalid.label), min: invalid.min, max: invalid.max }) })
           return
         }
         savingRef.current = true
         setSaving(true)
-        setStatus({ kind: 'busy', text: t('保存中…') })
-        // 只提交用户改动过的字段，空串也是有效改动；未编辑字段遵循最新服务端值。
-        // modelOverrides 是整份 map 一个字段，按同样方式提交。
+        setStatus({ kind: 'busy', text: t('Сохранение…') })
+        // Отправляются только изменённые пользователем поля, пустая строка — тоже изменение; нередактированные берут свежее значение сервера.
+        // modelOverrides — одно поле-целиком-map, отправляется так же.
         const ops = [...FIELDS.map((field) => field.key), OVERRIDES_KEY]
           .filter((key) => dirty.current.has(key))
           .map((key) => {
@@ -649,15 +647,15 @@ window.__ModuleLoader__.load({
           setDirtyKeys([...dirty.current])
           setConflicts([])
           setStatus({ kind: 'ok', text: ops.some((operation) => operation.path[0] === 'proxyMode')
-            ? t('已保存并切换模式，请在会话中选择对应模型。')
-            : t('已保存；进行中的会话不会被中断。') })
+            ? t('Сохранено, режим переключён; выберите соответствующую модель в диалоге.')
+            : t('Сохранено; текущие сессии не прерываются.') })
           await reload(true)
           void accountAction('status')
           void pullModels(true)
         } catch (cause) {
           if (!alive.current) return
           setStatus({ kind: 'error', text: cause instanceof Error ? cause.message : String(cause) })
-          // 修订号冲突时同步新基线，仍保留本地草稿，供用户检查后再次保存。
+          // При конфликте ревизии синхронизируем новую базу, но сохраняем черновик, чтобы пользователь проверил и сохранил снова.
           await reload(true)
         } finally {
           savingRef.current = false
@@ -682,7 +680,7 @@ window.__ModuleLoader__.load({
         }
       }, [reload, remote])
 
-      // 目录条目 + 已配置但目录里暂时没有的 ID：正在编辑的映射不能因为目录刷新而消失。
+      // Записи каталога и настроенные ID, которых временно нет в каталоге: редактируемая привязка не должна исчезать при обновлении каталога.
       const rows = modelRows(models, draft[OVERRIDES_KEY])
       const editingDisabled = loading || saving || !view || !writable
       const connectionSettingsDirty = dirtyKeys.some(key => key === 'proxyUrl' || key === 'proxyBypass')
@@ -693,7 +691,7 @@ window.__ModuleLoader__.load({
         setDraft(draftRef.current)
         setDirtyKeys([])
         setConflicts([])
-        setStatus({ kind: 'ok', text: t('已撤销未保存修改。') })
+        setStatus({ kind: 'ok', text: t('Несохранённые изменения отменены.') })
       }
 
       const connection = connectionStatus(account, registered)
@@ -718,39 +716,39 @@ window.__ModuleLoader__.load({
             h('h2', { style: { margin: 0, fontSize: '20px', fontWeight: 700, lineHeight: 1.2, letterSpacing: '-.02em' } }, 'Antigravity ACP'),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '12px', opacity: .68 } },
               h(StatusDot, { color: modeColor }),
-              h('span', null, t(registered === false ? '路由未注册' : effectiveProxyMode ? '代理模式' : 'ACP 模式')),
+              h('span', null, t(registered === false ? 'Маршрут не зарегистрирован' : effectiveProxyMode ? 'Режим прокси' : 'Режим ACP')),
               !effectiveProxyMode ? h('span', null, '· ' + connection.label) : null))),
-        h('div', { role: 'region', 'aria-label': t('设置保存操作'), style: { position: 'sticky', top: 0, zIndex: 20, flexShrink: 0, margin: '-6px -6px 0', padding: '6px 0', display: saveVisible ? 'grid' : 'none', gap: '6px', background: 'var(--dsh-surface, Canvas)' } },
+        h('div', { role: 'region', 'aria-label': t('Действия сохранения настроек'), style: { position: 'sticky', top: 0, zIndex: 20, flexShrink: 0, margin: '-6px -6px 0', padding: '6px 0', display: saveVisible ? 'grid' : 'none', gap: '6px', background: 'var(--dsh-surface, Canvas)' } },
           h('div', { style: { display: 'grid', gap: '6px', padding: '10px 14px', borderRadius: '12px', backdropFilter: 'blur(12px)', border: dirtyKeys.length ? '1px solid rgba(59,130,246,.35)' : '1px solid var(--agy-line)', background: dirtyKeys.length ? 'rgba(59,130,246,.12)' : 'color-mix(in srgb, currentColor 6%, transparent)' } },
           h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' } },
-            h('button', { type: 'button', onClick: save, disabled: editingDisabled || dirtyKeys.length === 0, style: { ...PRIMARY, minHeight: '30px', padding: '4px 12px' } }, t(saving ? '保存中…' : '保存')),
-            dirtyKeys.length ? h('button', { type: 'button', disabled: loading || saving, onClick: discardDraft, style: { ...ACTION, minHeight: '30px', padding: '4px 10px' } }, t('撤销')) : null,
-            h('span', { role: 'status', 'aria-live': 'polite', style: { fontSize: '12px', opacity: .72 } }, dirtyKeys.length ? t('{count} 项未保存', { count: dirtyKeys.length }) : loading ? t('正在读取…') : readonly ? t('只读设置') : ''),
-            h('button', { type: 'button', title: t('重新读取配置并保留草稿'), disabled: loading || saving, onClick: () => reload(), style: { ...ACTION, minHeight: '30px', padding: '4px 9px', borderColor: 'transparent', background: 'transparent', opacity: .72, marginLeft: 'auto' } }, t(loading ? '刷新中…' : '刷新'))),
-          conflicts.length ? h('p', { role: 'alert', style: { margin: 0, fontSize: '12px', lineHeight: 1.5, color: 'var(--agy-warn-text, #ca8a04)' } }, t('以下内容已在其他位置更新，已保留你的输入：') + conflicts.map((key) => t(key === OVERRIDES_KEY ? OVERRIDES_LABEL : FIELDS.find((field) => field.key === key)?.label ?? key)).join(t('、'))) : null,
+            h('button', { type: 'button', onClick: save, disabled: editingDisabled || dirtyKeys.length === 0, style: { ...PRIMARY, minHeight: '30px', padding: '4px 12px' } }, t(saving ? 'Сохранение…' : 'Сохранить')),
+            dirtyKeys.length ? h('button', { type: 'button', disabled: loading || saving, onClick: discardDraft, style: { ...ACTION, minHeight: '30px', padding: '4px 10px' } }, t('Отменить')) : null,
+            h('span', { role: 'status', 'aria-live': 'polite', style: { fontSize: '12px', opacity: .72 } }, dirtyKeys.length ? t('{count} не сохранено', { count: dirtyKeys.length }) : loading ? t('Чтение…') : readonly ? t('Настройки только для чтения') : ''),
+            h('button', { type: 'button', title: t('Перечитать настройки, сохранив черновик'), disabled: loading || saving, onClick: () => reload(), style: { ...ACTION, minHeight: '30px', padding: '4px 9px', borderColor: 'transparent', background: 'transparent', opacity: .72, marginLeft: 'auto' } }, t(loading ? 'Обновление…' : 'Обновить'))),
+          conflicts.length ? h('p', { role: 'alert', style: { margin: 0, fontSize: '12px', lineHeight: 1.5, color: 'var(--agy-warn-text, #ca8a04)' } }, t('Следующее было обновлено в другом месте, ваш ввод сохранён: ') + conflicts.map((key) => t(key === OVERRIDES_KEY ? OVERRIDES_LABEL : FIELDS.find((field) => field.key === key)?.label ?? key)).join(t(', '))) : null,
           h(StatusNotice, { status }))),
 
-        connectionSettingsDirty ? h(StatusNotice, { status: { kind: 'busy', text: t('请先保存网络设置，再连接或登录。') } }) : null,
-        proxyUnavailable ? h(StatusNotice, { status: { kind: 'error', text: t('代理路由未就绪，ACP 保持停用。请启用 Antigravity Proxy Router 组件。') } }) : null,
-        h('div', { role: 'tablist', 'aria-label': t('设置分页'), className: 'agy-tabs' },
-          pageButton('connection', t('连接')),
-          pageButton('models', t('模型')),
-          pageButton('quota', t('额度')),
-          pageButton('advanced', t('高级'))),
+        connectionSettingsDirty ? h(StatusNotice, { status: { kind: 'busy', text: t('Сначала сохраните сетевые настройки, затем подключайтесь или входите.') } }) : null,
+        proxyUnavailable ? h(StatusNotice, { status: { kind: 'error', text: t('Маршрутизатор прокси не готов, ACP остаётся отключённым. Включите компонент Antigravity Proxy Router.') } }) : null,
+        h('div', { role: 'tablist', 'aria-label': t('Разделы настроек'), className: 'agy-tabs' },
+          pageButton('connection', t('Подключение')),
+          pageButton('models', t('Модели')),
+          pageButton('quota', t('Квота')),
+          pageButton('advanced', t('Дополнительно'))),
 
         h('div', { id: 'agy-settings-page-connection', role: 'tabpanel', style: pageStyle('connection') },
-          h('section', { 'aria-label': t('运行模式') },
-            h(SectionHeading, { title: t('运行模式') }),
+          h('section', { 'aria-label': t('Режим работы') },
+            h(SectionHeading, { title: t('Режим работы') }),
             h('div', { style: PANEL },
               h(SettingsFields, { ...fieldProps, fields: fieldsFor('mode') }),
-              dirtyKeys.includes('proxyMode') ? h('p', { role: 'status', style: { margin: '8px 0 0', fontSize: '11.5px', color: 'var(--agy-warn-text, #ca8a04)' } }, t('保存后切换到{mode}', { mode: t(draft.proxyMode ? '代理模式' : 'ACP 模式') })) : null)),
+              dirtyKeys.includes('proxyMode') ? h('p', { role: 'status', style: { margin: '8px 0 0', fontSize: '11.5px', color: 'var(--agy-warn-text, #ca8a04)' } }, t('После сохранения переключится в режим «{mode}»', { mode: t(draft.proxyMode ? 'Режим прокси' : 'Режим ACP') })) : null)),
           effectiveProxyMode
-            ? h('section', { 'aria-label': t('代理账户') },
-              h(SectionHeading, { title: t('代理账户') }),
+            ? h('section', { 'aria-label': t('Прокси-аккаунт') },
+              h(SectionHeading, { title: t('Прокси-аккаунт') }),
               h('div', { style: PANEL },
                 h(ProxyAccountPanel, { control: props.proxyControl, onAccountChanged: onProxyAccountChanged, disabled: !props.proxyControl || !view || !writable, connectDisabled: editingDisabled || connectionSettingsDirty })))
-            : h('section', { 'aria-label': t('账户连接') },
-              h(SectionHeading, { title: t('ACP 账户与连接') }),
+            : h('section', { 'aria-label': t('Подключение аккаунта') },
+              h(SectionHeading, { title: t('Аккаунт и подключение ACP') }),
               h('div', { style: PANEL },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 14px', borderRadius: '12px', background: connection.color + '1a', border: '1px solid ' + connection.color + '47', marginBottom: '12px' } },
                   h('span', { 'aria-hidden': true, style: { width: '30px', height: '30px', borderRadius: '50%', background: connection.color, color: connection.busy ? '#1f1300' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '14px', fontWeight: 700, flex: 'none' } }, connection.ready ? '✓' : connection.error ? '×' : '!'),
@@ -758,14 +756,14 @@ window.__ModuleLoader__.load({
                     h('div', { style: { fontSize: '14px', fontWeight: 700, lineHeight: 1.25 } }, connection.label),
                     h('p', { role: 'status', style: { fontSize: '11.5px', lineHeight: 1.45, opacity: .75, overflowWrap: 'anywhere', margin: '2px 0 0' } }, connection.description))),
                 h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } },
-                  h('button', { type: 'button', style: PRIMARY, disabled: !props.control || busy || connectionSettingsDirty, onClick: () => accountAction('login') }, t(account?.state === 'connecting' ? '正在连接…' : '连接 / 登录 ACP')),
-                  h('button', { type: 'button', style: ACTION, disabled: !props.control || busy || connection.ready || connectionSettingsDirty, onClick: () => accountAction('warmup') }, t(connection.ready ? '已预热' : '立即预热')),
-                  ['connecting', 'cancelling'].includes(account?.state) ? h('button', { type: 'button', style: ACTION, disabled: account?.state === 'cancelling', onClick: () => accountAction('cancel') }, t(account?.state === 'cancelling' ? '正在取消…' : '取消连接')) : null)))),
+                  h('button', { type: 'button', style: PRIMARY, disabled: !props.control || busy || connectionSettingsDirty, onClick: () => accountAction('login') }, t(account?.state === 'connecting' ? 'Подключение…' : 'Подключиться / войти в ACP')),
+                  h('button', { type: 'button', style: ACTION, disabled: !props.control || busy || connection.ready || connectionSettingsDirty, onClick: () => accountAction('warmup') }, t(connection.ready ? 'Прогрет' : 'Прогреть сейчас')),
+                  ['connecting', 'cancelling'].includes(account?.state) ? h('button', { type: 'button', style: ACTION, disabled: account?.state === 'cancelling', onClick: () => accountAction('cancel') }, t(account?.state === 'cancelling' ? 'Отмена…' : 'Отменить подключение')) : null)))),
 
         h('div', { id: 'agy-settings-page-models', role: 'tabpanel', style: pageStyle('models') },
-          h('section', { 'aria-label': t('模型列表') },
-            h(SectionHeading, { title: t('模型'),
-              action: h('button', { type: 'button', title: t('刷新模型目录'), 'aria-label': t('刷新模型目录'), 'aria-busy': modelBusy || undefined, style: { ...ACTION, minHeight: '26px', padding: '3px 10px', flex: '0 0 auto', whiteSpace: 'nowrap' }, disabled: modelBusy || !props.control, onClick: () => pullModels(true) }, t(modelBusy ? '正在刷新…' : '刷新')) }),
+          h('section', { 'aria-label': t('Список моделей') },
+            h(SectionHeading, { title: t('Модели'),
+              action: h('button', { type: 'button', title: t('Обновить каталог моделей'), 'aria-label': t('Обновить каталог моделей'), 'aria-busy': modelBusy || undefined, style: { ...ACTION, minHeight: '26px', padding: '3px 10px', flex: '0 0 auto', whiteSpace: 'nowrap' }, disabled: modelBusy || !props.control, onClick: () => pullModels(true) }, t(modelBusy ? 'Обновление…' : 'Обновить')) }),
             h(ModelOverrideList, { rows, overrides: draft[OVERRIDES_KEY], disabled: editingDisabled, onEdit: editOverride }),
             modelMessage ? h('p', { role: 'status', style: { fontSize: '11.5px', lineHeight: 1.5, opacity: .66, margin: '6px 0 0', overflowWrap: 'anywhere' } }, t(modelMessage)) : null)),
 
@@ -774,33 +772,33 @@ window.__ModuleLoader__.load({
             accountRevision: effectiveProxyMode ? previousProxyAccount.current?.revision : undefined,
             cliQuotaOn: (dirtyKeys.includes('cliQuotaEnabled') ? baseline.current.cliQuotaEnabled : draft.cliQuotaEnabled) === true,
             cliQuotaDirty: dirtyKeys.includes('cliQuotaEnabled') }),
-          h('section', { 'aria-label': t('额度取数方式') },
-            h(SectionHeading, { title: t('CLI 额度（可选）') }),
+          h('section', { 'aria-label': t('Источник квоты') },
+            h(SectionHeading, { title: t('Квота CLI (необязательно)') }),
             h('div', { style: PANEL },
               h(SettingsFields, { ...fieldProps, fields: fieldsFor('quota') })))),
 
         h('div', { id: 'agy-settings-page-advanced', role: 'tabpanel', style: pageStyle('advanced') },
-          !effectiveProxyMode ? h('section', { 'aria-label': t('常用设置') },
-            h(SectionHeading, { title: t('会话偏好') }),
+          !effectiveProxyMode ? h('section', { 'aria-label': t('Основные настройки') },
+            h(SectionHeading, { title: t('Предпочтения сессий') }),
             h('div', { style: PANEL },
               h(SettingsFields, { ...fieldProps, fields: fieldsFor('general') }))) : null,
-          h(SettingsGroup, { title: t('网络与 CLI'), fields: fieldsFor('network'), fieldProps, open: effectiveProxyMode }),
-          !effectiveProxyMode ? h(SettingsGroup, { title: t('会话与进程'), fields: fieldsFor('advanced'), fieldProps }) : null,
+          h(SettingsGroup, { title: t('Сеть и CLI'), fields: fieldsFor('network'), fieldProps, open: effectiveProxyMode }),
+          !effectiveProxyMode ? h(SettingsGroup, { title: t('Сессии и процесс'), fields: fieldsFor('advanced'), fieldProps }) : null,
           !effectiveProxyMode ? h(PlainConfigDisclosure, { labels: PLAIN_FIELD_LABELS }) : null,
-          !effectiveProxyMode ? h('details', { className: 'agy-fold', style: { border: '1px solid var(--agy-line)', borderRadius: '10px', background: 'color-mix(in srgb, currentColor 3%, transparent)', padding: '8px 12px' }, 'aria-label': t('连接诊断') },
+          !effectiveProxyMode ? h('details', { className: 'agy-fold', style: { border: '1px solid var(--agy-line)', borderRadius: '10px', background: 'color-mix(in srgb, currentColor 3%, transparent)', padding: '8px 12px' }, 'aria-label': t('Диагностика подключения') },
             h('summary', { style: SUMMARY },
               h('span', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
                 h(StatusDot, { color: connection.color }),
-                h('span', { style: { fontSize: '12.5px', fontWeight: 550 } }, t('连接诊断'))),
-              h('small', { style: { fontSize: '11px', opacity: .58 } }, t('状态、并发与耗时'))),
+                h('span', { style: { fontSize: '12.5px', fontWeight: 550 } }, t('Диагностика подключения'))),
+              h('small', { style: { fontSize: '11px', opacity: .58 } }, t('Состояние, параллельность и тайминги'))),
             h('div', { style: { marginTop: '10px', paddingTop: '10px', borderTop: '1px solid var(--agy-line)' } },
-              account?.runtime ? RuntimeDetails({ runtime: account.runtime }) : h('p', { style: { margin: 0, fontSize: '12px', opacity: .6 } }, t('连接后显示运行详情。')))) : null))
+              account?.runtime ? RuntimeDetails({ runtime: account.runtime }) : h('p', { style: { margin: 0, fontSize: '12px', opacity: .6 } }, t('Детали работы появятся после подключения.')))) : null))
     }
 
     /**
-     * 额度药丸：只在当前会话模型属于 antigravity-acp 时出现，位置是
-     * `conversation.input.right`（宿主 InputBar 里它渲染在模型选择器之前，
-     * 即「Provider 选择器左边」）。取数经 Host 的 remote.agyQuota.read。
+     * Индикатор квоты: появляется, только когда модель текущей сессии относится к antigravity-acp; позиция —
+     * `conversation.input.right` (в InputBar хоста он рендерится перед выбором модели,
+     * то есть слева от выбора провайдера). Данные читаются через remote.agyQuota.read хоста.
      */
     const PILL_ID = 'antigravity-quota'
 
@@ -842,16 +840,16 @@ window.__ModuleLoader__.load({
       return '#22c55e'
     }
     function windowName(bucket) {
-      return t(({ '5h': '5 小时', weekly: '每周', '7d': '每周' })[bucket.window] ?? bucket.window ?? bucket.name ?? '额度窗口')
+      return t(({ '5h': '5 часов', weekly: 'Неделя', '7d': 'Неделя' })[bucket.window] ?? bucket.window ?? bucket.name ?? 'Окно квоты')
     }
     function resetCountdown(value) {
       const seconds = Math.ceil((Date.parse(value) - Date.now()) / 1000)
-      if (!Number.isFinite(seconds)) return t('未提供重置时间')
-      if (seconds <= 0) return t('重置时间已到，待刷新')
+      if (!Number.isFinite(seconds)) return t('Время сброса не указано')
+      if (seconds <= 0) return t('Время сброса прошло, ожидается обновление')
       const minutes = Math.ceil(seconds / 60)
-      if (minutes >= 1440) return t('{days}天 {hours}小时后重置', { days: Math.floor(minutes / 1440), hours: Math.floor(minutes % 1440 / 60) })
-      if (minutes >= 60) return t('{hours}小时 {minutes}分钟后重置', { hours: Math.floor(minutes / 60), minutes: minutes % 60 })
-      return t('{minutes}分钟后重置', { minutes })
+      if (minutes >= 1440) return t('Сброс через {days} д {hours} ч', { days: Math.floor(minutes / 1440), hours: Math.floor(minutes % 1440 / 60) })
+      if (minutes >= 60) return t('Сброс через {hours} ч {minutes} мин', { hours: Math.floor(minutes / 60), minutes: minutes % 60 })
+      return t('Сброс через {minutes} мин', { minutes })
     }
     function remainingBar(bucket, compact, stale, label, compactHeight = 4) {
       const pct = percentage(bucket)
@@ -859,7 +857,7 @@ window.__ModuleLoader__.load({
       return h('span', {
         role: 'progressbar', 'aria-label': label,
         'aria-valuemin': 0, 'aria-valuemax': 100,
-        ...(unknown ? { 'aria-valuetext': t(bucket.disabled ? '已停用' : '额度未知') } : { 'aria-valuenow': pct }),
+        ...(unknown ? { 'aria-valuetext': t(bucket.disabled ? 'Отключено' : 'Квота неизвестна') } : { 'aria-valuenow': pct }),
         style: { display: 'block', width: compact ? '34px' : '100%', height: compact ? compactHeight + 'px' : '4px', borderRadius: '99px', overflow: 'hidden', background: TRACK },
       }, h('span', { style: { display: 'block', height: '100%', width: unknown ? '100%' : pct + '%', opacity: unknown ? .35 : 1, borderRadius: '99px', background: tone(bucket, stale) } }))
     }
@@ -912,28 +910,28 @@ window.__ModuleLoader__.load({
       return { data: currentSource.current === source ? data : null, refreshing, load }
     }
     function CreditsDetails({ credits, pending }) {
-      // 只隐藏「未开启」这一种主动关闭状态；开关已开但 CLI 缺失/不支持/上游无数据
-      // 都是可排查故障，必须显示，不能静默吞掉。
+      // Скрываем только состояние «не включено»; если переключатель включён, а CLI нет, он не поддерживается или upstream не дал данных —
+      // это диагностируемая неисправность: её нужно показывать, а не глотать молча.
       if (credits?.error?.code === 'cli-disabled') return null
       const valid = credits?.status === 'ok' && Number.isSafeInteger(credits.remainingCredits) && credits.remainingCredits >= 0
-      const label = valid ? credits.remainingCredits.toLocaleString() : t(pending ? '正在读取…' : credits?.status === 'error' ? '查询失败' : '未提供')
-      return h('section', { style: { padding: '9px 0', borderTop: '1px solid color-mix(in srgb, currentColor 12%, transparent)' }, 'aria-label': t('AI Credits 余额') },
+      const label = valid ? credits.remainingCredits.toLocaleString() : t(pending ? 'Чтение…' : credits?.status === 'error' ? 'Ошибка запроса' : 'Нет данных')
+      return h('section', { style: { padding: '9px 0', borderTop: '1px solid color-mix(in srgb, currentColor 12%, transparent)' }, 'aria-label': t('Баланс AI Credits') },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '12px' } },
           h('strong', { style: { fontSize: '12px' } }, 'AI Credits'),
           h('strong', { style: { fontSize: valid ? '17px' : '12px', fontVariantNumeric: 'tabular-nums', color: credits?.stale ? 'var(--agy-warn-text, #ca8a04)' : 'inherit' } }, label)),
         credits?.planName || credits?.updatedAt ? h('div', { style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '3px 10px', fontSize: '10.5px', opacity: .6, marginTop: '3px' } },
           credits?.planName ? h('span', null, credits.planName) : null,
-          credits?.updatedAt ? h('span', null, t(valid ? '余额更新于 {time}' : '最近查询 {time}', { time: new Date(credits.updatedAt).toLocaleString() })) : null) : null,
-        credits?.stale ? h('p', { role: 'status', style: { margin: '4px 0 0', fontSize: '10.5px', color: 'var(--agy-warn-text, #ca8a04)' } }, t('余额缓存 · {reason}', { reason: t(credits.staleReason ?? '余额刷新失败') })) : null,
+          credits?.updatedAt ? h('span', null, t(valid ? 'Баланс обновлён {time}' : 'Последний запрос {time}', { time: new Date(credits.updatedAt).toLocaleString() })) : null) : null,
+        credits?.stale ? h('p', { role: 'status', style: { margin: '4px 0 0', fontSize: '10.5px', color: 'var(--agy-warn-text, #ca8a04)' } }, t('Кэш баланса · {reason}', { reason: t(credits.staleReason ?? 'Ошибка обновления баланса') })) : null,
         credits?.error?.message ? h('p', { role: credits.status === 'error' ? 'alert' : 'status', style: { margin: '4px 0 0', fontSize: '10.5px', overflowWrap: 'anywhere' } }, t(credits.error.message)) : null)
     }
     function SettingsQuotaPanel({ readQuota, source, accountRevision, cliQuotaOn, cliQuotaDirty }) {
       const { data, refreshing, load } = useQuota(readQuota, true, source, undefined, accountRevision)
-      return h('section', { 'aria-label': t('套餐额度查询') },
-        h(SectionHeading, { title: t('套餐额度'), description: t(source === PROXY_PROVIDER ? '代理账户' : 'ACP 账户') + (cliQuotaDirty ? t(' · CLI 开关未保存') : cliQuotaOn ? t(' · CLI 补充取数') : ''),
-          action: h('button', { type: 'button', style: { ...ACTION, minHeight: '26px', padding: '3px 10px' }, disabled: !readQuota || refreshing, 'aria-busy': refreshing || undefined, onClick: () => load(true) }, t(refreshing ? '正在拉取…' : '拉取额度')) }),
+      return h('section', { 'aria-label': t('Запрос квоты тарифа') },
+        h(SectionHeading, { title: t('Квота тарифа'), description: t(source === PROXY_PROVIDER ? 'Прокси-аккаунт' : 'Аккаунт ACP') + (cliQuotaDirty ? t(' · переключатель CLI не сохранён') : cliQuotaOn ? t(' · доп. запрос через CLI') : ''),
+          action: h('button', { type: 'button', style: { ...ACTION, minHeight: '26px', padding: '3px 10px' }, disabled: !readQuota || refreshing, 'aria-busy': refreshing || undefined, onClick: () => load(true) }, t(refreshing ? 'Загрузка…' : 'Запросить квоту')) }),
         h('div', { style: PANEL },
-          data && (data.error?.code !== 'not-fetched' || data.credits?.status === 'ok') ? QuotaDetails({ data, refreshing, source }) : h('p', { role: 'status', style: { margin: 0, fontSize: '12px', lineHeight: 1.5, opacity: .65 } }, t(refreshing ? '正在拉取…' : '暂无额度快照'))))
+          data && (data.error?.code !== 'not-fetched' || data.credits?.status === 'ok') ? QuotaDetails({ data, refreshing, source }) : h('p', { role: 'status', style: { margin: 0, fontSize: '12px', lineHeight: 1.5, opacity: .65 } }, t(refreshing ? 'Загрузка…' : 'Снимка квоты пока нет'))))
     }
     function QuotaDetails({ data, refreshing, load, model, source, onClose }) {
       const groups = quotaGroups(data)
@@ -945,41 +943,41 @@ window.__ModuleLoader__.load({
         : { display: 'flex', gap: '8px', alignItems: 'center', paddingBottom: '10px', borderBottom: '1px solid color-mix(in srgb, currentColor 12%, transparent)' }
       return h('div', { style: { display: 'grid', gap: 0 } },
         h('div', { style: headerStyle },
-          h('strong', { style: { fontSize: '14px', flex: 1 } }, t('Antigravity · 套餐额度')),
+          h('strong', { style: { fontSize: '14px', flex: 1 } }, t('Antigravity · квота тарифа')),
           data?.plan ? h('span', { style: { fontSize: '11px', padding: '2px 8px', background: 'rgba(128,128,128,.12)', borderRadius: '99px' } }, data.plan) : null,
-          onClose ? h('button', { type: 'button', 'aria-label': t('关闭额度详情'), onClick: onClose, style: { ...ACTION, padding: '2px 7px', minHeight: '26px', minWidth: '26px', borderColor: 'transparent' } }, '×') : null),
-        data?.stale ? h('p', { role: 'status', style: { margin: '8px 0 0', padding: '8px 10px', borderRadius: '10px', background: 'rgba(234,179,8,.10)', border: '1px solid rgba(234,179,8,.28)', color: 'var(--agy-warn-text, #ca8a04)', fontSize: '11.5px' } }, t('缓存数据 · {reason}', { reason: t(data.staleReason ?? '刷新失败') })) : null,
-        data?.status === 'error' ? h('p', { role: data.error?.code === 'not-fetched' ? 'status' : 'alert', style: { margin: '8px 0 0', padding: '8px 10px', borderRadius: '10px', background: bannerColor + '1a', border: '1px solid ' + bannerColor + '47', color: data.error?.code === 'not-fetched' ? 'inherit' : '#ef4444', fontSize: '11.5px', overflowWrap: 'anywhere' } }, t(data.error?.message ?? data.error?.text ?? '额度读取失败')) : null,
-        ...groups.map((group) => h('section', { key: group.key, style: { padding: '9px 0', borderBottom: '1px solid color-mix(in srgb, currentColor 12%, transparent)' }, 'aria-label': t('{name}额度', { name: group.name }) },
+          onClose ? h('button', { type: 'button', 'aria-label': t('Закрыть детали квоты'), onClick: onClose, style: { ...ACTION, padding: '2px 7px', minHeight: '26px', minWidth: '26px', borderColor: 'transparent' } }, '×') : null),
+        data?.stale ? h('p', { role: 'status', style: { margin: '8px 0 0', padding: '8px 10px', borderRadius: '10px', background: 'rgba(234,179,8,.10)', border: '1px solid rgba(234,179,8,.28)', color: 'var(--agy-warn-text, #ca8a04)', fontSize: '11.5px' } }, t('Кэшированные данные · {reason}', { reason: t(data.staleReason ?? 'Ошибка обновления') })) : null,
+        data?.status === 'error' ? h('p', { role: data.error?.code === 'not-fetched' ? 'status' : 'alert', style: { margin: '8px 0 0', padding: '8px 10px', borderRadius: '10px', background: bannerColor + '1a', border: '1px solid ' + bannerColor + '47', color: data.error?.code === 'not-fetched' ? 'inherit' : '#ef4444', fontSize: '11.5px', overflowWrap: 'anywhere' } }, t(data.error?.message ?? data.error?.text ?? 'Не удалось прочитать квоту')) : null,
+        ...groups.map((group) => h('section', { key: group.key, style: { padding: '9px 0', borderBottom: '1px solid color-mix(in srgb, currentColor 12%, transparent)' }, 'aria-label': t('Квота: {name}', { name: group.name }) },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', marginBottom: '7px' } },
             h('strong', { style: { fontSize: '12px' } }, group.name),
-            group.key === modelGroup(model) ? h('span', { style: { fontSize: '10px', padding: '1px 6px', borderRadius: '99px', color: '#22c55e', background: 'rgba(34,197,94,.12)', fontWeight: 560 } }, t('当前模型')) : null),
+            group.key === modelGroup(model) ? h('span', { style: { fontSize: '10px', padding: '1px 6px', borderRadius: '99px', color: '#22c55e', background: 'rgba(34,197,94,.12)', fontWeight: 560 } }, t('Текущая модель')) : null),
           group.buckets.length ? h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '8px' } }, ...group.buckets.map((bucket, index) => {
             const pct = percentage(bucket)
             return h('div', { key: index, style: CARD },
               h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '6px', marginBottom: '4px' } },
                 h('span', { style: { fontSize: '11.5px', fontWeight: 600 } }, windowName(bucket)),
-                h('strong', { style: { fontSize: bucket.disabled ? '12px' : '16px', fontVariantNumeric: 'tabular-nums' } }, bucket.disabled ? t('已停用') : pct === undefined ? t('未知') : Math.round(pct) + '%')),
-              remainingBar(bucket, false, data?.stale, t('{name} {window}剩余额度', { name: group.name, window: windowName(bucket) })),
-              h('div', { title: bucket.disabled ? bucket.description : bucket.resetTime, style: { display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', fontSize: '10.5px', lineHeight: 1.35, opacity: .62, marginTop: '5px' } }, bucket.disabled ? t(bucket.description ?? '此窗口不可用') : resetCountdown(bucket.resetTime)))
-          })) : h('span', { style: { opacity: .55, fontSize: '11px' } }, t(data ? '未提供额度数据' : '正在读取…')))),
+                h('strong', { style: { fontSize: bucket.disabled ? '12px' : '16px', fontVariantNumeric: 'tabular-nums' } }, bucket.disabled ? t('Отключено') : pct === undefined ? t('Неизвестно') : Math.round(pct) + '%')),
+              remainingBar(bucket, false, data?.stale, t('{name}: остаток квоты за {window}', { name: group.name, window: windowName(bucket) })),
+              h('div', { title: bucket.disabled ? bucket.description : bucket.resetTime, style: { display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', fontSize: '10.5px', lineHeight: 1.35, opacity: .62, marginTop: '5px' } }, bucket.disabled ? t(bucket.description ?? 'Это окно недоступно') : resetCountdown(bucket.resetTime)))
+          })) : h('span', { style: { opacity: .55, fontSize: '11px' } }, t(data ? 'Данные о квоте отсутствуют' : 'Чтение…')))),
         CreditsDetails({ credits: data?.credits, pending: !data }),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', paddingTop: '10px' } },
-          h('small', { style: { flex: 1, opacity: .55, minWidth: 0, fontSize: '11px' } }, data?.status === 'ok' && data.updatedAt ? t('更新于 {time}', { time: new Date(data.updatedAt).toLocaleString() }) : t('尚无成功快照')),
-          load ? h('button', { type: 'button', disabled: refreshing, onClick: () => load(true), style: { padding: '4px 12px', borderRadius: '8px', border: 'none', background: 'rgba(59,130,246,.14)', color: '#3b82f6', font: 'inherit', fontSize: '12px', fontWeight: 500, cursor: 'pointer' } }, t(refreshing ? '刷新中…' : '刷新额度')) : null))
+          h('small', { style: { flex: 1, opacity: .55, minWidth: 0, fontSize: '11px' } }, data?.status === 'ok' && data.updatedAt ? t('Обновлено {time}', { time: new Date(data.updatedAt).toLocaleString() }) : t('Успешных снимков пока нет')),
+          load ? h('button', { type: 'button', disabled: refreshing, onClick: () => load(true), style: { padding: '4px 12px', borderRadius: '8px', border: 'none', background: 'rgba(59,130,246,.14)', color: '#3b82f6', font: 'inherit', fontSize: '12px', fontWeight: 500, cursor: 'pointer' } }, t(refreshing ? 'Обновление…' : 'Обновить квоту')) : null))
     }
-    /** 紧凑余量条与单词状态的交互参考 dsh-subusage；取数仍由本插件负责。 */
+    /** Компактная полоска остатка и краткий статус повторяют dsh-subusage; данные по-прежнему получает этот плагин. */
     function quotaPillStatus(data, buckets) {
       if (!data) return { short: '', icon: '…', color: '#94a3b8' }
-      if (data.error?.code === 'not-fetched') return { short: t('暂无'), icon: '?', color: '#94a3b8' }
-      if (data.status === 'error') return { short: t('失败'), icon: '!', color: '#ef4444', tint: true }
-      if (data.stale) return { short: t('缓存'), icon: '!', color: '#eab308', tint: true }
+      if (data.error?.code === 'not-fetched') return { short: t('Нет'), icon: '?', color: '#94a3b8' }
+      if (data.status === 'error') return { short: t('Ошибка'), icon: '!', color: '#ef4444', tint: true }
+      if (data.stale) return { short: t('Кэш'), icon: '!', color: '#eab308', tint: true }
       const usable = buckets.filter(bucket => !bucket.disabled && percentage(bucket) !== undefined)
-      if (!usable.length) return { short: t(buckets.some(bucket => bucket.disabled) ? '受限' : '未知'), icon: '?', color: '#94a3b8' }
+      if (!usable.length) return { short: t(buckets.some(bucket => bucket.disabled) ? 'Ограничено' : 'Неизвестно'), icon: '?', color: '#94a3b8' }
       const minimum = Math.min(...usable.map(percentage))
-      if (minimum === 0) return { short: t('已用尽'), color: '#ef4444', tint: true }
-      if (minimum <= 10) return { short: t('紧张'), color: '#ef4444', tint: true }
-      if (minimum <= 25) return { short: t('偏少'), color: '#f97316', tint: true }
+      if (minimum === 0) return { short: t('Исчерпано'), color: '#ef4444', tint: true }
+      if (minimum <= 10) return { short: t('Мало'), color: '#ef4444', tint: true }
+      if (minimum <= 25) return { short: t('Заканчивается'), color: '#f97316', tint: true }
       return { short: '', color: '#22c55e' }
     }
     function AgYQuotaPill({ store, readQuota, proxyControl }) {
@@ -1003,7 +1001,7 @@ window.__ModuleLoader__.load({
           try {
             const value = unwrap(await proxyControl('account', { action: 'status' }))
             if (active) readQuota?.observeProxyAccount?.(value.snapshot)
-          } catch { /* 账户轮询失败不覆盖额度查询自身的结果。 */ }
+          } catch { /* Сбой опроса аккаунта не перекрывает результат самого запроса квоты. */ }
           finally { pending = false }
         }
         void check()
@@ -1042,28 +1040,28 @@ window.__ModuleLoader__.load({
       if (!enabled) return null
       const groups = quotaGroups(quota.data)
       const family = modelGroup(quota.data?.routeModel ?? model)
-      // 官方 /usage 可能只报告 Gemini 共享额度；只有真实 Argon 分组存在时，
-      // 才把 Argon 型号绑定到独立组，不能命中一个预建的空组而误报未知。
+      // Официальный /usage может сообщать только общую квоту Gemini; отдельная группа Argon привязывается, только если она реально есть,
+      // чтобы не попасть в заранее созданную пустую группу и не показать ложное «неизвестно».
       const group = groups.find((g) => g.key === family && (family !== 'argon' || g.buckets.length > 0))
         ?? (family === 'argon' ? groups.find((g) => g.key === 'gemini') : undefined)
       const buckets = group?.buckets ?? []
       const pillStatus = quotaPillStatus(quota.data, buckets)
       const miniBuckets = buckets.slice(0, 5)
       const miniHeight = miniBuckets.length <= 1 ? 6 : miniBuckets.length === 2 ? 5 : miniBuckets.length === 3 ? 4 : miniBuckets.length === 4 ? 3 : 2
-      const modeTag = t(isProxy ? '代理' : 'ACP')
-      const label = quota.data?.error?.code === 'not-fetched' ? t('暂无额度快照') : quota.data?.status === 'error' ? t('额度读取失败') : !quota.data ? t('正在读取额度') : !group ? t('额度未匹配，请选择具体模型') : !buckets.length ? t('额度未知') : buckets.map((b) => windowName(b) + ' ' + (b.disabled ? t('已停用') : percentage(b) === undefined ? t('额度未知') : t('{pct}% 剩余', { pct: Math.round(percentage(b)) }))).join(' · ')
-      const title = modeTag + ' · ' + String(model ?? t('未选择模型')) + ' · ' + label + (quota.data?.stale ? t(' · 缓存数据') : '')
+      const modeTag = t(isProxy ? 'Прокси' : 'ACP')
+      const label = quota.data?.error?.code === 'not-fetched' ? t('Снимка квоты пока нет') : quota.data?.status === 'error' ? t('Не удалось прочитать квоту') : !quota.data ? t('Чтение квоты') : !group ? t('Квота не сопоставлена; выберите конкретную модель') : !buckets.length ? t('Квота неизвестна') : buckets.map((b) => windowName(b) + ' ' + (b.disabled ? t('Отключено') : percentage(b) === undefined ? t('Квота неизвестна') : t('Осталось {pct}%', { pct: Math.round(percentage(b)) }))).join(' · ')
+      const title = modeTag + ' · ' + String(model ?? t('Модель не выбрана')) + ' · ' + label + (quota.data?.stale ? t(' · кэшированные данные') : '')
       return h('span', { ref: root, className: 'antigravity-usage-pill', 'data-expanded': String(expanded), style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
         h('button', { ref: button, type: 'button', title, 'aria-label': title, 'aria-expanded': expanded, 'aria-haspopup': 'dialog', onClick: () => setExpanded((value) => !value),
           style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '8px', padding: pillStatus.short ? '4px 11px 4px 9px' : '5px 10px', minHeight: '26px', boxSizing: 'border-box', borderRadius: '99px', border: '1px solid ' + (pillStatus.tint ? pillStatus.color + '73' : 'rgba(128,128,128,.3)'), background: pillStatus.tint ? pillStatus.color + '1a' : 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit', fontSize: '12px', fontWeight: 600, whiteSpace: 'nowrap', maxWidth: 'min(46vw, 240px)' } },
-          miniBuckets.length ? h('span', { style: { display: 'grid', gap: miniBuckets.length <= 2 ? '3px' : '2px', opacity: quota.data?.stale ? .5 : 1 } }, ...miniBuckets.map((b, i) => h('span', { key: i }, remainingBar(b, true, quota.data?.stale, t('{name} {window}剩余额度', { name: group.name, window: windowName(b) }), miniHeight))))
+          miniBuckets.length ? h('span', { style: { display: 'grid', gap: miniBuckets.length <= 2 ? '3px' : '2px', opacity: quota.data?.stale ? .5 : 1 } }, ...miniBuckets.map((b, i) => h('span', { key: i }, remainingBar(b, true, quota.data?.stale, t('{name}: остаток квоты за {window}', { name: group.name, window: windowName(b) }), miniHeight))))
             : h('span', { 'aria-hidden': true, style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '16px', height: '16px', borderRadius: '50%', background: pillStatus.color, color: '#fff', fontSize: '11px' } }, pillStatus.icon),
           pillStatus.short ? h('span', null, pillStatus.short) : null),
-        expanded ? h('div', { className: 'antigravity-quota-popover', role: 'dialog', 'aria-label': t('Antigravity 额度详情'), style: { position: 'absolute', bottom: 'calc(100% + 6px)', right: 0, zIndex: 50, width: 'min(340px, calc(100vw - 24px))', maxHeight: 'min(70vh, calc(100vh - 72px))', overflowY: 'auto', boxSizing: 'border-box', overflowWrap: 'anywhere', padding: '14px', borderRadius: '14px', background: 'var(--dsh-surface, var(--dsw-alias-bg-layer-1, Canvas))', color: 'var(--dsh-text, var(--dsw-alias-label-primary, CanvasText))', border: '1px solid rgba(128,128,128,.28)', boxShadow: '0 12px 32px rgba(0,0,0,.28)', font: '12px/1.5 sans-serif', ...position } },
+        expanded ? h('div', { className: 'antigravity-quota-popover', role: 'dialog', 'aria-label': t('Детали квоты Antigravity'), style: { position: 'absolute', bottom: 'calc(100% + 6px)', right: 0, zIndex: 50, width: 'min(340px, calc(100vw - 24px))', maxHeight: 'min(70vh, calc(100vh - 72px))', overflowY: 'auto', boxSizing: 'border-box', overflowWrap: 'anywhere', padding: '14px', borderRadius: '14px', background: 'var(--dsh-surface, var(--dsw-alias-bg-layer-1, Canvas))', color: 'var(--dsh-text, var(--dsw-alias-label-primary, CanvasText))', border: '1px solid rgba(128,128,128,.28)', boxShadow: '0 12px 32px rgba(0,0,0,.28)', font: '12px/1.5 sans-serif', ...position } },
           QuotaDetails({ ...quota, model, source: state?.current?.provider, onClose: () => { setExpanded(false); button.current?.focus?.() } })) : null)
     }
 
-    /** 给 promise 加超时：Host 侧异常时界面也要落到可读错误，而不是永远 pending。 */
+    /** Тайм-аут для promise: при сбое хоста интерфейс должен показать читаемую ошибку, а не висеть вечно. */
     function withTimeout(promise, ms, message) {
       let timer
       return Promise.race([
@@ -1074,7 +1072,7 @@ window.__ModuleLoader__.load({
       ]).finally(() => clearTimeout(timer))
     }
 
-    /** 组装额度读取器：remote.agyQuota 由 Host 注册后才出现，短轮询等待就绪。 */
+    /** Сборка читателя квоты: remote.agyQuota появляется только после регистрации хостом, поэтому короткий опрос ждёт готовности. */
     function makeQuotaReader(scope) {
       const listeners = new Set()
       const epochs = new Map()
@@ -1084,10 +1082,10 @@ window.__ModuleLoader__.load({
       const read = async (force, source, model) => {
         const deadline = Date.now() + 20_000
         for (;;) {
-          // **只能用 `get()`**：`scope.remote.agyQuota` 这种属性访问在未 inject 的
-          // 命名空间上会由 cordis 直接抛「cannot get property "remote.<ns>" without
-          // inject」，而这正是本药丸的处境（贡献型 remote 由 $mount 挂载、不进 inject）。
-          // 参考实现 dsh-subusage 同样是 `ctx.get("remote.subUsage")`。
+          // **Только `get()`**: обращение `scope.remote.agyQuota` к не-inject-нутому
+          // namespace cordis бросит «cannot get property "remote.<ns>" without
+          // inject», а это ровно случай этого индикатора (вкладной remote монтируется через $mount и не входит в inject).
+          // Эталонная реализация dsh-subusage делает так же: `ctx.get("remote.subUsage")`.
           const service = scope.get('remote.agyQuota')
           const method = force ? 'refresh' : 'read'
           if (service && typeof service[method] === 'function') {
@@ -1097,11 +1095,11 @@ window.__ModuleLoader__.load({
                 ...(model ? { model } : {}),
               }),
               force ? 60_000 : 5_000,
-              t(force ? '额度拉取超时' : '额度快照读取超时'),
+              t(force ? 'Тайм-аут запроса квоты' : 'Тайм-аут чтения снимка квоты'),
             )
           }
           if (Date.now() >= deadline) {
-            throw new Error(t('额度服务未就绪（Host 端 remote.agyQuota 未挂载）'))
+            throw new Error(t('Служба квоты не готова (на хосте не смонтирован remote.agyQuota)'))
           }
           await new Promise((resolve) => setTimeout(resolve, 500))
         }
@@ -1111,7 +1109,7 @@ window.__ModuleLoader__.load({
         const requestedModel = model ?? modelsBySource.get(source)
         const epoch = epochs.get(source) ?? 0
         const value = unwrap(await read(force, source, requestedModel))
-        if (epoch !== (epochs.get(source) ?? 0)) throw new Error(t('账户已变化，请重新拉取额度'))
+        if (epoch !== (epochs.get(source) ?? 0)) throw new Error(t('Аккаунт изменился; запросите квоту заново'))
         for (const listener of listeners) {
           if (source === undefined) listener(value)
           else listener(value, source)
@@ -1143,47 +1141,47 @@ window.__ModuleLoader__.load({
 
     function makeControlReader(scope) {
       return async (method, request) => {
-        if (!['account', 'models'].includes(method)) throw new Error(t('不支持的设置操作'))
+        if (!['account', 'models'].includes(method)) throw new Error(t('Неподдерживаемая операция с настройками'))
         const deadline = Date.now() + 20_000
         for (;;) {
           const service = scope.get('remote.agyQuota')
           if (typeof service?.[method] === 'function') {
             const pending = service[method](request)
-            // 目录发现可能包含冷启动；各阶段超时由 Host 管理，客户端不另设更短的总期限。
-            return method === 'models' ? await pending : await withTimeout(pending, 60_000, t('设置操作超时，请重试'))
+            // Обнаружение каталога может включать холодный старт; тайм-ауты этапов ведёт хост, клиент не вводит более короткий общий предел.
+            return method === 'models' ? await pending : await withTimeout(pending, 60_000, t('Тайм-аут операции с настройками, повторите'))
           }
-          if (Date.now() >= deadline) throw new Error(t('设置控制服务未就绪，请确认 Host 与 Client 版本一致'))
+          if (Date.now() >= deadline) throw new Error(t('Служба управления настройками не готова; убедитесь, что версии хоста и клиента совпадают'))
           await new Promise((resolve) => setTimeout(resolve, 500))
         }
       }
     }
 
-    /** 代理账户控制读取器：remote.agyProxyAccount 由 Host 的代理行注册。 */
+    /** Читатель управления прокси-аккаунтом: remote.agyProxyAccount регистрирует строка прокси хоста. */
     function makeProxyControlReader(scope) {
       return async (method, request) => {
-        if (method !== 'account') throw new Error(t('不支持的代理账户操作'))
+        if (method !== 'account') throw new Error(t('Неподдерживаемая операция с прокси-аккаунтом'))
         const deadline = Date.now() + 20_000
         for (;;) {
           const service = scope.get('remote.agyProxyAccount')
           if (typeof service?.account === 'function') {
-            return await withTimeout(service.account(request), 60_000, t('代理账户操作超时，请重试'))
+            return await withTimeout(service.account(request), 60_000, t('Тайм-аут операции с прокси-аккаунтом, повторите'))
           }
-          if (Date.now() >= deadline) throw new Error(t('代理账户服务未就绪：请确认已启用本插件的代理路由组件（antigravity-proxy-router）'))
+          if (Date.now() >= deadline) throw new Error(t('Служба прокси-аккаунта не готова: убедитесь, что включён компонент маршрутизатора прокси (antigravity-proxy-router)'))
           await new Promise((resolve) => setTimeout(resolve, 500))
         }
       }
     }
 
     /**
-     * 客户端侧的额度 remote 声明。
+     * Объявление remote квоты на стороне клиента.
      *
-     * **贡献型 remote 必须在客户端显式挂载一次**（`ctx.remote.$mount(...)`），
-     * `remote.agyQuota` 才会成为客户端可查的服务——同宿主上正常工作的
-     * `dsh-subusage` 就是这么写的（`ctx.remote.$mount(subUsageRemote)` 之后再
-     * `ctx.get("remote.subUsage")`）。只做 Host 侧注册而不挂载，客户端永远查不到服务。
+     * **Вкладной remote нужно один раз явно смонтировать на клиенте** (`ctx.remote.$mount(...)`),
+     * иначе `remote.agyQuota` не станет доступным клиенту сервисом — работающий на том же хосте
+     * `dsh-subusage` сделан именно так (после `ctx.remote.$mount(subUsageRemote)`
+     * вызывается `ctx.get("remote.subUsage")`). Без клиентского монтирования сервис никогда не найдётся.
      *
-     * 声明必须与 Host 侧 `AGY_QUOTA_INVOCATIONS` 逐字段一致：id / service / namespace /
-     * method / 参数与结果的 codec（客户端要按同一 codec 编解码）。
+     * Объявление должно совпадать с `AGY_QUOTA_INVOCATIONS` хоста по полям: id / service / namespace /
+     * method / codec параметров и результата (клиент кодирует и декодирует тем же codec).
      */
     const AGY_QUOTA_PACKAGE = 'dsh-bundle-antigravity-host'
     const AGY_QUOTA_SERVICE = 'agyQuota'
@@ -1279,8 +1277,8 @@ window.__ModuleLoader__.load({
 
     return {
       name: 'dsh-bundle-antigravity-host',
-      // remote.settings / remote.llm 必须逐个声明：remote 各命名空间是独立服务，
-      // 漏声明会在读取属性时抛「without inject」并击穿 settings.section 卡片。
+      // remote.settings / remote.llm объявляются по одному: каждый namespace remote — отдельный сервис,
+      // пропуск объявления бросает «without inject» при чтении свойства и ломает карточку settings.section.
       inject: ['slots', 'remote', 'remote.settings', 'remote.llm'],
       apply(ctx) {
         ctx.effect(() => {
@@ -1316,8 +1314,8 @@ window.__ModuleLoader__.load({
         const readQuota = makeQuotaReader(ctx)
         const control = makeControlReader(ctx)
         const proxyControl = makeProxyControlReader(ctx)
-        // 挂载本包贡献的 remote（幂等，随 fiber 一起 dispose）。挂载失败不影响其它卡片：
-        // 药丸会自行超时并显示「额度服务未就绪」的原因。
+        // Монтируем remote этого пакета (идемпотентно, освобождается вместе с fiber). Сбой монтирования не влияет на другие карточки:
+        // индикатор сам истечёт по тайм-ауту и покажет причину «служба квоты не готова».
         try {
           const mounted = ctx.remote.$mount({
             package: AGY_QUOTA_PACKAGE,
@@ -1325,7 +1323,7 @@ window.__ModuleLoader__.load({
           })
           ctx.effect(() => mounted, 'antigravity-acp: mount quota remote')
         } catch (error) {
-          console.error('[dsh-bundle-antigravity-host] 额度 remote 客户端挂载失败:', error)
+          console.error('[dsh-bundle-antigravity-host] Не удалось смонтировать клиент remote квоты:', error)
         }
         ctx.effect(
           () =>
@@ -1343,16 +1341,16 @@ window.__ModuleLoader__.load({
             ),
           'antigravity-acp: settings section',
         )
-        // 额度药丸：紧邻模型选择器左侧（宿主把 conversation.input.right 渲染在
-        // conversation.input.model 之前）。modelDirectories 是会话模型目录服务。
+        // Индикатор квоты: сразу слева от выбора модели (хост рендерит conversation.input.right
+        // перед conversation.input.model). modelDirectories — сервис каталога моделей сессии.
         //
-        // 注意：这里**不能**把 `remote.agyQuota` 写进 inject。贡献型 remote 的客户端
-        // 服务要等 `ctx.remote.$mount(...)`（见 apply 里那段）完成后才存在，写进 inject
-        // 会让整个注册回调一直等待 —— 表现为**药丸彻底消失**（2026-10-17 实测踩过）。
-        // 正确做法是照常注册 slot，由读取器短轮询等服务出现。
+        // Внимание: здесь **нельзя** писать `remote.agyQuota` в inject. Клиентский сервис вкладного remote
+        // появляется только после `ctx.remote.$mount(...)` (см. раздел в apply), и запись в inject
+        // заставит весь колбэк регистрации ждать — на практике **индикатор полностью исчезает** (проверено 2026-10-17).
+        // Правильно — зарегистрировать slot как обычно, а появления сервиса дождётся читатель коротким опросом.
         ctx.inject(['slots', 'modelDirectories'], (scope) => {
-          // 读取器按 scope 建一次：药丸的取数 effect 依赖 readQuota 的身份，若每次
-          // inject 都新建函数，身份变化会让 effect 反复重跑、重复触发 Host 侧 CLI 取数。
+          // Читатель создаётся один раз на scope: effect получения данных зависит от идентичности readQuota, и если
+          // при каждом inject создавать новую функцию, смена идентичности перезапустит effect и повторно вызовет CLI хоста.
           scope.effect(
             () =>
               scope.slots.inject('conversation.input.right', () =>

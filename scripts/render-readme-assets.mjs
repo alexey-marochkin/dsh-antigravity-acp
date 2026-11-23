@@ -31,7 +31,7 @@ function shot(name, html, width, height, out) {
 const popup = (theme, model = 'claude-sonnet-5-5') => `<div style="position:relative;display:inline-block">${pill(model, true)}</div>`
 const modelRows = (theme) => models.map((m) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:12px 4px;border-bottom:1px solid #8883"><span style="font-size:15px">${escape(m.name)}</span>${pill(m.id)}</div>`).join('')
 
-// ---- 市场截图 / 功能预览共用的面板 ----
+// ---- Общая панель для скриншотов маркетплейса и функционального превью ----
 function popoverPage(themeName) {
   const t = themes[themeName]
   return `<style>${baseCss(t)}body{background:${t.bg};width:420px;height:620px;display:flex;align-items:flex-end;justify-content:flex-end;padding:20px}</style><body>${popup(t)}</body>`
@@ -45,14 +45,14 @@ function settingsPage(themeName) {
   return `<style>${baseCss(t)}body{background:${t.bg};width:680px;padding:15px}</style><body><div class="card">${settings}</div></body>`
 }
 
-// 1) 市场截图（可由 screenshots.json 引用）
+// 1) Скриншоты маркетплейса (на них может ссылаться screenshots.json)
 shot('settings-dark', settingsPage('dark'), 680, 1560, join(root, 'assets/screenshots/settings-dark.png'))
 shot('settings-light', settingsPage('light'), 680, 1560, join(root, 'assets/screenshots/settings-light.png'))
 shot('popover-light', popoverPage('light'), 420, 620, join(root, 'assets/screenshots/quota-popover-light.png'))
 shot('popover-dark', popoverPage('dark'), 420, 620, join(root, 'assets/screenshots/quota-popover-dark.png'))
 shot('pills-dark', pillsPage('dark'), 420, 220, join(root, 'assets/screenshots/model-pills-dark.png'))
 
-// 2) 功能预览：额度弹层 + 药丸 + 设置页片段（亮 / 暗各一张）
+// 2) Функциональное превью: всплывающая панель квоты + индикаторы-«таблетки» + фрагмент страницы настроек (по одному на светлую и тёмную тему)
 for (const themeName of ['light', 'dark']) {
   const t = themes[themeName]
   const html = `<style>${baseCss(t)}body{background:${t.bg};width:1200px;height:1000px;padding:28px;display:grid;grid-template-columns:400px 1fr;gap:28px;overflow:hidden}

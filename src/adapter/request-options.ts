@@ -1,27 +1,29 @@
 import type { GenerateOptions, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 
 /**
- * 本插件是**转发型适配器**：请求选项由 DSH 构造后原样转给 ACP 会话或代理线，
- * 用途（`purpose`）的取值由需求方决定，不归本包声明。
+ * Этот плагин — **передающий адаптер**: параметры запроса формирует DSH и передаёт их как есть
+ * в сессию ACP или в линию прокси, а значения `purpose` определяет заказчик, а не этот пакет.
  *
- * `dsh-llm` 0.2.2 起把 `GenerateOptions.purpose` 收敛为各生产者包声明进
- * `LlmRequestPurposeMap` 的字面量联合——本包不扩展该 map，默认泛型下
- * `purpose` 就是 `never`。同版本的类型注释明确允许转发型适配器放宽为
- * `string`，这里固定这一放宽，使宿主实际传入的 `compaction` /
- * `session-title` 等用途保持可表达、可比较。
+ * Начиная с `dsh-llm` 0.2.2 тип `GenerateOptions.purpose` сведён к литеральному объединению,
+ * которое пакеты-производители объявляют в `LlmRequestPurposeMap`. Наш пакет эту карту не
+ * расширяет, поэтому при типе по умолчанию `purpose` равен `never`. Комментарий типа той же
+ * версии явно разрешает передающему адаптеру расширить его до `string`; здесь это расширение
+ * зафиксировано, чтобы реально передаваемые хостом назначения `compaction` /
+ * `session-title` оставались выразимыми и сравнимыми.
  */
 export type AdapterRequestOptions = GenerateOptions<string>
 
-/** 回合归属判定只需要请求的会话身份与用途。 */
+/** Для определения принадлежности хода нужны только идентичность сессии и назначение запроса. */
 export type AdapterRequestOwner = Pick<AdapterRequestOptions, 'sessionId' | 'purpose'>
 
 /**
- * 准备结果的流入口按同一放宽口径声明。
+ * Точка входа потока подготовленного результата объявлена с тем же расширением типа.
  *
- * `PreparedAdapterCall.stream` 用的是 `GenerateOptions` 的默认泛型；本包只依赖
- * 五个契约包，`LlmRequestPurposeMap` 为空，该默认泛型下 `purpose` 会是 `never`，
- * 与实机上由生产者包声明合并给出的用途联合不符。方法参数双变允许这里放宽，
- * 使准备结果与 {@link AdapterRequestOptions} 口径一致。
+ * `PreparedAdapterCall.stream` использует тип `GenerateOptions` по умолчанию; пакет зависит
+ * только от пяти контрактных пакетов, `LlmRequestPurposeMap` пуст, и при таком типе `purpose`
+ * был бы `never`, что не совпадает с объединением назначений, которое на практике даёт слияние
+ * объявлений пакетов-производителей. Двухвариантность параметров метода позволяет расширить
+ * тип здесь, чтобы подготовленный результат соответствовал {@link AdapterRequestOptions}.
  */
 export type AdapterPreparedCall = Omit<PreparedAdapterCall, 'stream'> & {
   stream(options: AdapterRequestOptions): AsyncIterable<StreamChunk>

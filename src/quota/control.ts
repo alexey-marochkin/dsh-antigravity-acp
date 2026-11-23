@@ -1,4 +1,4 @@
-/** 设置页控制面：不自动登录，不向客户端返回凭据或授权 URL。 */
+/** Панель управления страницы настроек: не входит автоматически и не возвращает клиенту учётные данные или URL авторизации. */
 import { redactSensitiveText } from '../runtime/redact.js'
 import type { AcpLifecycleSnapshot } from '../runtime/lifecycle.js'
 import type { ModelCapacity } from '../adapter/model-settings.js'
@@ -22,7 +22,7 @@ export interface ControlOptions {
   runtime?(): AcpLifecycleSnapshot
   modelSource?(): unknown
   generationMode?(): AccountSnapshot['generationMode']
-  /** 代理模式下从 Host 控制层拒绝 ACP 登录与预热，避免旧客户端触发官方进程。 */
+  /** В режиме прокси слой управления Host отклоняет вход в ACP и прогрев, чтобы старые клиенты не запускали официальный процесс. */
   acpEnabled?(): boolean
   models(force: boolean): Promise<readonly ModelRow[]>
 }
@@ -31,34 +31,34 @@ export class SettingsControl {
   private controller?: AbortController
   private pending?: Promise<void>
   private closed = false
-  private snapshot: AccountSnapshot = { state: 'idle', message: '尚未验证 ACP 连接', updatedAt: new Date().toISOString() }
+  private snapshot: AccountSnapshot = { state: 'idle', message: 'Соединение ACP ещё не проверено', updatedAt: new Date().toISOString() }
   private rows: ModelSnapshot['models'] = []
   private modelSource: unknown
   constructor(private readonly options: ControlOptions) {}
 
   account(action: 'status' | 'login' | 'warmup' | 'cancel' = 'status'): AccountSnapshot {
-    if (this.closed) throw new Error('设置服务已卸载')
+    if (this.closed) throw new Error('Служба настроек выгружена')
     if (action === 'cancel' && this.controller) {
-      this.set('cancelling', '正在取消官方连接…')
+      this.set('cancelling', 'Отменяем официальное подключение…')
       this.controller.abort()
     }
     if ((action === 'login' || action === 'warmup') && this.options.acpEnabled?.() === false) {
-      throw new Error('代理模式已开启，ACP 连接与预热功能已停用')
+      throw new Error('Режим прокси включён: подключение ACP и прогрев отключены')
     }
     if ((action === 'login' || action === 'warmup') && !this.pending) {
       const warmup = action === 'warmup'
       const controller = new AbortController()
       this.controller = controller
-      this.set('connecting', warmup ? '正在预热 ACP 连接…' : '正在连接官方 ACP；如需授权，请在官方打开的浏览器中完成')
+      this.set('connecting', warmup ? 'Прогрев подключения ACP…' : 'Подключаемся к официальному ACP; если нужна авторизация, завершите её в браузере, открытом официальным процессом')
       const pending = Promise.resolve().then(() => {
         controller.signal.throwIfAborted()
-        if (warmup && !this.options.warmup) throw new Error('当前 Host 不支持预热，请更新插件')
+        if (warmup && !this.options.warmup) throw new Error('Текущий Host не поддерживает прогрев; обновите плагин')
         return (warmup ? this.options.warmup! : this.options.connect)(controller.signal)
       })
         .then(() => {
-          if (!this.closed) this.set(controller.signal.aborted ? 'cancelled' : 'connected', controller.signal.aborted ? '连接已取消' : warmup ? 'ACP 连接已预热并保留；模型与账户可用性将在建会话时验证' : 'ACP 会话已验证，模型目录已读取，可开始聊天')
+          if (!this.closed) this.set(controller.signal.aborted ? 'cancelled' : 'connected', controller.signal.aborted ? 'Соединение отменено' : warmup ? 'Подключение ACP прогрето и сохранено; доступность моделей и аккаунта проверится при создании сессии' : 'Сессия ACP проверена, каталог моделей прочитан, можно начинать диалог')
         }, (error: unknown) => {
-          if (!this.closed) this.set(controller.signal.aborted ? 'cancelled' : 'error', controller.signal.aborted ? '连接已取消' : redactSensitiveText(error instanceof Error ? error.message : String(error)))
+          if (!this.closed) this.set(controller.signal.aborted ? 'cancelled' : 'error', controller.signal.aborted ? 'Соединение отменено' : redactSensitiveText(error instanceof Error ? error.message : String(error)))
         }).finally(() => {
           if (this.pending === pending) { this.pending = undefined; this.controller = undefined }
         })
@@ -69,7 +69,7 @@ export class SettingsControl {
   }
 
   async models(force = false): Promise<ModelSnapshot> {
-    if (this.closed) throw new Error('设置服务已卸载')
+    if (this.closed) throw new Error('Служба настроек выгружена')
     const source = this.options.modelSource?.()
     if (source !== this.modelSource) {
       this.rows = []

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { AcpLifecycle } from '../src/runtime/lifecycle.js'
 
-describe('ACP 生命周期计时', () => {
-  it('区分启动、会话与模型首块耗时，等待工具期间仍计时', () => {
+describe('Тайминги жизненного цикла ACP', () => {
+  it('Различаются время запуска, сессии и первого блока модели; ожидание инструмента тоже учитывается', () => {
     let now = 0
     const lifecycle = new AcpLifecycle(() => now)
     lifecycle.starting()
@@ -28,7 +28,7 @@ describe('ACP 生命周期计时', () => {
       round: { elapsedMs: 1100, continuations: 1, lastContinuationMs: 300, finish: 'stop' } })
   })
 
-  it('退出后停止进程计时，失败脱敏，返回快照不会改写内部记录', () => {
+  it('После выхода тайминг процесса останавливается, сбои обезличиваются, возвращённый снимок не меняет внутренние записи', () => {
     let now = 0
     const lifecycle = new AcpLifecycle(() => now)
     lifecycle.starting(); lifecycle.spawned()

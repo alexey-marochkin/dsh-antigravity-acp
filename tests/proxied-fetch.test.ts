@@ -5,7 +5,7 @@ import { createLiveProxiedFetch, createProxiedFetch, PROXY_CLOSE_TIMEOUT_MS } fr
 import type { UndiciLike } from '../src/runtime/proxied-fetch.js'
 
 describe('explicit proxy safety', () => {
-  it('保存后的代理切换和清空用于后续请求，不中断旧响应且卸载全部释放', async () => {
+  it('Смена и очистка прокси после сохранения применяются к последующим запросам, не прерывают старый ответ, а при выгрузке освобождается всё', async () => {
     let proxy: { url: string; bypass: string } | undefined = { url: 'http://localhost:7890', bypass: '' }
     const agents: Array<{ uri: string; destroy: ReturnType<typeof vi.fn> }> = []
     const fallback = vi.fn(async () => new Response('host route'))
@@ -31,7 +31,7 @@ describe('explicit proxy safety', () => {
     expect(fallback).toHaveBeenCalledTimes(1)
     await Promise.all([request.close(), request.close()])
     expect(agents.every(agent => agent.destroy.mock.calls.length === 1)).toBe(true)
-    await expect(request('https://example.invalid/')).rejects.toThrow('已关闭')
+    await expect(request('https://example.invalid/')).rejects.toThrow('Передача через прокси закрыта')
   })
 
   it('never falls back when the configured proxy rejects a request', async () => {
@@ -45,9 +45,9 @@ describe('explicit proxy safety', () => {
   })
 
   it('rejects instead of throwing synchronously when the saved proxy becomes invalid', async () => {
-    // readProxy 按最新设置解析；用户把地址改坏后，下一次取数必须拿到 rejected
-    // promise（fetch 契约），否则调用方的 .catch()/.then(onError) 收不到它。
-    const invalid = (): never => { throw new Error('代理地址无法解析') }
+    // readProxy разрешается по последним настройкам; если пользователь испортил адрес, следующее получение должно вернуть rejected
+    // promise (контракт fetch), иначе .catch()/.then(onError) вызывающей стороны его не получит.
+    const invalid = (): never => { throw new Error('Не удаётся разобрать адрес прокси') }
     const request = createLiveProxiedFetch(invalid, { fallback: async () => new Response('host route') })
     let thrown: unknown
     let pending: Promise<Response> | undefined
@@ -57,7 +57,7 @@ describe('explicit proxy safety', () => {
       thrown = error
     }
     expect(thrown).toBeUndefined()
-    await expect(pending).rejects.toThrow('代理地址无法解析')
+    await expect(pending).rejects.toThrow('Не удаётся разобрать адрес прокси')
     await request.close()
   })
 
@@ -69,7 +69,7 @@ describe('explicit proxy safety', () => {
     await request('https://example.invalid/')
     await Promise.all([request.close(), request.close()])
     expect(closeCount).toBe(1)
-    await expect(request('https://example.invalid/')).rejects.toThrow(/已关闭/)
+    await expect(request('https://example.invalid/')).rejects.toThrow(/Передача через прокси закрыта/)
   })
 
   it('prefers immediate destruction over draining an unread response body', async () => {
@@ -95,7 +95,7 @@ describe('explicit proxy safety', () => {
         loadUndici: async () => ({ ProxyAgent: class { destroy(): Promise<void> { return new Promise(() => undefined) } }, fetch: async () => new Response('ok') }),
       })
       await request('https://example.invalid/')
-      const closed = expect(request.close()).rejects.toThrow(/回收超时/)
+      const closed = expect(request.close()).rejects.toThrow(/Таймаут освобождения прокси-соединения/)
       await vi.advanceTimersByTimeAsync(PROXY_CLOSE_TIMEOUT_MS)
       await closed
     } finally { vi.useRealTimers() }

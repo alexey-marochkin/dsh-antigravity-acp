@@ -1,14 +1,17 @@
 /**
- * 代理模式行入口（bundle 第二组件 `antigravity-proxy-router`）。
+ * Точка входа строки режима прокси (второй компонент bundle `antigravity-proxy-router`).
  *
- * 职责边界：
- * - 只注册 `antigravity-proxy` 路由与代理账户的 Typert remote；
- * - 不 spawn 官方进程、不碰 ACP 链路；官方 ACP 的注销由宿主行按同一模式标志执行；
- * - 凭据服务 `antigravityProxyAuth` 与模式总线 `antigravityProxyMode` 由宿主行
- *   provide（账户存储、OAuth 流与代理感知 fetch 都在宿主行）。本行用
- *   `ctx.inject` 弱等待：宿主行缺席时本行安静地不注册任何路由，而不是挂死。
+ * Границы ответственности:
+ * - регистрирует только маршрут `antigravity-proxy` и Typert remote аккаунта прокси;
+ * - не запускает официальный процесс и не трогает цепочку ACP; снятие с регистрации
+ *   официального ACP выполняет строка хоста по тому же признаку режима;
+ * - сервис учётных данных `antigravityProxyAuth` и шину режима `antigravityProxyMode`
+ *   предоставляет (provide) строка хоста (хранилище аккаунта, OAuth-поток и
+ *   прокси-осведомлённый fetch — всё в строке хоста). Эта строка через
+ *   `ctx.inject` ждёт их неблокирующе (слабо): без строки хоста она молча не
+ *   регистрирует маршруты, а не зависает.
  *
- * 模式默认关闭：`proxyMode` 为 false 时不注册路由；设置页仍可提前登录代理账户。
+ * Режим по умолчанию выключен: при `proxyMode` = false маршрут не регистрируется; страница настроек всё равно может заранее выполнить вход в аккаунт прокси.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { LlmError } from '@deepseek-ai/dsh-llm'
@@ -31,15 +34,17 @@ export interface ProxyRouterConfig {
 }
 
 export function apply(ctx: Context, _config: ProxyRouterConfig = {}): void {
-  // 附件服务是可选依赖：在场时代理模式接受图片输入，缺席时文本能力不受影响。
-  // 读取面经 getter 惰性传给 adapter，服务后到或卸载都不需要重建路由。
+  // Сервис вложений — необязательная зависимость: при его наличии режим прокси
+  // принимает изображения, без него текстовая возможность не страдает.
+  // Читающая сторона передаётся в adapter лениво через getter, поэтому позднее
+  // появление или выгрузка сервиса не требуют пересоздания маршрута.
   let attachments: ProxyAttachmentReader | undefined
   ctx.inject(['attachments'], (scope) => {
     const store = scope.get('attachments') as ProxyAttachmentReader | undefined
     attachments = store
     scope.effect(() => () => { if (attachments === store) attachments = undefined })
   })
-  // 弱等待宿主行的两个 provide：宿主行未装载时本行不注册路由（默认关闭语义）。
+  // Неблокирующе ждём два provide строки хоста: пока строка хоста не загружена, эта строка не регистрирует маршруты (семантика «выключено по умолчанию»).
   ctx.inject(['antigravityProxyAuth', 'antigravityProxyMode'], (scope) => {
     const auth = scope.get('antigravityProxyAuth') as ProxyAccountService | undefined
     const bus = scope.get('antigravityProxyMode') as (ProxyModeBus & { proxySettings(): { url?: string; bypass?: string } }) | undefined
@@ -54,7 +59,7 @@ function mountProxyRouter(
   bus: ProxyModeBus & { proxySettings(): { url?: string; bypass?: string } },
   readAttachments: () => ProxyAttachmentReader | undefined,
 ): void {
-  // 代理链路的出网代理与官方进程同一套设置；非法地址不阻断装载（设置页仍可修正）。
+  // Выход в сеть цепочки прокси настраивается теми же настройками, что и у официального процесса; некорректный адрес не блокирует загрузку (страница настроек может его исправить).
   const transport: ProxyTransport = createProxyTransport({
     resolveProxy: () => {
       try {
@@ -62,7 +67,7 @@ function mountProxyRouter(
         return resolveHttpsProxy({ url: settings.url, bypass: settings.bypass })
       } catch (error) {
         if (error instanceof ProxyConfigError) {
-          throw llmError(`代理配置无效，代理模式无法出网：${error.message}`, 'AGY_INVALID_PROXY')
+          throw llmError(`Некорректная конфигурация прокси: режим прокси не может выйти в сеть: ${error.message}`, 'AGY_INVALID_PROXY')
         }
         throw error
       }
@@ -87,31 +92,31 @@ function mountProxyRouter(
     const want = mode && ctx.llm !== undefined
     if (want && registration === undefined) {
       registration = ctx.llm.registerAdapter([PROXY_PROVIDER_ID], adapter)
-      ctx.logger?.info?.('antigravity-proxy: 代理路由已注册（ACP 路由由宿主行注销）')
-      try { ctx.emit('llm/adapters-updated') } catch { /* 观察者不能否决目录更新 */ }
+      ctx.logger?.info?.('antigravity-proxy: маршрут прокси зарегистрирован (маршрут ACP снимает строка хоста)')
+      try { ctx.emit('llm/adapters-updated') } catch { /* наблюдатель не может отменить обновление каталога */ }
     } else if (!want && registration !== undefined) {
       registration()
       registration = undefined
       adapter.invalidateModelCatalog()
-      ctx.logger?.info?.('antigravity-proxy: 代理路由已注销')
-      try { ctx.emit('llm/adapters-updated') } catch { /* 同上 */ }
+      ctx.logger?.info?.('antigravity-proxy: маршрут прокси снят с регистрации')
+      try { ctx.emit('llm/adapters-updated') } catch { /* то же самое */ }
     }
   }
 
-  // 初始状态 + 后续切换都走同一条幂等路径。
+  // Начальное состояние и последующие переключения идут одним и тем же идемпотентным путём.
   syncRegistration(bus.current())
   const unsubscribe = bus.subscribe((mode) => {
     try { syncRegistration(mode) } catch (error) {
       bus.setRouterReady(false)
-      ctx.logger?.warn?.(`antigravity-proxy: 路由注册失败，ACP 保持停用：${error instanceof Error ? error.message : String(error)}`)
+      ctx.logger?.warn?.(`antigravity-proxy: не удалось зарегистрировать маршрут, ACP остаётся отключённым: ${error instanceof Error ? error.message : String(error)}`)
     }
   })
   const unsubscribeAccount = auth.subscribe(() => {
     adapter.invalidateModelCatalog()
-    try { ctx.emit('llm/adapters-updated') } catch { /* 观察者不能否决目录更新 */ }
+    try { ctx.emit('llm/adapters-updated') } catch { /* наблюдатель не может отменить обновление каталога */ }
   })
   try {
-    // 先取得代理路由，再允许宿主撤下 ACP，注册失败不能留下空路由。
+    // Сначала получаем маршрут прокси и только потом позволяем хосту снять ACP: сбой регистрации не должен оставлять пустой маршрут.
     syncRegistration(bus.requested())
     bus.setRouterReady(true)
   } catch (error) {
@@ -129,5 +134,5 @@ function mountProxyRouter(
       if (registration !== undefined) { registration(); registration = undefined }
       bus.setRouterReady(false)
     }
-  }, 'antigravity-proxy 路由生命周期清理')
+  }, 'очистка жизненного цикла маршрута antigravity-proxy')
 }

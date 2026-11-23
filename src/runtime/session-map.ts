@@ -1,34 +1,34 @@
 /**
- * DSH 会话 → ACP 会话 的映射缓存（只存 id 与已发送历史的指纹，不存对话内容）。
+ * Кэш соответствия сессий DSH → ACP (хранит только id и отпечатки отправленной истории, без содержимого диалога).
  *
- * 用途：`resumeSessions` 打开时，插件/宿主重启后还能找回上一次的 ACP 会话并
- * 用 `session/load` 恢复，而不是从零重建。历史权威仍是 DSH：这里只记录
- * 「哪些消息已经发给了那个 ACP 会话」，用于校验当前历史是否仍是它的纯追加。
+ * Назначение: при включённом `resumeSessions` после перезапуска плагина или хоста можно найти прошлую ACP-сессию и
+ * восстановить её через `session/load`, а не строить заново. Источник истины по истории — по-прежнему DSH: здесь записывается только
+ * «какие сообщения уже отправлены в ту ACP-сессию», чтобы проверить, остаётся ли текущая история чистым продолжением.
  *
- * 缓存语义（刻意保守）：
- * - 只存 ID、条数与 sha256 指纹，绝不写入消息正文、系统提示或凭据；
- * - 读取失败、JSON 损坏、格式版本不符一律当作没有映射，静默回退重建；
- * - 条目按最近使用时间保留有限条，避免无限增长。
+ * Семантика кэша (намеренно консервативная):
+ * - хранятся только ID, счётчик и отпечаток sha256; текст сообщений, системный запрос и учётные данные не пишутся никогда;
+ * - сбой чтения, повреждённый JSON и несовпадение версии формата трактуются как отсутствие соответствий, выполняется молчаливая пересборка;
+ * - число записей ограничено, сохраняются самые свежие по времени использования.
  */
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 
-/** 单条会话映射；字段语义变化时提升 SESSION_MAP_FORMAT。 */
+/** Одно соответствие сессии; при изменении семантики полей повышается SESSION_MAP_FORMAT. */
 export interface SessionMapEntry {
-  /** ACP 会话 id（官方 agent 分配）。 */
+  /** id сессии ACP (назначает официальный агент). */
   sessionId: string
-  /** 建立会话时的 cwd（`session/load` 需要）。 */
+  /** cwd на момент создания сессии (нужен для `session/load`). */
   cwd: string
-  /** 已发送给该 ACP 会话的 DSH 消息条数。 */
+  /** Число сообщений DSH, отправленных в эту сессию ACP. */
   sentCount: number
-  /** 前 sentCount 条消息的滚动指纹（sha256 hex）。 */
+  /** Скользящий отпечаток первых sentCount сообщений (sha256 hex). */
   sentHash: string
-  /** 上一步实际交付的 assistant blocks 指纹；恢复时必须与 DSH 新增历史一致。 */
+  /** Отпечаток фактически переданных на прошлом шаге assistant blocks; при восстановлении должен совпадать с новыми сообщениями DSH. */
   outputHash: string
-  /** 路由指纹：模型、思考强度、系统提示与工具目录。 */
+  /** Отпечаток маршрута: модель, интенсивность рассуждений, системный запрос и каталог инструментов. */
   route: string
-  /** 最近一次成功发送的时间（毫秒）。 */
+  /** Время последней успешной отправки (мс). */
   updatedAt: number
 }
 
@@ -37,14 +37,14 @@ interface SessionMapFile {
   entries: Record<string, SessionMapEntry>
 }
 
-/** 映射文件格式版本。 */
+/** Версия формата файла соответствий. */
 const SESSION_MAP_FORMAT = 2
-/** 默认保留的会话映射条数。 */
+/** Число сохраняемых соответствий сессий по умолчанию. */
 const MAX_ENTRIES = 64
-/** 默认文件名。 */
+/** Имя файла по умолчанию. */
 const FILE_NAME = 'sessions.json'
 
-/** 读取会话映射；任何异常都返回空表（调用方回退重建）。 */
+/** Читает соответствия сессий; любое исключение даёт пустую таблицу (вызывающий пересобирает). */
 export async function readSessionMap(cacheDir: string): Promise<Record<string, SessionMapEntry>> {
   const file = join(cacheDir, FILE_NAME)
   let raw: string
@@ -82,8 +82,8 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
 }
 
 /**
- * 写入会话映射。写入失败（只读缓存目录、磁盘满、文件被占用）静默忽略：
- * 恢复能力是优化，不是功能。
+ * Записывает соответствия сессий. Сбой записи (каталог только для чтения, диск заполнен, файл занят) молча игнорируется:
+ * возможность восстановления — оптимизация, а не функциональность.
  */
 export async function writeSessionMap(cacheDir: string, entries: Record<string, SessionMapEntry>): Promise<boolean> {
   const kept = Object.entries(entries)
@@ -113,8 +113,8 @@ export async function writeSessionMap(cacheDir: string, entries: Record<string, 
 }
 
 /**
- * 跨 Host 的排他写租约；另一实例持有缓存时，本实例仅保留内存复用，不读写恢复映射。
- * 不按 mtime 猜测锁过期：崩溃残留锁需在确认所有 Host 已退出后人工清理。
+ * Эксклюзивная аренда записи между Host; если кэш держит другой экземпляр, этот экземпляр работает только с памятью и не читает и не пишет карту восстановления.
+ * Истечение блокировки не определяется по mtime: оставшуюся после сбоя блокировку снимают вручную, убедившись, что все Host завершены.
  */
 export function createFileSessionMapStore(cacheDir: string, onError?: () => void): SessionMapStore {
   const file = join(cacheDir, 'sessions.lock')
@@ -139,7 +139,7 @@ export function createFileSessionMapStore(cacheDir: string, onError?: () => void
       const owned = handle
       handle = undefined
       await owned.close()
-      // 只删除本实例确实创建、且内容仍匹配的锁；绝不清理其他 Host 的锁。
+      // Удаляется только блокировка, созданная этим экземпляром и всё ещё совпадающая по содержимому; чужие блокировки не трогаются.
       if (await readFile(file, 'utf8').catch(() => '') === marker) await unlink(file).catch(() => undefined)
     },
   })
@@ -157,9 +157,9 @@ export interface SessionMapStorage {
 }
 
 /**
- * 同一插件的所有 worker 共用一个存储：键的所有权与增量更新集中管理，写入串行化。
- * 接管仍被另一 worker 持有的键时不 load 旧 ACP 会话（它仍可能在旧进程内存中）。
- * 每次只更新调用方本轮的键，旧 worker 无法覆盖或删除新 owner 的状态。
+ * Все worker одного плагина используют одно хранилище: владение ключами и инкрементальные обновления управляются централизованно, записи сериализуются.
+ * При перехвате ключа, который ещё держит другой worker, старая ACP-сессия не загружается (она может оставаться в памяти старого процесса).
+ * За каждый проход обновляются только ключи вызывающего, поэтому старый worker не может перезаписать или удалить состояние нового owner.
  */
 export class SessionMapStore {
   readonly #owners = new Map<string, symbol>()
@@ -206,17 +206,17 @@ export class SessionMapStore {
   }
 
   /**
-   * 只归还单个键的所有权，保留可恢复条目。
+   * Возвращает владение только одним ключом, сохраняя восстановимую запись.
    *
-   * 用于「认领了但这一轮没能走到 prompt 在途」的失败路径：条目本身没被否定
-   * （例如恢复只是启动失败），下一个 worker 仍可以尝试接管它。
+   * Используется на путях отказа «ключ захвачен, но prompt в этом проходе не ушёл»: сама запись не отвергнута
+   * (например, восстановление сорвалось только на запуске), и следующий worker может попытаться её перехватить.
    */
   unclaim(key: string, owner: symbol): void {
     if (this.#owners.get(key) !== owner) return
     this.#owners.delete(key)
   }
 
-  /** 卸载释放内存所有权但保留可恢复条目。 */
+  /** При выгрузке освобождает владение в памяти, но сохраняет восстановимые записи. */
   release(owner: symbol): void {
     for (const [key, current] of this.#owners) if (current === owner) this.#owners.delete(key)
   }

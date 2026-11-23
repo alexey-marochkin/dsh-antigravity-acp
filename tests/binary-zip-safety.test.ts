@@ -1,6 +1,6 @@
 /**
- * 下载安全测试：重定向拒绝、非 2xx 状态、zip 条目校验、可执行挑选、
- * 临时文件失败清理。全部使用注入的 fake fetch / 真实临时目录，无网络。
+ * Тесты безопасности загрузки: отказ от перенаправлений, статусы не 2xx, проверка записей zip, выбор исполняемого файла,
+ * очистка временных файлов при сбое. Везде внедрённый fake fetch / настоящий временный каталог, без сети.
  */
 import { describe, expect, it } from 'vitest'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
@@ -31,7 +31,7 @@ function fakeFetch(status: number, body: Uint8Array | string = new Uint8Array([1
 }
 
 describe('downloadBinary', () => {
-  it('3xx 重定向被拒绝且不跟随（AGY_DOWNLOAD_REDIRECT_REFUSED）', async () => {
+  it('Перенаправление 3xx отклоняется без перехода (AGY_DOWNLOAD_REDIRECT_REFUSED)', async () => {
     const fetchImpl = fakeFetch(302, '')
     await expect(
       downloadBinary('https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.0-windows-x86_64.zip', {
@@ -40,7 +40,7 @@ describe('downloadBinary', () => {
     ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.REDIRECT_REFUSED })
   })
 
-  it('非 2xx 非 3xx 状态报 AGY_DOWNLOAD_BAD_STATUS', async () => {
+  it('Статус не 2xx и не 3xx даёт AGY_DOWNLOAD_BAD_STATUS', async () => {
     await expect(
       downloadBinary('https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.0-windows-x86_64.zip', {
         fetchImpl: fakeFetch(404),
@@ -48,20 +48,20 @@ describe('downloadBinary', () => {
     ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.BAD_STATUS })
   })
 
-  it('200 时返回字节', async () => {
+  it('При 200 возвращаются байты', async () => {
     const bytes = await downloadBinary('https://dl.google.com/agy-extensions/releases/windows/a.zip', {
       fetchImpl: fakeFetch(200, new Uint8Array([9, 9, 9])),
     })
     expect(Array.from(bytes)).toEqual([9, 9, 9])
   })
 
-  it('非白名单 URL 在下载前即被拒绝', async () => {
+  it('URL вне белого списка отклоняется ещё до загрузки', async () => {
     await expect(downloadBinary('https://evil.example.com/a.zip', { fetchImpl: fakeFetch(200) })).rejects.toMatchObject({
       code: AGY_BINARY_ERROR.BLOCKED_URL,
     })
   })
 
-  it('downloadBinaryToFile 支持流式下载直接写入文件', async () => {
+  it('downloadBinaryToFile поддерживает потоковую загрузку сразу в файл', async () => {
     const tmp = join(tmpdir(), `test-dl-${Date.now()}.bin`)
     try {
       const data = new Uint8Array([1, 2, 3, 4, 5])
@@ -86,7 +86,7 @@ describe('downloadBinary', () => {
     }
   })
 
-  it('downloadBinaryToFile 在未提供 stream body 时回退写入 arrayBuffer', async () => {
+  it('downloadBinaryToFile без stream body пишет из arrayBuffer', async () => {
     const tmp = join(tmpdir(), `test-dl-fb-${Date.now()}.bin`)
     try {
       const data = new Uint8Array([6, 7, 8])
@@ -105,33 +105,33 @@ describe('validateZipEntryPath', () => {
   it.each([
     ['ok/file.exe', 'ok/file.exe'],
     ['agy-acp-server-1.4.0-windows-x86_64/agy-acp-server.exe', 'agy-acp-server-1.4.0-windows-x86_64/agy-acp-server.exe'],
-    // 目录条目：尾随斜杠是「这是目录」的标记，不是穿越/绝对路径，必须放行
-    // （官方 zip 常带 `bin/`、`bin/lib/` 这类条目，旧实现把它们整包判死）。
+    // Запись каталога: завершающий слеш — признак «это каталог», а не обход/абсолютный путь, и пропускать её нужно
+    // (официальный zip часто содержит записи вроде `bin/`, `bin/lib/`, и старая реализация браковала весь архив).
     ['bin/', 'bin/'],
     ['bin/lib/', 'bin/lib/'],
     ['agy-acp-server-1.4.0-windows-x86_64/bin/', 'agy-acp-server-1.4.0-windows-x86_64/bin/'],
-  ])('接受安全相对路径 %s', (input, expected) => {
+  ])('Принимается безопасный относительный путь %s', (input, expected) => {
     expect(validateZipEntryPath(input)).toBe(expected)
   })
 
   it.each([
-    ['绝对路径', '/etc/passwd'],
-    ['Windows 盘符（反斜杠）', 'C:\\Windows\\evil.exe'],
-    ['Windows 盘符（正斜杠）', 'C:/Windows/evil.exe'],
-    ['反斜杠分隔', 'dir\\evil.exe'],
-    ['.. 穿越段', '../evil.exe'],
-    ['嵌套 .. 穿越段', 'ok/../../evil.exe'],
-    ['当前目录段', './evil.exe'],
-    ['空路径', ''],
-    // 目录条目只在末尾允许一个空段；穿越、绝对、重复斜杠一律照旧拒绝。
-    ['目录条目穿越 ..', '../evil/'],
-    ['目录条目绝对路径', '/etc/'],
-    ['目录条目盘符', 'C:/evil/'],
-    ['目录条目反斜杠', 'dir\\evil\\'],
-    ['目录条目当前段', './bin/'],
-    ['目录条目重复斜杠', 'bin//'],
-    ['目录条目仅尾随斜杠后仍有内容', 'bin/../'],
-  ])('拒绝不安全条目：%s', (_label, input) => {
+    ['Абсолютный путь', '/etc/passwd'],
+    ['Буква диска Windows (обратная косая)', 'C:\\Windows\\evil.exe'],
+    ['Буква диска Windows (прямая косая)', 'C:/Windows/evil.exe'],
+    ['Разделитель-обратная косая', 'dir\\evil.exe'],
+    ['Сегмент обхода ..', '../evil.exe'],
+    ['Вложенный сегмент обхода ..', 'ok/../../evil.exe'],
+    ['Сегмент текущего каталога', './evil.exe'],
+    ['Пустой путь', ''],
+    // В записи каталога допускается только один пустой сегмент в конце; обход, абсолютный путь и повторные слеши по-прежнему отклоняются.
+    ['Запись каталога с обходом ..', '../evil/'],
+    ['Абсолютный путь в записи каталога', '/etc/'],
+    ['Буква диска в записи каталога', 'C:/evil/'],
+    ['Обратная косая в записи каталога', 'dir\\evil\\'],
+    ['Текущий сегмент в записи каталога', './bin/'],
+    ['Повторная косая в записи каталога', 'bin//'],
+    ['Запись каталога: содержимое после одного завершающего слеша', 'bin/../'],
+  ])('Отклонена небезопасная запись: %s', (_label, input) => {
     expect(() => validateZipEntryPath(input as string)).toThrowError(AgyBinaryError)
     try {
       validateZipEntryPath(input as string)
@@ -144,33 +144,33 @@ describe('validateZipEntryPath', () => {
 describe('pickExecutablePath', () => {
   const windowsEntries = ['agy-acp-server-1.4.0-windows-x86_64/', 'agy-acp-server-1.4.0-windows-x86_64/agy-acp-server.exe', 'docs/readme.txt']
 
-  it('windows：挑出唯一 .exe', () => {
+  it('windows: выбирается единственный .exe', () => {
     expect(pickExecutablePath(windowsEntries, 'windows')).toBe('agy-acp-server-1.4.0-windows-x86_64/agy-acp-server.exe')
   })
 
-  it('posix：挑出 agy-acp-server 无扩展名文件', () => {
+  it('posix: выбирается agy-acp-server без расширения', () => {
     const entries = ['agy-acp-server-1.4.0-linux-x86_64/agy-acp-server', 'notes.txt']
     expect(pickExecutablePath(entries, 'posix')).toBe('agy-acp-server-1.4.0-linux-x86_64/agy-acp-server')
   })
 
-  it('找不到可执行文件抛 AGY_ARCHIVE_LAYOUT', () => {
+  it('Если исполняемый файл не найден, выбрасывается AGY_ARCHIVE_LAYOUT', () => {
     expect(() => pickExecutablePath(['docs/readme.txt'], 'windows')).toThrowError(
       expect.objectContaining({ code: AGY_BINARY_ERROR.ARCHIVE_LAYOUT }),
     )
   })
 
-  it('多个候选时确定性取最浅深度', () => {
+  it('При нескольких кандидатах детерминированно берётся наименьшая глубина', () => {
     const entries = ['a/b/agy_acp_server.exe', 'agy_acp_server.exe', 'aaa-helper.exe']
     expect(pickExecutablePath(entries, 'windows')).toBe('agy_acp_server.exe')
   })
 
-  it('识别官方 POSIX .par 入口，不选择旁边的 helper', () => {
+  it('Распознаётся официальная точка входа POSIX .par, соседний helper не выбирается', () => {
     expect(pickExecutablePath(['localharness_external', 'agy_acp_server.par'], 'posix')).toBe('agy_acp_server.par')
   })
 })
 
 describe('extractZipSafely', () => {
-  it('拒绝含穿越条目的 zip 并不写出越界文件', async () => {
+  it('zip с записями обхода отклоняется, файлы за пределами каталога не пишутся', async () => {
     const dest = await mkdtemp(join(tmpdir(), 'agy-extract-'))
     try {
       const malicious = await zipToFile(
@@ -181,7 +181,7 @@ describe('extractZipSafely', () => {
         join(dest, 'malicious.zip'),
       )
       await expect(extractZipSafely(malicious, dest)).rejects.toMatchObject({ code: AGY_BINARY_ERROR.UNSAFE_ENTRY })
-      // ok.txt 可能在出错前已写出，但越界文件绝不允许存在。
+      // ok.txt может быть записан до сбоя, но файлов за пределами каталога быть не должно.
       const dir = await readdir(dest)
       expect(dir).not.toContain('escape.txt')
     } finally {
@@ -189,7 +189,7 @@ describe('extractZipSafely', () => {
     }
   })
 
-  it('正常 zip 全部解出并返回相对条目', async () => {
+  it('Обычный zip распаковывается целиком и возвращает относительные записи', async () => {
     const dest = await mkdtemp(join(tmpdir(), 'agy-extract-'))
     try {
       const safe = await zipToFile(
@@ -207,7 +207,7 @@ describe('extractZipSafely', () => {
     }
   })
 
-  it('含目录条目（bin/、bin/lib/）的 zip 解压成功并真的建出目录', async () => {
+  it('zip с записями каталогов (bin/, bin/lib/) распаковывается и реально создаёт каталоги', async () => {
     const dest = await mkdtemp(join(tmpdir(), 'agy-extract-'))
     try {
       const archive = await zipToFile(
@@ -219,7 +219,7 @@ describe('extractZipSafely', () => {
         join(dest, 'dirs.zip'),
       )
       const extracted = await extractZipSafely(archive, dest)
-      // 目录条目只负责建目录（返回值沿用既有语义：只列文件条目）。
+      // Запись каталога только создаёт каталог (возвращаемое значение сохраняет прежнюю семантику: перечисляются только файловые записи).
       expect(extracted).toEqual(['bin/agy-acp-server.exe'])
       const entries = await readdir(join(dest, 'bin'))
       expect(entries.sort()).toEqual(['agy-acp-server.exe', 'lib'])
@@ -229,7 +229,7 @@ describe('extractZipSafely', () => {
     }
   })
 
-  it('目录条目形式的穿越（../evil/）仍被拒绝且不建出越界目录', async () => {
+  it('Обход в виде записи каталога (../evil/) по-прежнему отклоняется, каталог за пределами не создаётся', async () => {
     const dest = await mkdtemp(join(tmpdir(), 'agy-extract-'))
     const escapeName = 'agy-zip-escape-dir'
     try {
@@ -249,22 +249,22 @@ describe('extractZipSafely', () => {
     }
   })
 
-  it('条目数超过上限时整包拒绝，且在写盘前就报 ARCHIVE_TOO_LARGE', async () => {
+  it('При превышении лимита записей архив отклоняется целиком, а ARCHIVE_TOO_LARGE выдаётся ещё до записи на диск', async () => {
     const dest = await mkdtemp(join(tmpdir(), 'agy-extract-'))
     try {
-      // 注入小上限验证守卫本身，不依赖"真实上限正好比官方包大"这种巧合。
+      // Внедряется маленький предел, чтобы проверить сам защитный механизм, не полагаясь на совпадение "реальный предел чуть больше официального пакета".
       const inputs = Array.from({ length: 4 }, (_, index) => ({ name: `f${index}.bin`, data: Buffer.alloc(0) }))
       const archive = await zipToFile(inputs, join(dest, 'many.zip'))
       await expect(extractZipSafely(archive, dest, { maxEntries: 3 }))
         .rejects.toMatchObject({ code: AGY_BINARY_ERROR.ARCHIVE_TOO_LARGE })
-      // 恰好等于上限时仍允许。
+      // Ровно равный пределу размер всё ещё допускается.
       expect(await extractZipSafely(archive, dest, { maxEntries: 4 })).toHaveLength(4)
     } finally {
       await rm(dest, { recursive: true, force: true })
     }
   })
 
-  it('单条目与总量超限时拒绝，正常包在上限内照常解出', async () => {
+  it('Отказ при превышении лимита одной записи или общего объёма; обычный архив в пределах лимита распаковывается', async () => {
     const dest = await mkdtemp(join(tmpdir(), 'agy-extract-'))
     try {
       const archive = await zipToFile(
@@ -274,13 +274,13 @@ describe('extractZipSafely', () => {
         ],
         join(dest, 'sized.zip'),
       )
-      // 单条目超限（第一个条目就拦住，不写后续）。
+      // Превышение лимита одной записи (отказ уже на первой записи, последующие не пишутся).
       await expect(extractZipSafely(archive, dest, { maxEntryBytes: 1_024 }))
         .rejects.toMatchObject({ code: AGY_BINARY_ERROR.ARCHIVE_TOO_LARGE })
-      // 每个条目都合规，但累计超限。
+      // Каждая запись допустима, но суммарно предел превышен.
       await expect(extractZipSafely(archive, dest, { maxEntryBytes: 4_096, maxTotalBytes: 3_000 }))
         .rejects.toMatchObject({ code: AGY_BINARY_ERROR.ARCHIVE_TOO_LARGE })
-      // 上限足够时全部解出，证明失败来自上限而非其它解析问题。
+      // С достаточным пределом всё распаковывается, доказывая, что сбой был из-за предела, а не иной проблемы разбора.
       expect(await extractZipSafely(archive, dest, { maxEntryBytes: 4_096, maxTotalBytes: 8_192 }))
         .toEqual(['a.bin', 'b.bin'])
     } finally {
@@ -288,21 +288,21 @@ describe('extractZipSafely', () => {
     }
   })
 
-  it('中央目录谎报解压大小时被拒绝，不会写出超出实际数据量', async () => {
+  it('При завышенном размере распаковки в центральном каталоге следует отказ, записи сверх фактических данных не пишутся', async () => {
     const dest = await mkdtemp(join(tmpdir(), 'agy-extract-'))
     try {
-      // 真实 4KB 条目，但两处头都把 uncompressedSize 改小成 1：
-      // 预检以"1 字节"放行，后续必须靠校验/实际字节守卫拒绝。
+      // Реальная запись 4KB, но в обоих заголовках uncompressedSize занижен до 1:
+      // Предварительная проверка пропускает как "1 байт", и дальше отказать должен защитный механизм проверки/фактических байтов.
       const archive = await zipToFile([{ name: 'liar.bin', data: Buffer.alloc(4_096, 3) }], join(dest, 'liar.zip'))
       const raw = await readFile(archive)
-      raw.writeUInt32LE(1, 22) // 本地文件头 uncompressedSize
+      raw.writeUInt32LE(1, 22) // uncompressedSize локального заголовка файла
       const central = raw.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]))
       expect(central).toBeGreaterThan(0)
-      raw.writeUInt32LE(1, central + 24) // 中央目录 uncompressedSize
+      raw.writeUInt32LE(1, central + 24) // uncompressedSize центрального каталога
       await writeFile(archive, raw)
 
-      // 无论由 yauzl 的 validateEntrySizes 还是我们的字节守卫拦下，
-      // 都必须失败——绝不能当成功处理。
+      // Неважно, остановит ли это validateEntrySizes из yauzl или наш байтовый защитный механизм,
+      // результат должен быть сбоем — ни в коем случае не успехом.
       await expect(extractZipSafely(archive, dest)).rejects.toBeInstanceOf(AgyBinaryError)
       expect(await readdir(dest)).not.toContain('liar.bin')
     } finally {
@@ -311,19 +311,19 @@ describe('extractZipSafely', () => {
   })
 })
 
-describe('解压守卫常量覆盖官方分发包实测体积', () => {
-  it('单条目与总量上限严格高于 2026-11-22 实测的最大官方包（#13 回归）', () => {
-    // 实测最大单条目：linux arm64 1.4.1 的 agy_acp_server.par = 933,416,796 字节（约 890 MiB）。
-    // 旧常量 512 MiB 导致 Linux 全版本在写盘前被拒，ACP 连接直接失败。
+describe('Константы защиты распаковки покрывают измеренный объём официального пакета', () => {
+  it('Пределы одной записи и общего объёма строго выше самого большого официального пакета, измеренного 2026-11-22 (регрессия #13)', () => {
+    // Измеренная максимальная запись: agy_acp_server.par для linux arm64 1.4.1 = 933 416 796 байт (около 890 MiB).
+    // Старая константа 512 MiB отклоняла все версии Linux ещё до записи на диск, и подключение ACP сразу падало.
     expect(MAX_EXTRACT_ENTRY_BYTES).toBeGreaterThan(933_416_796)
-    // 实测最大解压总量：linux x86_64 1.4.1 两条目合计 = 1,062,014,265 字节（约 1.01 GiB）。
-    // 旧常量 1 GiB 只给单条目调阈值会立刻撞上第二道总量守卫。
+    // Измеренный максимальный объём распаковки: две записи linux x86_64 1.4.1 = 1 062 014 265 байт (около 1,01 GiB).
+    // Если поднять только порог одной записи при старой константе 1 GiB, сразу сработает второй защитный предел общего объёма.
     expect(MAX_EXTRACT_BYTES).toBeGreaterThan(1_062_014_265)
   })
 })
 
-describe('ensureAgentBinary 临时文件清理', () => {
-  it('posix 下主程序与同目录 localharness_external 都补执行位（issue #3）', async () => {
+describe('Очистка временных файлов ensureAgentBinary', () => {
+  it('В posix бит выполнения ставится и на основную программу, и на localharness_external в том же каталоге (issue #3)', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agy-exec-'))
     try {
       const main = join(dir, 'agy_acp_server.par')
@@ -337,7 +337,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
     }
   })
 
-  it('辅助程序缺失或不是普通文件时只处理主程序；windows 不改权限', async () => {
+  it('Если вспомогательной программы нет или это не обычный файл, обрабатывается только основная; в windows права не меняются', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agy-exec-'))
     try {
       const main = join(dir, 'agy_acp_server.par')
@@ -358,7 +358,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
     }
   })
 
-  it.skipIf(process.platform === 'win32')('posix 整链下载后两个入口实际带执行位，旧缓存命中时补齐', async () => {
+  it.skipIf(process.platform === 'win32')('В posix после загрузки по цепочке обе точки входа реально имеют бит выполнения; при попадании в старый кэш он дополняется', async () => {
     const cacheDir = await mkdtemp(join(tmpdir(), 'agy-exec-cache-'))
     try {
       const archive = zip([
@@ -370,7 +370,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
       const helper = join(first.executablePath, '..', 'localharness_external')
       expect((await stat(first.executablePath)).mode & 0o111).toBe(0o111)
       expect((await stat(helper)).mode & 0o111).toBe(0o111)
-      // 旧版本只给主程序补执行位：模拟遗留的 0644 辅助程序，缓存命中路径应修复它。
+      // Старая версия ставила бит выполнения только основной программе: имитируется оставленный helper с правами 0644, и путь попадания в кэш должен его исправить.
       const { chmod } = await import('node:fs/promises')
       await chmod(helper, 0o644)
       const second = await ensureAgentBinary({ ...options, autoDownload: false })
@@ -381,7 +381,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
     }
   })
 
-  it('两个宿主并发下载同一版本时复用已提交产物，不删除另一个实例的文件', async () => {
+  it('При параллельной загрузке одной версии двумя хостами используется уже зафиксированный артефакт, файлы другого экземпляра не удаляются', async () => {
     const cacheDir = await mkdtemp(join(tmpdir(), 'agy-concurrent-install-'))
     const executableName = process.platform === 'win32' ? 'agy_acp_server.exe' : 'agy_acp_server.par'
     const archive = zip([{ name: executableName, data: Buffer.from('official fixture') }])
@@ -405,7 +405,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
     }
   })
 
-  it('下载失败后版本目录不留临时残留', async () => {
+  it('После сбоя загрузки в каталоге версии не остаётся временных остатков', async () => {
     const cacheDir = await mkdtemp(join(tmpdir(), 'agy-cache-'))
     try {
       await expect(
@@ -416,7 +416,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
           fetchImpl: fakeFetch(302),
         }),
       ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.REDIRECT_REFUSED })
-      // 版本目录可以存在，但 staging 临时目录必须被清理。
+      // Каталог версии может остаться, но временный каталог staging должен быть вычищен.
       const versionDir = join(cacheDir, '1.4.0')
       const leftovers = (await readdir(versionDir)).filter((name) => name.startsWith('.staging-'))
       expect(leftovers).toEqual([])
@@ -425,7 +425,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
     }
   })
 
-  it('autoDownload=false 且无缓存时报 AGY_BINARY_MISSING', async () => {
+  it('При autoDownload=false и без кэша выдаётся AGY_BINARY_MISSING', async () => {
     const cacheDir = await mkdtemp(join(tmpdir(), 'agy-cache-'))
     try {
       await expect(ensureAgentBinary({ autoDownload: false, version: '1.4.0', cacheDir })).rejects.toMatchObject({
@@ -436,7 +436,7 @@ describe('ensureAgentBinary 临时文件清理', () => {
     }
   })
 
-  it('含目录条目的官方式 zip 能整链下载解压并挑出可执行文件', async () => {
+  it('Официальный zip с записями каталогов загружается по всей цепочке, распаковывается и даёт исполняемый файл', async () => {
     const cacheDir = await mkdtemp(join(tmpdir(), 'agy-cache-'))
     try {
       const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux'

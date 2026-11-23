@@ -26,19 +26,19 @@ export interface ImageContentOptions {
 }
 
 function aborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw llmError('图像读取已取消', 'AGY_ABORTED')
+  if (signal?.aborted) throw llmError('Чтение изображения отменено', 'AGY_ABORTED')
 }
 
 async function imageContent(block: ImageBlock, options: ImageContentOptions): Promise<ContentBlock> {
   aborted(options.signal)
-  if (block.offloaded) return { type: 'text', text: '[此图像已由 DSH 卸载，本次没有发送图像像素。]' }
+  if (block.offloaded) return { type: 'text', text: '[Это изображение выгружено DSH, пиксели изображения в этот раз не отправлялись.]' }
   if (!options.supported || !options.readImage) {
-    throw llmError('当前 ACP 连接或 DSH 附件服务不支持图像读取，无法发送这张图片；请连接支持图像的 ACP 服务后重试', 'AGY_IMAGE_UNAVAILABLE')
+    throw llmError('Текущее подключение ACP или служба вложений DSH не поддерживает чтение изображений, отправить это изображение нельзя; подключите службу ACP с поддержкой изображений и повторите попытку', 'AGY_IMAGE_UNAVAILABLE')
   }
   const signal = options.signal
   let cleanup = (): void => {}
   const cancelled = new Promise<never>((_resolve, reject) => {
-    const cancel = (): void => reject(llmError('图像读取已取消', 'AGY_ABORTED'))
+    const cancel = (): void => reject(llmError('Чтение изображения отменено', 'AGY_ABORTED'))
     signal?.addEventListener('abort', cancel, { once: true })
     cleanup = () => signal?.removeEventListener('abort', cancel)
     if (signal?.aborted) cancel()
@@ -51,7 +51,7 @@ async function imageContent(block: ImageBlock, options: ImageContentOptions): Pr
   if (stored.ref.attachmentId !== block.attachment.attachmentId || stored.ref.mediaType !== block.attachment.mediaType
     || !(stored.data instanceof Uint8Array) || stored.data.byteLength !== block.attachment.bytes
     || stored.data.byteLength === 0 || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(stored.ref.mediaType)) {
-    throw llmError('DSH 附件读取结果与图像引用不一致，已停止发送', 'AGY_INVALID_IMAGE')
+    throw llmError('Результат чтения вложения DSH не совпадает со ссылкой на изображение, отправка остановлена', 'AGY_INVALID_IMAGE')
   }
   return { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') }
 }
@@ -80,7 +80,7 @@ export async function buildPromptWithImages(
   content.push(historyNotice)
   if (fitted.omittedCount > 0) content.push(historyTruncatedBlock(fitted.omittedCount, fitted.omittedBytes))
   await appendMessageContent(content, fitted.messages, options)
-  // 最新用户请求放到最后强调；图片字节仍跟随各自消息的信封块。
+  // Самый новый запрос пользователя ставится в конец для акцента; байты изображений по-прежнему идут в конверте своих сообщений.
   if (current) content.push(current)
   assertPromptWithinBudget(content, options.maxPromptBytes)
   if (fitted.omittedCount > 0) {
@@ -94,10 +94,11 @@ export async function buildPromptWithImages(
 }
 
 /**
- * 复用 ACP 会话时的增量 prompt：只编码本轮新增消息。
+ * Инкрементальный prompt при переиспользовании сессии ACP: кодируются только новые сообщения хода.
  *
- * 会话已有原生历史（真机验证官方 agent 会保留上下文），因此不再重复
- * system / 工具策略 / 旧消息；这些新增消息本身就是本轮的用户输入。
+ * В сессии уже есть собственная история (на реальном агенте проверено, что официальный agent
+ * сохраняет контекст), поэтому system / политика инструментов / старые сообщения не повторяются;
+ * эти новые сообщения и есть ввод пользователя в текущем ходе.
  */
 export async function buildPromptDeltaWithImages(
   messages: readonly RequestMessage[], options: ImageContentOptions,
@@ -116,7 +117,7 @@ async function appendMessageContent(
     content.push({ type: 'text', text: encodeMessage(message) })
     for (const block of message.content) {
       if (block.type === 'image') content.push(await imageContent(block, options))
-      else if (block.type === 'file') throw llmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')
+      else if (block.type === 'file') throw llmError('Ссылку на файл DSH обязан сначала спроецировать в читаемый текст', 'AGY_UNSUPPORTED_CONTENT')
     }
   }
 }
@@ -132,7 +133,7 @@ export async function buildToolResultContent(
       if (image.type === 'image') content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
       else if (image.type === 'text') content.push({ type: 'text', text: image.text })
     } else if (block.type === 'text') content.push({ type: 'text', text: block.text })
-    else throw llmError(`工具结果包含尚不支持的内容类型：${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
+    else throw llmError(`Результат инструмента содержит ещё не поддерживаемый тип содержимого: ${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
   }
   return content
 }

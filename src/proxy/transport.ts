@@ -1,16 +1,22 @@
 /**
- * 代理模式的有界 HTTP/1.1 传输：字面分帧 + TLS 直连 / HTTP CONNECT 代理。
+ * Ограниченный HTTP/1.1-транспорт режима прокси: буквальное кадрирование +
+ * TLS напрямую / HTTP CONNECT-прокси.
  *
- * 为什么不用 fetch：agy 线形态要求**固定头顺序**与 `:streamGenerateContent`
- * 的 chunked 分帧（见 wire-identity.ts），通用 fetch 实现会重排头并自行决定
- * 分帧，伪装即失效。这里按参考实现（dsh-tool-antigravity raw-http）的口径
- * 自己写字面请求字节并解析响应头 / chunked / gzip。
+ * Почему не fetch: линейная форма agy требует **фиксированного порядка заголовков**
+ * и chunked-кадрирования `:streamGenerateContent` (см. wire-identity.ts), а
+ * типовые реализации fetch переупорядочивают заголовки и сами решают вопрос
+ * кадрирования, из-за чего маскировка перестаёт работать. Здесь по трактовке
+ * эталонной реализации (dsh-tool-antigravity raw-http) байты запроса пишутся
+ * буквально, а заголовки ответа / chunked / gzip разбираются вручную.
  *
- * 边界：
- * - 只支持直连与 http(s) 代理的 CONNECT；SOCKS 代理在代理模式下明确报错
- *   （官方 ACP 进程仍支持 SOCKS，两条链路各自说明）；
- * - 响应头、响应体、单帧都有字节与时间上限，超限即失败，不保留无界缓冲；
- * - 所有错误经 {@link ProxyTransportError}，不携带凭据与 URL userinfo。
+ * Границы:
+ * - поддерживаются только прямое соединение и CONNECT через http(s)-прокси;
+ *   SOCKS в режиме прокси явно даёт ошибку (официальный процесс ACP SOCKS
+ *   по-прежнему поддерживает, у каждой цепочки своя трактовка);
+ * - у заголовков, тела и одного кадра ответа есть лимиты по байтам и времени;
+ *   при превышении — сбой, неограниченный буфер не держится;
+ * - все ошибки идут через {@link ProxyTransportError} и не несут учётных данных
+ *   и URL userinfo.
  */
 import { Buffer } from 'node:buffer'
 import * as net from 'node:net'
@@ -63,7 +69,7 @@ export class ProxyTransportError extends Error {
 
 export interface ProxyTransportRequest {
   readonly url: string
-  /** 裸 access token；传输层补 `Bearer ` 前缀。 */
+  /** Сырой access token; транспорт добавляет префикс `Bearer `. */
   readonly accessToken?: string
   readonly body: string | Uint8Array
   readonly contentType?: string
@@ -72,7 +78,7 @@ export interface ProxyTransportRequest {
 }
 
 export interface ProxyTransportOptions {
-  /** 出网代理解析（与官方进程同一套设置）；返回 undefined 表示直连。 */
+  /** Разбор прокси выхода в сеть (те же настройки, что у официального процесса); undefined означает прямое соединение. */
   resolveProxy?: () => ResolvedProxy | undefined
   responseHeaderTimeoutMs?: number
   maxRequestBytes?: number
@@ -89,7 +95,7 @@ export function createProxyTransport(options: ProxyTransportOptions = {}): Proxy
     request: async (input) => {
       if (input.signal?.aborted) throw cancelled(false)
       const bytes = Buffer.from(typeof input.body === 'string' ? input.body : Buffer.from(input.body))
-      if (bytes.byteLength > maxRequestBytes) throw new ProxyTransportError('request-too-large', '代理模式请求超出字节上限', { accepted: false })
+      if (bytes.byteLength > maxRequestBytes) throw new ProxyTransportError('request-too-large', 'Запрос режима прокси превысил лимит байтов', { accepted: false })
       const wire = serializeProxyRequest(input.url, {
         ...(input.accessToken === undefined ? {} : { authorization: `Bearer ${input.accessToken}` }),
         body: bytes,
@@ -114,7 +120,7 @@ export function createProxyTransport(options: ProxyTransportOptions = {}): Proxy
       } catch (error) {
         socket.destroy()
         if (error instanceof ProxyTransportError) throw error
-        throw new ProxyTransportError('offline', '代理模式无法连通上游端点', { accepted, cause: error })
+        throw new ProxyTransportError('offline', 'Режим прокси не может соединиться с точкой вышестоящего API', { accepted, cause: error })
       } finally {
         input.signal?.removeEventListener('abort', abort)
       }
@@ -122,14 +128,14 @@ export function createProxyTransport(options: ProxyTransportOptions = {}): Proxy
   }
 }
 
-/** 把上游状态码折成传输错误；2xx 返回 undefined。 */
+/** Сводит статус вышестоящего API к ошибке транспорта; 2xx даёт undefined. */
 export function proxyStatusError(status: number): ProxyTransportError | undefined {
   if (status >= 200 && status < 300) return undefined
-  if (status === 401) return new ProxyTransportError('authentication', '上游要求重新认证', { status })
-  if (status === 403) return new ProxyTransportError('forbidden', '上游拒绝了该账户', { status })
-  if (status === 429) return new ProxyTransportError('rate-limited', '上游限流', { status })
-  if (status >= 500) return new ProxyTransportError('upstream', '上游不可用', { status })
-  return new ProxyTransportError('protocol-drift', `上游返回了意外状态（HTTP ${status}）`, { status })
+  if (status === 401) return new ProxyTransportError('authentication', 'Вышестоящий API требует повторной аутентификации', { status })
+  if (status === 403) return new ProxyTransportError('forbidden', 'Вышестоящий API отклонил этот аккаунт', { status })
+  if (status === 429) return new ProxyTransportError('rate-limited', 'Вышестоящий API ограничил частоту запросов', { status })
+  if (status >= 500) return new ProxyTransportError('upstream', 'Вышестоящий API недоступен', { status })
+  return new ProxyTransportError('protocol-drift', `Вышестоящий API вернул неожиданный статус (HTTP ${status})`, { status })
 }
 
 export interface BoundedReadOptions {
@@ -140,11 +146,11 @@ export interface BoundedReadOptions {
   maxFrameBytes?: number
 }
 
-/** 有界读取响应体字节。 */
+/** Ограниченное чтение байтов тела ответа. */
 export async function readProxyBytes(response: Response, options: BoundedReadOptions = {}): Promise<Uint8Array> {
   const maxBytes = boundedBytes(options.maxBytes, PROXY_RESPONSE_BYTES, PROXY_RESPONSE_BYTES)
   if (response.body === null) {
-    const data = new Uint8Array(await response.arrayBuffer().catch(() => { throw new ProxyTransportError('offline', '代理模式响应体不可读') }))
+    const data = new Uint8Array(await response.arrayBuffer().catch(() => { throw new ProxyTransportError('offline', 'Тело ответа режима прокси не читается') }))
     if (data.byteLength > maxBytes) throw responseTooLarge(maxBytes)
     return data
   }
@@ -166,7 +172,7 @@ export async function readProxyBytes(response: Response, options: BoundedReadOpt
   } catch (error) {
     if (error instanceof ProxyTransportError) throw error
     if (isAborted(options.signal)) throw cancelled()
-    throw new ProxyTransportError('offline', '代理模式响应体读取失败')
+    throw new ProxyTransportError('offline', 'Не удалось прочитать тело ответа режима прокси')
   } finally {
     reader.releaseLock()
   }
@@ -181,13 +187,13 @@ export async function readProxyText(response: Response, options: BoundedReadOpti
     return new TextDecoder('utf-8', { fatal: true }).decode(await readProxyBytes(response, options))
   } catch (error) {
     if (error instanceof ProxyTransportError) throw error
-    throw new ProxyTransportError('invalid-response', '代理模式响应不是合法 UTF-8')
+    throw new ProxyTransportError('invalid-response', 'Ответ режима прокси — не корректный UTF-8')
   }
 }
 
 export interface ProxySseEvent { readonly data: string; readonly event?: string }
 
-/** 解析 SSE（兼容无 SSE 帧的纯 JSON 响应）；帧与总量有界。 */
+/** Разбирает SSE (допускает чистый JSON-ответ без SSE-кадров); кадр и сумма ограничены. */
 export async function* iterateProxySse(response: Response, options: BoundedReadOptions = {}): AsyncGenerator<ProxySseEvent> {
   const maxBytes = boundedBytes(options.maxBytes, PROXY_STREAM_RESPONSE_BYTES, PROXY_STREAM_RESPONSE_BYTES)
   const maxFrameBytes = boundedBytes(options.maxFrameBytes, PROXY_FRAME_BYTES, PROXY_FRAME_BYTES)
@@ -224,7 +230,7 @@ export async function* iterateProxySse(response: Response, options: BoundedReadO
       bytes += chunk.value.byteLength
       if (bytes > maxBytes) throw responseTooLarge(maxBytes)
       let decoded: string
-      try { decoded = decoder.decode(chunk.value, { stream: true }) } catch { throw new ProxyTransportError('invalid-response', '代理模式响应不是合法 UTF-8') }
+      try { decoded = decoder.decode(chunk.value, { stream: true }) } catch { throw new ProxyTransportError('invalid-response', 'Ответ режима прокси — не корректный UTF-8') }
       if (!sawSseFrame) plainText += decoded
       buffer += decoded
       for (;;) {
@@ -233,7 +239,7 @@ export async function* iterateProxySse(response: Response, options: BoundedReadO
         if (buffer[newline] === '\r' && newline === buffer.length - 1) break
         const line = buffer.slice(0, newline)
         buffer = buffer.slice(newline + (buffer[newline] === '\r' && buffer[newline + 1] === '\n' ? 2 : 1))
-        if (utf8Bytes(line) > maxFrameBytes) throw new ProxyTransportError('frame-too-large', '代理模式响应帧超出上限')
+        if (utf8Bytes(line) > maxFrameBytes) throw new ProxyTransportError('frame-too-large', 'Кадр ответа режима прокси превысил лимит')
         if (line.length === 0) {
           const event = flush()
           if (event !== undefined) yield event
@@ -241,20 +247,20 @@ export async function* iterateProxySse(response: Response, options: BoundedReadO
         }
         if (line.startsWith(':')) continue
         frameBytes += utf8Bytes(line) + 1
-        if (frameBytes > maxFrameBytes) throw new ProxyTransportError('frame-too-large', '代理模式响应帧超出上限')
+        if (frameBytes > maxFrameBytes) throw new ProxyTransportError('frame-too-large', 'Кадр ответа режима прокси превысил лимит')
         if (line.startsWith('event:')) eventName = line.slice('event:'.length).trim() || undefined
         else if (line.startsWith('data:')) dataLines.push(line.slice('data:'.length).replace(/^ /u, ''))
       }
-      if (frameBytes + utf8Bytes(buffer) > maxFrameBytes) throw new ProxyTransportError('frame-too-large', '代理模式响应帧超出上限')
+      if (frameBytes + utf8Bytes(buffer) > maxFrameBytes) throw new ProxyTransportError('frame-too-large', 'Кадр ответа режима прокси превысил лимит')
     }
     let tail: string
-    try { tail = decoder.decode() } catch { throw new ProxyTransportError('invalid-response', '代理模式响应不是合法 UTF-8') }
+    try { tail = decoder.decode() } catch { throw new ProxyTransportError('invalid-response', 'Ответ режима прокси — не корректный UTF-8') }
     if (!sawSseFrame) plainText += tail
     buffer += tail
     if (buffer.endsWith('\r')) buffer = buffer.slice(0, -1)
     if (buffer.length > 0) {
       frameBytes += utf8Bytes(buffer)
-      if (frameBytes > maxFrameBytes) throw new ProxyTransportError('frame-too-large', '代理模式响应帧超出上限')
+      if (frameBytes > maxFrameBytes) throw new ProxyTransportError('frame-too-large', 'Кадр ответа режима прокси превысил лимит')
       if (buffer.startsWith('data:')) dataLines.push(buffer.slice(5).replace(/^ /u, ''))
     }
     const event = flush()
@@ -263,7 +269,7 @@ export async function* iterateProxySse(response: Response, options: BoundedReadO
   } catch (error) {
     if (error instanceof ProxyTransportError) throw error
     if (isAborted(options.signal)) throw cancelled()
-    throw new ProxyTransportError('offline', '代理模式响应流读取失败')
+    throw new ProxyTransportError('offline', 'Не удалось прочитать поток ответа режима прокси')
   } finally {
     await cancelReader(reader)
     reader.releaseLock()
@@ -282,7 +288,7 @@ async function connectTls(url: URL, resolveProxy: ProxyTransportOptions['resolve
   }
   const proxyUrl = new URL(proxy.url)
   if (proxyUrl.protocol !== 'http:' && proxyUrl.protocol !== 'https:') {
-    throw new ProxyTransportError('proxy-unsupported', `代理模式暂不支持 ${proxyUrl.protocol.replace(':', '')} 代理（官方 ACP 链路仍可用）；请改用 http 代理或关闭代理`, { accepted: false })
+    throw new ProxyTransportError('proxy-unsupported', `Режим прокси пока не поддерживает ${proxyUrl.protocol.replace(':', '')}-прокси (цепочка официального ACP по-прежнему доступна); используйте http-прокси или отключите прокси`, { accepted: false })
   }
   const proxyAuthorization = proxyAuthorizationHeader(proxyUrl)
   const secureProxy = proxyUrl.protocol === 'https:'
@@ -302,7 +308,7 @@ async function connectTls(url: URL, resolveProxy: ProxyTransportOptions['resolve
   const { head, leftover } = await waitForHead(proxySocket, timeoutMs, false, signal)
   if (!/^HTTP\/1\.[01]\s+2\d\d(?:\s|$)/u.test(head.split('\r\n', 1)[0] ?? '')) {
     proxySocket.destroy()
-    throw new ProxyTransportError('offline', 'HTTP 代理拒绝了代理模式的 CONNECT 请求', { accepted: false })
+    throw new ProxyTransportError('offline', 'HTTP-прокси отклонил CONNECT-запрос режима прокси', { accepted: false })
   }
   if (leftover.byteLength > 0) proxySocket.unshift(leftover)
   proxySocket.resume()
@@ -331,11 +337,11 @@ async function waitForConnect(socket: Duplex, event: 'connect' | 'secureConnect'
       action()
     }
     const onConnect = (): void => finish(resolve)
-    const onError = (error: unknown): void => finish(() => reject(new ProxyTransportError('offline', '代理模式无法连通上游端点', { accepted: false, cause: error })))
+    const onError = (error: unknown): void => finish(() => reject(new ProxyTransportError('offline', 'Режим прокси не может соединиться с точкой вышестоящего API', { accepted: false, cause: error })))
     const onAbort = (): void => finish(() => { socket.destroy(); reject(cancelled(false)) })
     const timer = setTimeout(() => finish(() => {
       socket.destroy()
-      reject(new ProxyTransportError('timeout', '代理模式连接上游超时', { accepted: false }))
+      reject(new ProxyTransportError('timeout', 'Таймаут подключения режима прокси к вышестоящему API', { accepted: false }))
     }), timeoutMs)
     socket.once(event, onConnect)
     socket.once('error', onError)
@@ -362,19 +368,19 @@ async function waitForHead(socket: Duplex, timeoutMs: number, accepted: boolean,
     const onError = (error: unknown): void => finish(() => reject(
       error instanceof ProxyTransportError
         ? error
-        : new ProxyTransportError('offline', '上游在响应头之前关闭了连接', { accepted, cause: error }),
+        : new ProxyTransportError('offline', 'Вышестоящий API закрыл соединение до заголовков ответа', { accepted, cause: error }),
     ))
     const onAbort = (): void => finish(() => { socket.destroy(); reject(cancelled(accepted)) })
-    const onEnd = (): void => finish(() => reject(new ProxyTransportError('offline', '上游在响应头之前关闭了连接', { accepted })))
+    const onEnd = (): void => finish(() => reject(new ProxyTransportError('offline', 'Вышестоящий API закрыл соединение до заголовков ответа', { accepted })))
     const onData = (chunk: Buffer): void => {
       buffer = Buffer.concat([buffer, chunk])
       const marker = buffer.indexOf('\r\n\r\n')
       if (marker < 0) {
-        if (buffer.byteLength > MAX_RESPONSE_HEAD_BYTES) finish(() => reject(new ProxyTransportError('protocol-drift', '上游响应头超出上限', { accepted })))
+        if (buffer.byteLength > MAX_RESPONSE_HEAD_BYTES) finish(() => reject(new ProxyTransportError('protocol-drift', 'Заголовки ответа вышестоящего API превысили лимит', { accepted })))
         return
       }
       if (marker > MAX_RESPONSE_HEAD_BYTES) {
-        finish(() => reject(new ProxyTransportError('protocol-drift', '上游响应头超出上限', { accepted })))
+        finish(() => reject(new ProxyTransportError('protocol-drift', 'Заголовки ответа вышестоящего API превысили лимит', { accepted })))
         return
       }
       socket.pause()
@@ -384,7 +390,7 @@ async function waitForHead(socket: Duplex, timeoutMs: number, accepted: boolean,
     }
     const timer = setTimeout(() => finish(() => {
       socket.destroy()
-      reject(new ProxyTransportError('timeout', '代理模式等待响应头超时', { accepted }))
+      reject(new ProxyTransportError('timeout', 'Таймаут ожидания заголовков ответа в режиме прокси', { accepted }))
     }), timeoutMs)
     socket.on('data', onData)
     socket.once('error', onError)
@@ -408,42 +414,42 @@ function parseResponseHead(value: string): ParsedResponseHead {
   const lines = value.split('\r\n')
   const statusLine = lines.shift() ?? ''
   const match = /^HTTP\/1\.[01]\s+(\d{3})(?:\s+([^\r\n]*))?$/u.exec(statusLine)
-  if (match === null) throw new ProxyTransportError('protocol-drift', '上游响应状态行格式错误')
+  if (match === null) throw new ProxyTransportError('protocol-drift', 'Неверный формат строки статуса ответа вышестоящего API')
   const status = Number(match[1])
-  if (status < 200 || status > 599 || hasInvalidHeaderValue(match[2] ?? '')) throw new ProxyTransportError('protocol-drift', '上游响应状态不受支持')
+  if (status < 200 || status > 599 || hasInvalidHeaderValue(match[2] ?? '')) throw new ProxyTransportError('protocol-drift', 'Статус ответа вышестоящего API не поддерживается')
   const headers = new Headers()
   let chunked = false
   let gzip = false
   let contentLength: number | undefined
   for (const line of lines) {
-    if (line.length === 0 || /^[ \t]/u.test(line)) throw new ProxyTransportError('protocol-drift', '上游响应头格式错误')
+    if (line.length === 0 || /^[ \t]/u.test(line)) throw new ProxyTransportError('protocol-drift', 'Неверный формат заголовков ответа вышестоящего API')
     const separator = line.indexOf(':')
-    if (separator <= 0) throw new ProxyTransportError('protocol-drift', '上游响应头格式错误')
+    if (separator <= 0) throw new ProxyTransportError('protocol-drift', 'Неверный формат заголовков ответа вышестоящего API')
     const name = line.slice(0, separator)
     const raw = line.slice(separator + 1).trim()
-    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u.test(name) || hasInvalidHeaderValue(raw)) throw new ProxyTransportError('protocol-drift', '上游响应头格式错误')
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u.test(name) || hasInvalidHeaderValue(raw)) throw new ProxyTransportError('protocol-drift', 'Неверный формат заголовков ответа вышестоящего API')
     const lowerName = name.toLowerCase()
     const lowerValue = raw.toLowerCase()
     if (lowerName === 'transfer-encoding') {
-      if (chunked || lowerValue !== 'chunked') throw new ProxyTransportError('protocol-drift', '上游响应分帧不受支持')
+      if (chunked || lowerValue !== 'chunked') throw new ProxyTransportError('protocol-drift', 'Чанковое кадрирование ответа вышестоящего API не поддерживается')
       chunked = true
       continue
     }
     if (lowerName === 'content-encoding') {
-      if (gzip || lowerValue !== 'gzip') throw new ProxyTransportError('protocol-drift', '上游响应编码不受支持')
+      if (gzip || lowerValue !== 'gzip') throw new ProxyTransportError('protocol-drift', 'Кодирование ответа вышестоящего API не поддерживается')
       gzip = true
       continue
     }
     if (lowerName === 'content-length') {
-      if (contentLength !== undefined || !/^\d+$/u.test(raw)) throw new ProxyTransportError('protocol-drift', '上游响应长度歧义')
+      if (contentLength !== undefined || !/^\d+$/u.test(raw)) throw new ProxyTransportError('protocol-drift', 'Неоднозначная длина ответа вышестоящего API')
       const parsed = Number(raw)
-      if (!Number.isSafeInteger(parsed) || parsed < 0) throw new ProxyTransportError('protocol-drift', '上游响应长度格式错误')
+      if (!Number.isSafeInteger(parsed) || parsed < 0) throw new ProxyTransportError('protocol-drift', 'Неверный формат длины ответа вышестоящего API')
       contentLength = parsed
       continue
     }
     headers.append(name, raw)
   }
-  if (chunked && contentLength !== undefined) throw new ProxyTransportError('protocol-drift', '上游响应分帧歧义')
+  if (chunked && contentLength !== undefined) throw new ProxyTransportError('protocol-drift', 'Неоднозначное кадрирование ответа вышестоящего API')
   if (!gzip && contentLength !== undefined) headers.set('content-length', String(contentLength))
   return { status, statusText: match[2] ?? '', headers, chunked, gzip, ...(contentLength === undefined ? {} : { contentLength }) }
 }
@@ -459,14 +465,14 @@ function buildResponseBody(socket: Duplex, leftover: Buffer, head: ParsedRespons
       if (error instanceof ProxyTransportError) return error
       const zlibCode = (error as { code?: string }).code
       return zlibCode === 'Z_BUF_ERROR'
-        ? new ProxyTransportError('offline', '上游 gzip 响应提前结束')
-        : new ProxyTransportError('protocol-drift', '上游 gzip 响应格式错误')
+        ? new ProxyTransportError('offline', 'gzip-ответ вышестоящего API завершился раньше времени')
+        : new ProxyTransportError('protocol-drift', 'Неверный формат gzip-ответа вышестоящего API')
     })
   }
   const abort = (): void => { source.destroy(cancelled()); socket.on('error', () => {}); socket.destroy() }
   const cleanup = (): void => { signal?.removeEventListener('abort', abort); socket.unpipe(source); source.destroy(); socket.destroy() }
   socket.once('error', (error) => source.destroy(
-    error instanceof ProxyTransportError ? error : new ProxyTransportError('offline', '上游响应流中断'),
+    error instanceof ProxyTransportError ? error : new ProxyTransportError('offline', 'Поток ответа вышестоящего API прерван'),
   ))
   if (leftover.byteLength > 0) source.write(leftover)
   socket.pipe(source)
@@ -514,8 +520,8 @@ class ResponseByteLimit extends Transform {
 
 function responseTooLarge(limit: number): ProxyTransportError {
   const mib = 1024 * 1024
-  const size = limit % mib === 0 ? `${limit / mib} MiB` : `${limit} 字节`
-  return new ProxyTransportError('response-too-large', `代理模式响应超出字节上限（${size}）`)
+  const size = limit % mib === 0 ? `${limit / mib} MiB` : `${limit} байт`
+  return new ProxyTransportError('response-too-large', `Ответ режима прокси превысил лимит байтов (${size})`)
 }
 
 class ContentLengthDecoder extends Transform {
@@ -527,7 +533,7 @@ class ContentLengthDecoder extends Transform {
   }
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: (error: Error | null, ) => void): void {
     if (this.remaining <= 0 || chunk.byteLength > this.remaining) {
-      callback(new ProxyTransportError('protocol-drift', '上游响应超出声明长度'))
+      callback(new ProxyTransportError('protocol-drift', 'Ответ вышестоящего API превысил объявленную длину'))
       return
     }
     this.remaining -= chunk.byteLength
@@ -536,7 +542,7 @@ class ContentLengthDecoder extends Transform {
     callback(null)
   }
   override _flush(callback: (error: Error | null) => void): void {
-    callback(this.remaining === 0 ? null : new ProxyTransportError('offline', '上游响应在声明长度前结束'))
+    callback(this.remaining === 0 ? null : new ProxyTransportError('offline', 'Ответ вышестоящего API завершился до объявленной длины'))
   }
 }
 
@@ -549,7 +555,7 @@ class ChunkedDecoder extends Transform {
   private trailerBytes = 0
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
     if (this.finished && chunk.byteLength > 0) {
-      callback(new ProxyTransportError('protocol-drift', '上游 chunked 响应含尾随字节'))
+      callback(new ProxyTransportError('protocol-drift', 'chunked-ответ вышестоящего API содержит лишние байты'))
       return
     }
     this.buffer = Buffer.concat([this.buffer, chunk])
@@ -557,15 +563,15 @@ class ChunkedDecoder extends Transform {
       this.flushChunks()
       callback()
     } catch (error) {
-      callback(error instanceof Error ? error : new ProxyTransportError('protocol-drift', '上游 chunked 响应格式错误'))
+      callback(error instanceof Error ? error : new ProxyTransportError('protocol-drift', 'Неверный формат chunked-ответа вышестоящего API'))
     }
   }
   override _flush(callback: (error?: Error | null) => void): void {
     try {
       this.flushChunks()
-      callback(this.finished ? null : new ProxyTransportError('offline', '上游 chunked 响应提前结束'))
+      callback(this.finished ? null : new ProxyTransportError('offline', 'chunked-ответ вышестоящего API завершился раньше времени'))
     } catch (error) {
-      callback(error instanceof Error ? error : new ProxyTransportError('protocol-drift', '上游 chunked 响应格式错误'))
+      callback(error instanceof Error ? error : new ProxyTransportError('protocol-drift', 'Неверный формат chunked-ответа вышестоящего API'))
     }
   }
   private flushChunks(): void {
@@ -573,25 +579,25 @@ class ChunkedDecoder extends Transform {
       if (this.readingTrailers) {
         const end = this.buffer.indexOf('\r\n')
         if (end < 0) {
-          if (this.trailerBytes + this.buffer.byteLength > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', '上游 trailer 超出上限')
+          if (this.trailerBytes + this.buffer.byteLength > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', 'Trailer ответа вышестоящего API превысил лимит')
           return
         }
         this.trailerBytes += end + 2
-        if (this.trailerBytes > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', '上游 trailer 超出上限')
+        if (this.trailerBytes > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', 'Trailer ответа вышестоящего API превысил лимит')
         const line = this.buffer.subarray(0, end).toString('latin1')
         this.buffer = this.buffer.subarray(end + 2)
         if (line.length === 0) {
-          if (this.buffer.byteLength > 0) throw new ProxyTransportError('protocol-drift', '上游 chunked 响应含尾随字节')
+          if (this.buffer.byteLength > 0) throw new ProxyTransportError('protocol-drift', 'chunked-ответ вышестоящего API содержит лишние байты')
           this.finished = true
           this.push(null)
           return
         }
-        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t\x20-\x7E\x80-\xFF]*$/u.test(line)) throw new ProxyTransportError('protocol-drift', '上游 trailer 格式错误')
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t\x20-\x7E\x80-\xFF]*$/u.test(line)) throw new ProxyTransportError('protocol-drift', 'Неверный формат trailer вышестоящего API')
         continue
       }
       if (this.needsTerminator) {
         if (this.buffer.byteLength < 2) return
-        if (this.buffer[0] !== 0x0d || this.buffer[1] !== 0x0a) throw new ProxyTransportError('protocol-drift', '上游 chunk 结束符格式错误')
+        if (this.buffer[0] !== 0x0d || this.buffer[1] !== 0x0a) throw new ProxyTransportError('protocol-drift', 'Неверный формат завершителя chunk вышестоящего API')
         this.buffer = this.buffer.subarray(2)
         this.needsTerminator = false
       }
@@ -608,14 +614,14 @@ class ChunkedDecoder extends Transform {
       }
       const lineEnd = this.buffer.indexOf('\r\n')
       if (lineEnd < 0) {
-        if (this.buffer.byteLength > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', '上游 chunk 尺寸行超出上限')
+        if (this.buffer.byteLength > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', 'Строка размера chunk вышестоящего API превысила лимит')
         return
       }
-      if (lineEnd > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', '上游 chunk 尺寸行超出上限')
+      if (lineEnd > MAX_RESPONSE_HEAD_BYTES) throw new ProxyTransportError('protocol-drift', 'Строка размера chunk вышестоящего API превысила лимит')
       const sizeText = this.buffer.subarray(0, lineEnd).toString('latin1').split(';', 1)[0]?.trim() ?? ''
-      if (!/^[0-9A-Fa-f]+$/u.test(sizeText)) throw new ProxyTransportError('protocol-drift', '上游 chunk 尺寸格式错误')
+      if (!/^[0-9A-Fa-f]+$/u.test(sizeText)) throw new ProxyTransportError('protocol-drift', 'Неверный формат размера chunk вышестоящего API')
       const size = Number.parseInt(sizeText, 16)
-      if (!Number.isSafeInteger(size) || size < 0) throw new ProxyTransportError('protocol-drift', '上游 chunk 尺寸格式错误')
+      if (!Number.isSafeInteger(size) || size < 0) throw new ProxyTransportError('protocol-drift', 'Неверный формат размера chunk вышестоящего API')
       this.buffer = this.buffer.subarray(lineEnd + 2)
       if (size === 0) {
         this.readingTrailers = true
@@ -637,7 +643,7 @@ async function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, option
   const elapsed = Date.now() - startedAt
   if (elapsed >= totalTimeout) {
     await cancelReader(reader)
-    throw new ProxyTransportError('timeout', '代理模式响应超出总时长上限')
+    throw new ProxyTransportError('timeout', 'Ответ режима прокси превысил общий лимит времени')
   }
   const idleTimeout = boundedTimeout(options.idleTimeoutMs, PROXY_IDLE_TIMEOUT_MS)
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -650,11 +656,11 @@ async function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, option
     else options.signal.addEventListener('abort', onAbort, { once: true })
   })
   const idle = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ProxyTransportError('timeout', '代理模式响应流停滞')), idleTimeout)
+    timer = setTimeout(() => reject(new ProxyTransportError('timeout', 'Поток ответа режима прокси остановился')), idleTimeout)
   })
   let totalHandle: ReturnType<typeof setTimeout> | undefined
   const total = new Promise<never>((_, reject) => {
-    totalHandle = setTimeout(() => reject(new ProxyTransportError('timeout', '代理模式响应超出总时长上限')), totalTimeout - elapsed)
+    totalHandle = setTimeout(() => reject(new ProxyTransportError('timeout', 'Ответ режима прокси превысил общий лимит времени')), totalTimeout - elapsed)
   })
   try {
     return await Promise.race([reader.read(), abort, idle, total]) as ReadResult
@@ -676,10 +682,10 @@ function proxyAuthorizationHeader(proxy: URL): string {
     username = decodeURIComponent(proxy.username)
     password = decodeURIComponent(proxy.password)
   } catch {
-    throw new ProxyTransportError('offline', '代理凭据无效', { accepted: false })
+    throw new ProxyTransportError('offline', 'Учётные данные прокси недействительны', { accepted: false })
   }
   if (username.length > 1024 || password.length > 1024 || username.includes(':') || hasInvalidHeaderValue(username) || hasInvalidHeaderValue(password)) {
-    throw new ProxyTransportError('offline', '代理凭据无效', { accepted: false })
+    throw new ProxyTransportError('offline', 'Учётные данные прокси недействительны', { accepted: false })
   }
   return `Proxy-Authorization: Basic ${Buffer.from(`${username}:${password}`).toString('base64')}\r\n`
 }
@@ -687,7 +693,7 @@ function proxyAuthorizationHeader(proxy: URL): string {
 function utf8Bytes(value: string): number { return new TextEncoder().encode(value).byteLength }
 function isAborted(signal: AbortSignal | undefined): boolean { return signal !== undefined && signal.aborted }
 async function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> { try { await reader.cancel() } catch { /* best effort */ } }
-function cancelled(accepted = true): ProxyTransportError { return new ProxyTransportError('cancelled', '代理模式请求已取消', { accepted }) }
+function cancelled(accepted = true): ProxyTransportError { return new ProxyTransportError('cancelled', 'Запрос режима прокси отменён', { accepted }) }
 function boundedTimeout(value: number | undefined, fallback: number): number {
   return value === undefined || !Number.isFinite(value) || value <= 0 ? fallback : Math.min(Math.floor(value), 10 * 60 * 1000)
 }

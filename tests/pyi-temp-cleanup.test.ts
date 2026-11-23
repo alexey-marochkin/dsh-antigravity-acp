@@ -1,9 +1,9 @@
 /**
- * onefile 解压目录清理（原创回归测试）。
+ * Очистка каталогов распаковки onefile (оригинальные регрессионные тесты).
  *
- * 官方 server 是 PyInstaller onefile：每次启动解压约 330MB 到 TMPDIR，正常退出自行
- * 删除，被强杀时不会——实测重复调试后累积到数十 GB。这里只删「足够陈旧」的目录，
- * 避免误删并发实例正在用的那个。
+ * Официальный server — PyInstaller onefile: при каждом запуске распаковывает около 330MB в TMPDIR и при нормальном выходе удаляет сам,
+ * а при принудительном убийстве — нет (на практике после повторной отладки накапливались десятки GB). Здесь удаляются только «достаточно старые» каталоги,
+ * чтобы не удалить тот, который использует параллельный экземпляр.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
@@ -31,7 +31,7 @@ async function makeTempRoot(): Promise<string> {
   return root
 }
 
-/** 造一个带文件的解压目录，并把 mtime 设为指定年龄。 */
+/** Создаёт каталог распаковки с файлом и задаёт mtime нужного возраста. */
 async function makeMeiDir(root: string, name: string, ageMs: number, nowMs: number): Promise<string> {
   const dir = join(root, name)
   await mkdir(dir, { recursive: true })
@@ -42,7 +42,7 @@ async function makeMeiDir(root: string, name: string, ageMs: number, nowMs: numb
 }
 
 describe('cleanupStalePyiTempDirs', () => {
-  it('没有进程所有权记录的旧 _MEI* 目录无论年龄均保留', async () => {
+  it('Старые каталоги _MEI* без записи о владении процессом сохраняются независимо от возраста', async () => {
     const now = Date.parse('2026-10-16T12:00:00.000Z')
     const root = await makeTempRoot()
     const stale = await makeMeiDir(root, `${PYI_TEMP_PREFIX}00000aaaa`, PYI_TEMP_MAX_AGE_MS + 60_000, now)
@@ -55,11 +55,11 @@ describe('cleanupStalePyiTempDirs', () => {
     expect(existsSync(unrelated)).toBe(true)
   })
 
-  it('目录不存在时返回 0，不抛错', async () => {
+  it('Если каталога нет, возвращается 0 без ошибки', async () => {
     expect(await cleanupStalePyiTempDirs(join(tmpdir(), 'agy-pyi-missing-xyz'))).toBe(0)
   })
 
-  it('阈值可覆盖，用于「什么都不算陈旧」的极端配置', async () => {
+  it('Порог можно переопределить — для крайней настройки «ничто не считается старым»', async () => {
     const now = Date.parse('2026-10-16T12:00:00.000Z')
     const root = await makeTempRoot()
     const dir = await makeMeiDir(root, `${PYI_TEMP_PREFIX}00000cccc`, PYI_TEMP_MAX_AGE_MS * 2, now)
@@ -69,21 +69,21 @@ describe('cleanupStalePyiTempDirs', () => {
 })
 
 describe('cleanupStaleStagingDirs', () => {
-  it('删除陈旧的 .staging-* 目录（包含直接子目录与版本子目录下的），保留新鲜目录', async () => {
+  it('Удаляются старые каталоги .staging-* (и непосредственные, и внутри каталогов версий), свежие сохраняются', async () => {
     const now = Date.parse('2026-10-16T12:00:00.000Z')
     const root = await makeTempRoot()
-    // 根目录下的 stale staging
+    // устаревший staging в корневом каталоге
     const directStale = await makeMeiDir(root, `${STAGING_DIR_PREFIX}111`, STAGING_MAX_AGE_MS + 10_000, now)
-    // 根目录下的 fresh staging
+    // свежий staging в корневом каталоге
     const directFresh = await makeMeiDir(root, `${STAGING_DIR_PREFIX}222`, 1_000, now)
-    // 版本目录 1.4.0 下的 stale staging
+    // устаревший staging в каталоге версии 1.4.0
     const versionSubdir = join(root, '1.4.0')
     const nestedStale = await makeMeiDir(versionSubdir, `${STAGING_DIR_PREFIX}333`, STAGING_MAX_AGE_MS + 20_000, now)
     const nestedFresh = await makeMeiDir(versionSubdir, `${STAGING_DIR_PREFIX}444`, 2_000, now)
 
     for (const path of [directStale, directFresh, nestedStale, nestedFresh]) {
       await writeFile(join(path, 'dsh-owner.json'), JSON.stringify({ version: 1, pid: 12345, id: 'test', startedAt: '2026-01-01', state: 'active' }))
-      // Writing the marker updates mtime; restore the fixture's age afterwards.
+      // Запись маркера обновляет mtime; после этого возраст фикстуры восстанавливается.
       const age = path === directStale || path === nestedStale ? STAGING_MAX_AGE_MS + 60_000 : 1_000
       await utimes(path, new Date(now - age), new Date(now - age))
     }
@@ -95,7 +95,7 @@ describe('cleanupStaleStagingDirs', () => {
     expect(existsSync(nestedFresh)).toBe(true)
   })
 
-  it('即使很旧也保留活跃、状态未知以及无所有权标记的 staging', async () => {
+  it('Даже очень старые staging сохраняются, если они активны, состояние неизвестно или нет метки владения', async () => {
     const root = await makeTempRoot()
     const now = Date.now()
     const path = await makeMeiDir(root, `${STAGING_DIR_PREFIX}live`, STAGING_MAX_AGE_MS * 2, now)
@@ -107,7 +107,7 @@ describe('cleanupStaleStagingDirs', () => {
     expect(existsSync(path)).toBe(true)
   })
 
-  it('不存在的目录返回 0', async () => {
+  it('Несуществующий каталог даёт 0', async () => {
     expect(await cleanupStaleStagingDirs(join(tmpdir(), 'staging-missing-xyz'))).toBe(0)
   })
 })

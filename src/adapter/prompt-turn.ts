@@ -1,16 +1,20 @@
 /**
- * 一个 ACP prompt 回合的状态机：session/update → DSH StreamChunk 映射、
- * 回合边界判定、工具 park 聚合与 finish 产出（原创实现）。
+ * Конечный автомат одного хода prompt ACP: отображение session/update → DSH StreamChunk,
+ * определение границы хода, агрегация park инструментов и выдача finish (собственная реализация).
  *
- * 回合边界（本包的原创判定，ACP 规范未规定 DSH 侧的切分点）：
- * 1. `session/prompt` 应答回来（stopReason）；
- * 2. 桥上出现 park 的 MCP `tools/call`，且在 `parkSettleMs` 内没有新的
- *    park（用于把同一 agent 批次里并发发出的多个调用收进同一轮）；
- * 3. 调用方 abort；或回合内出现失败（权限被拒 / 非预期原生活动）。
- * 先到者触发 `finishRound`，幂等。
+ * Границы хода (решение этого пакета: спецификация ACP не задаёт точку разделения на стороне
+ * DSH):
+ * 1. `session/prompt` ответил (stopReason);
+ * 2. в мосте появился park-вызов MCP `tools/call`, и в течение `parkSettleMs` новых park нет
+ *    (это позволяет собрать в один ход несколько вызовов, одновременно выданных одной порцией
+ *    одного agent);
+ * 3. вызывающий код прервал работу; либо в ходе произошёл сбой (отказ в правах / неожиданная
+ *    нативная активность).
+ * Срабатывает то, что наступило первым, и вызывает `finishRound`; вызов идемпотентен.
  *
- * 关键性质：**finish 之后队列不再追加任何 chunk**，因此 `nextChunk()` 返回
- * undefined 时消费者已经拿全了本轮的全部内容（含 usage 与最后的 finish）。
+ * Ключевое свойство: **после finish в очередь не добавляется ни одного chunk**, поэтому когда
+ * `nextChunk()` возвращает undefined, потребитель уже получил всё содержимое хода (включая
+ * usage и финальный finish).
  */
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
@@ -34,23 +38,23 @@ import { parsePermissionHandoff } from './permission-handoff.js'
 import type { PermissionDiagnostic } from './permission-diagnostic.js'
 import { inspectToolArguments, normalizeToolArguments, safeKeyNames } from './tool-args.js'
 
-/** 本文件使用的原创错误码（AGY_* 体系，与 agent-link / mcp-bridge 同族）。 */
+/** Собственные коды ошибок этого файла (семейство AGY_*, то же, что в agent-link / mcp-bridge). */
 export const AGY_TURN_ERROR = {
-  /** ACP 工具权限请求被拒，不能据此判断请求一定是原生能力。 */
+  /** Запрос прав на инструмент ACP отклонён; по этому нельзя утверждать, что запрос был на нативную возможность. */
   PERMISSION_DENIED: 'AGY_PERMISSION_DENIED',
-  /** agent 发起了 clientCapabilities 已关闭的原生能力请求（fs/terminal/…）。 */
+  /** agent запросил нативную возможность, отключённую в clientCapabilities (fs/terminal/…). */
   NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
-  /** 调用方 abort 导致的回合终止。 */
+  /** Ход прерван из-за abort со стороны вызывающего кода. */
   ABORTED: 'AGY_ABORTED',
-  /** agent 以 refusal 结束本轮。 */
+  /** agent завершил ход отказом (refusal). */
   REFUSED: 'AGY_AGENT_REFUSED',
-  /** 本回合没有等待回喂的 park 调用，却收到了续轮回喂请求。 */
+  /** В ходе нет park-вызова, ожидающего обратной передачи, но пришёл запрос обратной передачи продолжения. */
   NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
-  /** 官方宣告 end_turn，但没有可见文本/工具调用；不能冒充成功。 */
+  /** Официальная сторона объявила end_turn, но нет ни видимого текста, ни вызовов инструментов; выдавать это за успех нельзя. */
   EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
 } as const
 
-/** 未分类的意外状态（link 关闭、agent 异常取消等）在此码下归一。 */
+/** Некатегоризированные неожиданные состояния (закрытие link, аварийная отмена agent и т.п.) сводятся к этому коду. */
 export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
 
 type FinishChunk = Extract<StreamChunk, { type: 'finish' }>
@@ -62,62 +66,67 @@ type OpenBlock = {
   parts: string[]
 }
 
-/** ACP prompt 的 content 形状（与 SDK `PromptRequest.prompt` 对齐）。 */
+/** Форма content для prompt ACP (соответствует `PromptRequest.prompt` из SDK). */
 export type PromptContent = ContentBlock[]
 
 export interface PromptTurnOptions {
-  /** 已握手已认证的 ACP 链接。 */
+  /** Соединение ACP, прошедшее рукопожатие и аутентификацию. */
   link: AgentLink
-  /** 本回合使用的 MCP 工具桥。 */
+  /** Мост инструментов MCP, используемый в этом ходе. */
   bridge: McpToolBridge
-  /** session/prompt 的等待上限（毫秒）。 */
+  /** Предел ожидания session/prompt (мс). */
   promptTimeoutMs: number
-  /** 并发 park 的聚合窗口（毫秒）。 */
+  /** Окно агрегации одновременных park (мс). */
   parkSettleMs: number
   /**
-   * 一次性请求（标题生成、压缩）：调用方只消费 chunk，不会回喂工具结果。
-   * 这种回合里出现的工具调用必须立即失败，不能 park 等待一次永远不来的回喂
-   * ——那会让 worker 一直处于 busy，既不空闲回收也不释放池位。
+   * Разовый запрос (генерация заголовка, компактификация): вызывающий код только читает chunk
+   * и не возвращает результаты инструментов. Вызовы инструментов в таком ходе должны сразу
+   * завершаться ошибкой — park в ожидании обратной передачи, которая никогда не придёт, держал
+   * бы воркер в busy: ни возврата в простой, ни освобождения места в пуле.
    */
   oneShot?: boolean
-  /** config_option_update 的观察者（用于刷新模型目录）。 */
+  /** Наблюдатель config_option_update (для обновления каталога моделей). */
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   /**
-   * 未自然结束的回合失败/取消：由 adapter 回收受管运行时，不依赖对端实现取消。
-   * `info.clean === true` 表示 prompt 已**正常应答**的干净失败（refusal / 空回复 /
-   * 未知 stopReason）：agent 状态自洽，调用方可以复用链接而不必回收。
+   * Сбой или отмена хода, не завершившегося естественно: adapter пересоздаёт управляемый
+   * рантайм и не полагается на отмену у другой стороны. `info.clean === true` означает «чистый»
+   * сбой, при котором prompt **нормально ответил** (refusal / пустой ответ / неизвестный
+   * stopReason): состояние agent согласовано, вызывающий код может переиспользовать соединение
+   * без пересоздания.
    */
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean }): void
-  /** prompt 已应答（含取消应答）时回调；adapter 用它确认「取消是否真的生效」。 */
+  /** Обратный вызов при ответе prompt (включая ответ об отмене); adapter по нему проверяет, действительно ли сработала отмена. */
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
-  /** 尚未终止回合的一次拒绝；permission 不等于原生 fs/terminal，不能据此做身份判断。 */
+  /** Очередной отказ без завершения хода; permission не равно нативным fs/terminal, и по нему нельзя судить об идентичности. */
   onNativeRefusal?(info: { kind: 'permission' | 'request'; detail: string; count: number }): void
-  /** 固定词表的权限结构摘要；仅诊断，不作为放行依据。 */
+  /** Краткая структура прав по фиксированному словарю; только диагностика, не основание для разрешения. */
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
-  /** 仅允许私有 MCP 请求进入桥；不代表 DSH 已批准执行。 */
+  /** Разрешает войти в мост только частному запросу MCP; это не означает, что DSH одобрил исполнение. */
   onBridgePermission?(tool: string): void
   /**
-   * MCP 权限提示中的参数与目录 schema 不符（缺必填 / 出现未声明键）。仅诊断：
-   * 实际入桥时再修正别名与预检，DSH 负责最终校验；这里只含可安全回显的键名。
+   * Аргументы в запросе прав MCP не совпадают со схемой каталога (нет обязательных ключей или
+   * появились необъявленные). Только диагностика: псевдонимы исправляются и предварительная
+   * проверка выполняется при фактическом входе в мост, итоговую проверку делает DSH; здесь
+   * только имена ключей, безопасные для вывода.
    */
   onArgumentIssues?(info: { tool: string; missing: string[]; unknown: string[]; unknownCount: number }): void
 }
 
 export class PromptTurn {
-  /** ACP 会话 id。 */
+  /** Идентификатор сессии ACP. */
   readonly sessionId: string
   readonly #link: AgentLink
   readonly #bridge: McpToolBridge
   readonly #promptTimeoutMs: number
   readonly #parkSettleMs: number
-  /** 一次性请求：不接受 park，出现工具调用时立即失败而不是等一次不会来的回喂。 */
+  /** Разовый запрос: park не принимается, при вызове инструмента сразу сбой вместо ожидания обратной передачи, которая не придёт. */
   readonly #oneShot: boolean
   readonly #queue: StreamChunk[] = []
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
   #settledWaiters: Array<() => void> = []
   #onConfigOptions: ((options: readonly SessionConfigOption[]) => void) | undefined
-  /** 本回合内被拒绝的原生能力索要次数，仅用于诊断。 */
+  /** Число отклонённых запросов нативных возможностей в этом ходе; только для диагностики. */
   #nativeRefusals = 0
   #onNativeRefusal: PromptTurnOptions['onNativeRefusal']
   readonly #onPermissionDiagnostic: PromptTurnOptions['onPermissionDiagnostic']
@@ -139,7 +148,7 @@ export class PromptTurn {
   readonly #onArgumentIssues: PromptTurnOptions['onArgumentIssues']
   readonly #onTerminate: PromptTurnOptions['onTerminate']
   readonly #onPromptSettled: PromptTurnOptions['onPromptSettled']
-  /** 本轮封口不等于 ACP prompt 结束；封口后的事件留给下一次 stream 消费。 */
+  /** Закрытие хода не равно завершению prompt ACP; события после закрытия остаются для следующего чтения stream. */
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -158,29 +167,29 @@ export class PromptTurn {
     this.#onArgumentIssues = options.onArgumentIssues
   }
 
-  /** 本回合的 ACP prompt 是否已有应答；应答后无法再「在同一 prompt 内续轮」。 */
+  /** Ответил ли prompt ACP этого хода; после ответа «продолжить в том же prompt» уже нельзя. */
   get promptSettled(): boolean {
     return this.#promptSettled
   }
 
   get promptStarted(): boolean { return this.#promptStarted }
 
-  /** 本地已终止，不再允许续接；对端回收由 adapter 的屏障保证。 */
+  /** Локально уже завершено, продолжение запрещено; пересоздание у другой стороны обеспечивает барьер adapter. */
   get terminated(): boolean {
     return this.#terminated
   }
 
-  /** 本回合已交给 DSH 的工具调用（迟到调用在 resume 后才加入）。 */
+  /** Вызовы инструментов, уже переданные DSH в этом ходе (запоздавшие добавляются только после resume). */
   get parkedCalls(): readonly BridgeParkedCall[] {
     return this.#parked
   }
 
-  /** 本回合是否停在「等待 DSH 回喂工具结果」的续轮状态。 */
+  /** Находится ли ход в состоянии продолжения «ожидание результатов инструментов от DSH». */
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
 
-  /** 把 session/update 交给当前回合（由 adapter 的稳定 handler 转发）。 */
+  /** Передаёт session/update текущему ходу (пересылает стабильный handler adapter). */
   handleSessionUpdate(notification: SessionNotification): void {
     if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return
     if (this.#roundEnded) {
@@ -191,13 +200,15 @@ export class PromptTurn {
   }
 
   /**
-   * 仅私有 MCP 路由选择 allow_once，让实际 tools/call 在桥上 park；
-   * 不从权限提示合成第二次工具执行，不在这里封口或回收进程。
-   * 前提是 session/new 已移除 AGY 内置工具，且客户端 fs/terminal 已关闭。
-   * eager 工具按官方固定标题匹配目录；allow_always 从不选择。
+   * Только для частного маршрута MCP выбирается allow_once, чтобы фактический tools/call встал
+   * на park в мосте; из запроса прав не синтезируется второе исполнение инструмента, и здесь же
+   * не закрывается ход и не пересоздаётся процесс.
+   * Предпосылка: session/new уже убрал встроенные инструменты AGY, а клиентские fs/terminal
+   * отключены. eager-инструменты сопоставляются с каталогом по официальному фиксированному
+   * заголовку; allow_always не выбирается никогда.
    */
   handleRequestPermission(request: RequestPermissionRequest): RequestPermissionResponse {
-    // 迟到/外来会话的请求不能消耗当前回合的拒绝预算，也不能获准继续。
+    // Запоздавший запрос или запрос из чужой сессии не должен тратить бюджет отказов текущего хода и не может получить разрешение продолжить.
     if (request.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
@@ -216,7 +227,7 @@ export class PromptTurn {
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     this.#reportPermissionDiagnostic(request)
-    // 调用 id 同样是不可信字符串，不进入日志或错误正文。
+    // Идентификатор вызова — тоже недоверенная строка, в журнал и текст ошибки он не попадает.
     this.#recordNativeRefusal('permission', 'session/request_permission')
     return rejection
       ? { outcome: { outcome: 'selected', optionId: rejection.optionId } }
@@ -231,7 +242,7 @@ export class PromptTurn {
     }))
   }
 
-  /** 对照当前目录 schema 预检转交调用的参数键（只诊断，不改写、不拦截）。 */
+  /** Сверяет ключи аргументов переданного вызова со схемой текущего каталога (только диагностика, без изменений и блокировок). */
   #reportArgumentIssues(handoff: { name: string; arguments: string }): void {
     if (!this.#onArgumentIssues) return
     const tool = this.#bridge.toolSchemas().find((item) => item.name === handoff.name)
@@ -253,28 +264,30 @@ export class PromptTurn {
   }
 
   /**
-   * clientCapabilities 已全部关闭，因此这里出现的任何 agent→client 请求都是非预期的。
-   * 与权限询问同样处理：响应照旧由 AgentLink 回 method-not-found，本回合先继续。
+   * clientCapabilities закрыты полностью, поэтому любой запрос agent→client здесь неожидан.
+   * Обработка та же, что для запроса прав: ответ, как и раньше, даёт AgentLink
+   * (method-not-found), а ход пока продолжается.
    */
   handleUnexpectedAgentRequest(method: string): void {
     this.#recordNativeRefusal('request', method)
   }
 
-  /** 操作照常拒绝并记录，不把拒绝次数升级为整个对话失败。 */
+  /** Операция отклоняется как обычно и фиксируется; число отказов не превращается в сбой всего диалога. */
   #recordNativeRefusal(kind: 'permission' | 'request', detail: string): void {
     this.#nativeRefusals += 1
     this.#onNativeRefusal?.({ kind, detail, count: this.#nativeRefusals })
   }
 
   /**
-   * 启动 session/prompt 并驱动回合收尾（不阻塞调用方）。
-   * 调用时信号已 aborted 的请求根本不发出 prompt：无人应答的回合没有价值，
-   * 也不该在 ACP 侧留下一次无人接收的 prompt。
+   * Запускает session/prompt и ведёт ход к завершению (не блокируя вызывающий код).
+   * Если на момент вызова сигнал уже aborted, prompt вообще не отправляется: ход, который
+   * никто не ответит, бесполезен, и оставлять на стороне ACP невостребованный prompt тоже
+   * не следует.
    */
   startPrompt(content: PromptContent, signal?: AbortSignal): void {
     if (signal?.aborted) {
       this.#aborted = true
-      this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: `Antigravity ACP 回合在发起前即被调用方中止：${String(signal.reason ?? 'aborted')}` })
+      this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: `Antigravity ACP ход прерван вызывающим кодом до отправки: ${String(signal.reason ?? 'aborted')}` })
       return
     }
     this.#promptStarted = true
@@ -283,20 +296,21 @@ export class PromptTurn {
     if (signal) this.#attachAbort(signal)
   }
 
-  /** 收到 abort 信号：取消 ACP 会话当前回合并以 aborted 结束。 */
+  /** Получен сигнал abort: текущий ход сессии ACP отменяется и завершается как aborted. */
   abort(reason: string): void {
     if (this.#terminated || this.#promptSettled) return
     this.#aborted = true
-    this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: `Antigravity ACP 回合被调用方中止：${reason}` })
+    this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: `Antigravity ACP ход прерван вызывающим кодом: ${reason}` })
   }
 
-  /** 桥 park 了新调用：进入当前回合。 */
+  /** Мост поставил новый вызов на park: он входит в текущий ход. */
   handleParked(call: BridgeParkedCall): void {
     if (this.#terminated) return
     if (this.#oneShot) {
-      // 一次性请求（标题生成、压缩）的调用方不会回喂工具结果：直接把这次调用
-      // 以错误结算，让 agent 立刻拿到工具失败，而不是把 worker 永久占住。
-      this.#bridge.resetPending('本回合是一次性请求（标题/压缩），不接受工具调用')
+      // Вызывающий код разового запроса (заголовок, компактификация) не вернёт результаты
+      // инструментов: вызов сразу завершается ошибкой, чтобы agent немедленно получил сбой
+      // инструмента, а воркер не остался занятым навсегда.
+      this.#bridge.resetPending('Этот ход — разовый запрос (заголовок/компактификация), вызовы инструментов не принимаются')
       return
     }
     if (this.#roundEnded) {
@@ -305,7 +319,7 @@ export class PromptTurn {
     }
     this.#parked.push(call)
     this.#emitToolCallBlock(call)
-    // 重置聚合窗口，让同一批次里随后到达的并发调用并入同一轮。
+    // Сбрасываем окно агрегации, чтобы одновременные вызовы, пришедшие следом из той же порции, вошли в тот же ход.
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     const timer = setTimeout(() => {
       this.#parkTimer = undefined
@@ -316,11 +330,13 @@ export class PromptTurn {
   }
 
   /**
-   * 续轮复位：上一轮以 finish(tool-calls) 封口后，生产者已停摆。续轮要继续
-   * 在**同一个 ACP prompt** 内接收后续 session/update，因此重新打开队列与
-   * 回合边界，并（若给了 signal）重新挂上 abort 监听。
+   * Сброс для продолжения: после закрытия прошлого хода через finish(tool-calls) источник
+   * остановился. Продолжение должно принимать следующие session/update в **том же prompt ACP**,
+   * поэтому очередь и граница хода открываются заново, а при наличии signal снова навешивается
+   * слушатель abort.
    *
-   * 上一轮已产出的 chunk（含 finish）不会重放——续轮只交付新内容。
+   * Уже выданные chunk прошлого хода (включая finish) не повторяются — продолжение доставляет
+   * только новое содержимое.
    */
   resume(signal?: AbortSignal): void {
     this.#queue.length = 0
@@ -341,17 +357,17 @@ export class PromptTurn {
     }
   }
 
-  /** 续轮回喂：把 DSH 的 tool result 交给桥 resolve 对应的 MCP 调用。 */
+  /** Обратная передача продолжения: результат инструмента от DSH передаётся мосту для resolve соответствующего вызова MCP. */
   async deliverToolResults(results: readonly BridgeToolResult[]): Promise<void> {
     for (const result of results) {
       if (!this.#bridge.hasPending(result.callId)) {
-        throw new Error(`${AGY_TURN_ERROR.NO_PENDING_TOOL_CALL}: 本回合没有等待回喂的工具调用 ${result.callId}`)
+        throw new Error(`${AGY_TURN_ERROR.NO_PENDING_TOOL_CALL}: в этом ходе нет вызова инструмента, ожидающего обратной передачи ${result.callId}`)
       }
     }
     await this.#bridge.deliverResults(results)
   }
 
-  /** 消费者侧：取下一个 chunk；undefined 表示本轮（含 finish）已取尽。 */
+  /** Сторона потребителя: берёт следующий chunk; undefined означает, что ход (включая finish) исчерпан. */
   async nextChunk(): Promise<StreamChunk | undefined> {
     for (;;) {
       const chunk = this.#queue.shift()
@@ -361,13 +377,13 @@ export class PromptTurn {
     }
   }
 
-  /** 等待 ACP prompt 应答（测试与诊断使用）。 */
+  /** Ожидает ответа prompt ACP (используется в тестах и диагностике). */
   async settled(): Promise<void> {
     if (this.#promptSettled) return
     await new Promise<void>((resolve) => this.#settledWaiters.push(resolve))
   }
 
-  /** 释放定时器与 abort 监听（回合结束或回合被放弃时调用）。 */
+  /** Освобождает таймеры и слушатель abort (вызывается при завершении хода или при отказе от него). */
   dispose(): void {
     if (this.#parkTimer) {
       clearTimeout(this.#parkTimer)
@@ -403,16 +419,16 @@ export class PromptTurn {
   #finishWith(response: PromptResponse): void {
     const reason = this.#mapStopReason(response.stopReason)
     if (reason) {
-      // stopReason 已随响应到达（refusal / cancelled / 未知）：prompt 正常应答，
-      // 属于干净失败，链接可复用。
+      // stopReason пришёл вместе с ответом (refusal / cancelled / неизвестный): prompt ответил
+      // нормально, это «чистый» сбой, соединение можно переиспользовать.
       this.#fail(reason, true)
       return
     }
     if (response.stopReason === 'end_turn' && !this.#hasOutput) {
-      // end_turn 已应答，只是没有可见产出：同样是干净失败。
+      // end_turn получен, но видимого результата нет: это тоже «чистый» сбой.
       this.#fail({
         code: AGY_TURN_ERROR.EMPTY_RESPONSE,
-        message: 'Antigravity ACP 已结束回合，但没有返回可见文本或工具调用；本次不是成功回复',
+        message: 'Antigravity ACP завершил ход, но не вернул ни видимого текста, ни вызова инструментов; это не успешный ответ',
       }, true)
       return
     }
@@ -425,23 +441,24 @@ export class PromptTurn {
       case 'end_turn':
         return undefined
       case 'refusal':
-        return { code: AGY_TURN_ERROR.REFUSED, message: 'Antigravity ACP agent 拒绝了本轮请求（stopReason=refusal）' }
+        return { code: AGY_TURN_ERROR.REFUSED, message: 'Antigravity ACP agent отклонил запрос этого хода (stopReason=refusal)' }
       case 'cancelled':
-        return { code: AGY_TURN_UNEXPECTED, message: 'Antigravity ACP agent 在未收到调用方 abort 的情况下取消了本轮（stopReason=cancelled）' }
+        return { code: AGY_TURN_UNEXPECTED, message: 'Antigravity ACP agent отменил этот ход без abort от вызывающего кода (stopReason=cancelled)' }
       case 'max_tokens':
       case 'max_turn_requests':
-        // 截断类 stop 在 StreamChunk 词表里有专门 kind，不算失败。
+        // У отсечения по лимиту в словаре StreamChunk есть отдельный kind, сбоем оно не считается.
         this.#truncated = true
         return undefined
       default:
-        return { code: AGY_TURN_UNEXPECTED, message: `Antigravity ACP 返回未知的 stopReason: ${String(stopReason)}` }
+        return { code: AGY_TURN_UNEXPECTED, message: `Antigravity ACP вернул неизвестный stopReason: ${String(stopReason)}` }
     }
   }
 
   /**
-   * 结束本回合并以失败封口。`clean = true` 仅在 prompt 已正常应答的失败
-   * （refusal / 空回复 / 未知 stopReason）时传入：此时 agent 状态自洽，
-   * onTerminate 会带 `info.clean`，调用方可复用链接而不必回收。
+   * Завершает ход, закрывая его сбоем. `clean = true` передаётся только при сбое, когда prompt
+   * уже нормально ответил (refusal / пустой ответ / неизвестный stopReason): в этом случае
+   * состояние agent согласовано, onTerminate получает `info.clean`, и вызывающий код может
+   * переиспользовать соединение без пересоздания.
    */
   #fail(failure: LlmFailure, clean = false): void {
     if (this.#failure) return
@@ -449,8 +466,10 @@ export class PromptTurn {
     this.finishRound()
     this.dispose()
     this.#deferred = []
-    // 协作式 cancel 仅尽力发送；不能把本地 finish 当成对端已停止的证明。
-    // 即使 prompt 已超时/拒绝，仍回收连接，避免复用残留执行状态。
+    // Кооперативный cancel отправляется по мере возможности; локальный finish не доказывает,
+    // что другая сторона остановилась.
+    // Соединение пересоздаётся даже при уже истёкшем или отклонённом prompt, чтобы не
+    // переиспользовать остаточное состояние исполнения.
     this.#terminated = true
     if (!this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
     this.#onTerminate(failure.message, {
@@ -460,8 +479,9 @@ export class PromptTurn {
   }
 
   /**
-   * 结束本回合并向队列封口：先 usage 后 finish；finish 入队后生产者停止，
-   * 因此消费者不会看到 finish 之后的任何 chunk。幂等。
+   * Завершает ход и закрывает очередь: сначала usage, затем finish; после постановки finish
+   * источник останавливается, поэтому потребитель не увидит ни одного chunk после finish.
+   * Идемпотентно.
    */
   finishRound(usage?: TokenUsage): void {
     if (this.#roundEnded) return
@@ -473,7 +493,7 @@ export class PromptTurn {
     this.#wake()
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     this.#parkTimer = undefined
-    // 工具执行期间仍需响应取消；只在 ACP prompt 真正结束时移除 abort 监听。
+    // Во время исполнения инструментов отмена всё ещё должна обрабатываться; слушатель abort снимается только при фактическом завершении prompt ACP.
     if (this.#promptSettled) this.dispose()
   }
 
@@ -483,8 +503,9 @@ export class PromptTurn {
         ? { kind: 'aborted', failure: this.#failure }
         : { kind: 'error', failure: this.#failure }
     }
-    // 只在**仍有未回喂的 park** 时才是 tool-calls：续轮把结果交付后，同一批
-    // park 已经结算，本轮的结束原因回到 stop/max-tokens。
+    // Результат tool-calls бывает только при **ещё не переданных park**: после доставки
+    // результатов в продолжении та же порция park уже рассчитана, и причина завершения
+    // хода снова stop/max-tokens.
     if (this.#parked.some((call) => this.#bridge.hasPending(call.callId))) return { kind: 'tool-calls' }
     if (this.#truncated) return { kind: 'max-tokens' }
     return { kind: 'stop' }
@@ -504,16 +525,17 @@ export class PromptTurn {
         return
       }
       default:
-        // 其余 update（plan / tool_call / usage_update / mode / compaction …）
-        // 是进度或遥测信息，DSH StreamChunk 词表无对应表达；内容只存在于上面
-        // 两个 *_chunk 分支，因此这里丢弃的只有进度信息。
+        // Остальные update (plan / tool_call / usage_update / mode / compaction …) — это
+        // сведения о прогрессе или телеметрия, которым нет соответствия в словаре
+        // DSH StreamChunk; содержимое приходит только в двух ветках *_chunk выше, поэтому
+        // здесь отбрасывается лишь информация о прогрессе.
         return
     }
   }
 
   #appendText(blockType: 'text' | 'reasoning', messageId: string | undefined, content: unknown): void {
     if (content && typeof content === 'object' && 'type' in content && content.type !== 'text') {
-      this.#fail({ code: 'AGY_UNSUPPORTED_CONTENT', message: 'ACP 返回了当前 DSH 输出通道尚不能保存的非文本内容，未将二进制数据作为文字显示' })
+      this.#fail({ code: 'AGY_UNSUPPORTED_CONTENT', message: 'ACP вернул нетекстовое содержимое, которое текущий канал вывода DSH ещё не умеет сохранять; двоичные данные не показаны как текст' })
       return
     }
     const text = renderContentText(content)
@@ -544,7 +566,7 @@ export class PromptTurn {
     })
   }
 
-  /** 关闭当前打开中的 text/reasoning block（幂等）。 */
+  /** Закрывает текущий открытый block text/reasoning (идемпотентно). */
   closeOpenBlock(): void {
     const open = this.#open
     if (!open) return
@@ -559,8 +581,9 @@ export class PromptTurn {
   }
 
   #wake(): void {
-    // 必须整体换新数组：若只清空长度，捕获的局部变量与字段是同一个对象，
-    // 后面的 for…of 会遍历到空数组，等待者永远不会被唤醒。
+    // Нужно заменять массив целиком: если только обнулить длину, захваченная локальная
+    // переменная и поле останутся одним объектом, и последующий for…of пройдёт по пустому
+    // массиву — ожидающие никогда не проснутся.
     const waiters = this.#waiters
     this.#waiters = []
     for (const resolve of waiters) resolve()
@@ -583,8 +606,9 @@ function readErrorCode(error: unknown): string {
 }
 
 /**
- * 把一个 ACP ContentBlock 渲染为纯文本。
- * 输入图像通过附件服务传递；输出当前只有文本通道，非文本输出由调用方明确拒绝。
+ * Отрисовывает один ACP ContentBlock в простой текст.
+ * Входные изображения передаются через службу вложений; на выходе пока только текстовый
+ * канал, а нетекстовый вывод явно отклоняется вызывающим кодом.
  */
 function renderContentText(content: unknown): string | undefined {
   if (typeof content === 'string') return content
@@ -597,11 +621,12 @@ function renderContentText(content: unknown): string | undefined {
 }
 
 /**
- * ACP Usage → DSH TokenUsage。
+ * ACP Usage → DSH TokenUsage.
  *
- * 协议把 `PromptResponse.usage` 标为「本轮用量」（UNSTABLE），但官方
- * agy_acp_server 1.4.0 实测不返回该字段，因此本 adapter 通常不上报 usage；
- * 返回时按原值上报，不做任何估算或累计换算。
+ * Протокол помечает `PromptResponse.usage` как «расход текущего хода» (UNSTABLE), но
+ * официальный agy_acp_server 1.4.0 по результатам проверки это поле не возвращает, поэтому
+ * adapter обычно не сообщает usage; если поле пришло, оно передаётся как есть, без оценок и
+ * пересчёта накопленных значений.
  */
 export function mapUsage(usage: Usage | null | undefined): TokenUsage | undefined {
   if (!usage) return undefined

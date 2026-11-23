@@ -1,10 +1,10 @@
 /**
- * 官方 Antigravity ACP server 二进制的解析与获取。
+ * Разрешение и получение бинарника официального Antigravity ACP server.
  *
- * 解析顺序：config.binaryPath → 环境变量 AGY_ACP_BIN → 缓存目录中已下载
- * 版本 → 自动下载到缓存。所有副作用集中在文件底部的过程函数；纯函数
- * （URL 拼接、URL 校验、zip 条目校验、可执行文件挑选、缓存路径）单独导出，
- * 便于单元测试。
+ * Порядок разрешения: config.binaryPath → переменная окружения AGY_ACP_BIN → уже скачанная
+ * версия в каталоге кэша → автоматическая загрузка в кэш. Все побочные эффекты собраны в процедурных функциях в конце файла; чистые
+ * функции (сборка URL, проверка URL, проверка записей zip, выбор исполняемого файла, пути кэша) экспортируются отдельно
+ * для удобства модульных тестов.
  */
 import { createWriteStream } from 'node:fs'
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
@@ -15,62 +15,62 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import yauzl from 'yauzl'
 
-/** 默认下载的官方 server 版本（可经 config.acpVersion 配置）。 */
+/** Загружаемая по умолчанию версия официального server (настраивается через config.acpVersion). */
 export const DEFAULT_ACP_SERVER_VERSION = '1.5.2'
-/** 官方 zip 下载的整体超时（含读完响应体）。 */
+/** Общий таймаут загрузки официального zip (включая дочитывание тела ответа). */
 export const DOWNLOAD_TIMEOUT_MS = 10 * 60_000
-/** 唯一允许的下载域名。 */
+/** Единственный разрешённый домен загрузки. */
 export const DOWNLOAD_HOST_WHITELIST = 'dl.google.com'
-/** 数据缓存（模型清单等**非可执行**产物）在 DSH home 下的相对位置。 */
+/** Относительное расположение кэша данных (**не исполняемых** артефактов, например списка моделей) внутри DSH home. */
 export const CACHE_SUBPATH = ['cache', 'antigravity-acp'] as const
-/** 可执行文件安装根目录的目录名。 */
+/** Имя каталога корня установки исполняемых файлов. */
 export const INSTALL_DIR_NAME = 'dsh-antigravity-host'
 /**
- * 解压上限（压缩炸弹纵深防御）。
+ * Пределы распаковки (эшелонированная защита от zip-бомб).
  *
- * 2026-11-22 实测 dl.google.com 官方分发包 central directory 声明的解压大小：
- * - Windows x86_64：单条目最大约 156 MiB（localharness_external.exe）；
- * - macOS 两架构：单条目最大约 269 MiB；
- * - Linux 两架构：主程序 .par 为 681–890 MiB，1.4.x 两条目合计最高约 1.06 GiB。
- * 旧值 512 MiB / 1 GiB 只按 Windows/macOS 包校准，Linux 全版本（含当时默认的
- * 1.4.0）都会在写盘前被拒（issue #13）。下载源已限定 https + dl.google.com +
- * 拒绝重定向，这一层是纯纵深防御：条目数仍限 2000，单条目 1.5 GiB、总量
- * 2 GiB 相对实测最大值分别保留约 73% 与 102% 余量（1.7×–2×），同时挡住伪造
- * 的超大解压声明。
+ * Замерено 2026-11-22: объявленные в central directory официальных пакетов dl.google.com размеры распаковки:
+ * - Windows x86_64: максимум одной записи около 156 MiB (localharness_external.exe);
+ * - macOS, обе архитектуры: максимум одной записи около 269 MiB;
+ * - Linux, обе архитектуры: основной .par — 681–890 MiB, у 1.4.x сумма двух записей доходит примерно до 1.06 GiB.
+ * Старые значения 512 MiB / 1 GiB были откалиброваны только по пакетам Windows/macOS, поэтому все версии Linux (включая тогдашнюю
+ * по умолчанию 1.4.0) отклонялись до записи на диск (issue #13). Источник загрузки уже ограничен https + dl.google.com +
+ * отказом от редиректов, а этот слой — чистая эшелонированная защита: число записей по-прежнему 2000, одна запись 1.5 GiB, общий объём
+ * 2 GiB — это примерно 73% и 102% запаса над замеренными максимумами (1.7×–2×), при этом блокируются поддельные
+ * завышенные объявления распаковки.
  */
 export const MAX_EXTRACT_ENTRIES = 2_000
 export const MAX_EXTRACT_BYTES = 2 * 1_024 * 1_024 * 1_024
-/** 单个条目上限：官方最大条目是 Linux 主程序 .par（实测约 890 MiB）。 */
+/** Предел одной записи: крупнейшая официальная запись — основной .par для Linux (замерено около 890 MiB). */
 export const MAX_EXTRACT_ENTRY_BYTES = 1_536 * 1_024 * 1_024
-/** 覆盖可执行文件安装根目录的环境变量名。 */
+/** Имя переменной окружения, переопределяющей корень установки исполняемых файлов. */
 export const INSTALL_ROOT_ENV = 'AGY_ACP_HOME'
 
 /**
- * 本包原创错误码体系（AGY_*）。与协议层的 AGY_LAUNCH_FAILED 等共用前缀，
- * 便于在日志中区分归属。
+ * Система собственных кодов ошибок пакета (AGY_*). Общий префикс с AGY_LAUNCH_FAILED и подобными из протокольного слоя
+ * позволяет отличать принадлежность в журналах.
  */
 export const AGY_BINARY_ERROR = {
-  /** URL 不满足 https + dl.google.com 白名单。 */
+  /** URL не проходит белый список https + dl.google.com. */
   BLOCKED_URL: 'AGY_DOWNLOAD_BLOCKED',
-  /** 服务器返回 3xx 重定向；安全策略要求拒绝且不跟随。 */
+  /** Сервер вернул 3xx-редирект; политика безопасности требует отказа без перехода. */
   REDIRECT_REFUSED: 'AGY_DOWNLOAD_REDIRECT_REFUSED',
-  /** 下载返回非 2xx（非 3xx）状态。 */
+  /** Загрузка вернула статус не 2xx (и не 3xx). */
   BAD_STATUS: 'AGY_DOWNLOAD_BAD_STATUS',
-  /** 流式下载中途失败：断网、超时或写盘错误。 */
+  /** Потоковая загрузка прервалась: обрыв сети, таймаут или ошибка записи. */
   TRANSFER_FAILED: 'AGY_DOWNLOAD_TRANSFER_FAILED',
-  /** zip 条目路径不安全（绝对路径、穿越、盘符等）。 */
+  /** Небезопасный путь записи zip (абсолютный путь, выход из каталога, буква диска и т.п.). */
   UNSAFE_ENTRY: 'AGY_UNSAFE_ZIP_ENTRY',
-  /** zip 内找不到可执行文件等结构异常。 */
+  /** Структурная аномалия zip, например отсутствие исполняемого файла. */
   ARCHIVE_LAYOUT: 'AGY_ARCHIVE_LAYOUT',
-  /** zip 打开或读取失败。 */
+  /** Не удалось открыть или прочитать zip. */
   ARCHIVE_READ: 'AGY_ARCHIVE_READ',
-  /** zip 条目数或解压后大小超过上限（压缩炸弹防护）。 */
+  /** Число записей zip или размер после распаковки превысил предел (защита от zip-бомб). */
   ARCHIVE_TOO_LARGE: 'AGY_ARCHIVE_TOO_LARGE',
-  /** 所有解析顺序都未找到二进制且未启用自动下载。 */
+  /** Ни один шаг разрешения не дал бинарник, а автозагрузка отключена. */
   BINARY_MISSING: 'AGY_BINARY_MISSING',
-  /** 当前平台/架构无法映射出已知的下载坐标。 */
+  /** Для текущей платформы и архитектуры нет известных координат загрузки. */
   PLATFORM_UNSUPPORTED: 'AGY_PLATFORM_UNSUPPORTED',
-  /** 可执行文件落在 Low 强制完整性目录：进程会被降权，官方 server 必然挂死。 */
+  /** Исполняемый файл лежит в каталоге с мандатной меткой Low: процесс получит пониженные права, и официальный server точно зависнет. */
   LOW_INTEGRITY: 'AGY_BINARY_LOW_INTEGRITY',
 } as const
 
@@ -87,12 +87,12 @@ export class AgyBinaryError extends Error {
 
 export type AcpPlatform = 'windows' | 'darwin' | 'linux'
 export type AcpArch = 'x86_64' | 'aarch64'
-/** posix = darwin / linux（可执行文件挑选规则一致）。 */
+/** posix = darwin / linux (правила выбора исполняемого файла совпадают). */
 export type ExecutableFlavor = 'windows' | 'posix'
 
-/** 发行布局在 1.4.0–1.5.2 全平台实测一致：macOS/Linux 入口为 agy_acp_server.par，
- * Windows 为 agy_acp_server.exe，zip 内均为主程序与 localharness_external[.exe]
- * 两个条目。该表描述命名与入口，不宣称每个版本的协议行为都已实机验证。
+/** Раскладка поставки на 1.4.0–1.5.2 по всем платформам замерена одинаковой: точка входа macOS/Linux — agy_acp_server.par,
+ * Windows — agy_acp_server.exe, в zip всегда основной файл и localharness_external[.exe]
+ * (две записи). Таблица описывает имена и точки входа и не утверждает, что протокольное поведение каждой версии проверено на живом оборудовании.
  */
 export const ACP_DISTRIBUTIONS = {
   windows: { directory: 'windows', executable: 'agy_acp_server.exe', defaultArgs: [] },
@@ -101,9 +101,9 @@ export const ACP_DISTRIBUTIONS = {
 } as const
 
 /**
- * 与主程序同目录、由主程序在 session/new 时拉起的 posix 辅助程序。
- * 解压不还原 zip 中的 Unix 权限位，它落盘后是 0644，缺执行位时官方进程以
- * `PermissionError: [Errno 13]` 失败，JSON-RPC 只回 `Internal error`（issue #3）。
+ * Вспомогательная posix-программа в одном каталоге с основной, которую та запускает при session/new.
+ * Распаковка не восстанавливает Unix-биты прав из zip, файл ложится с 0644, и без бита выполнения официальный процесс падает с
+ * `PermissionError: [Errno 13]`, а JSON-RPC отвечает только `Internal error` (issue #3).
  */
 export const POSIX_HELPER_EXECUTABLES = ['localharness_external'] as const
 
@@ -111,38 +111,38 @@ export function defaultAgentArgs(platform: NodeJS.Platform = process.platform): 
   return platform === 'linux' ? [...ACP_DISTRIBUTIONS.linux.defaultArgs] : []
 }
 
-/** 拼接官方下载 URL，架构命名与本地 Node 架构名称分开处理。 */
+/** Собирает официальный URL загрузки; именование архитектур отделено от имён архитектур локального Node. */
 export function resolveDownloadUrl(
   platform: AcpPlatform,
   arch: AcpArch,
   version: string = DEFAULT_ACP_SERVER_VERSION,
 ): string {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, 'ACP 版本号格式无效')
+    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, 'Недопустимый формат номера версии ACP')
   }
   const distribution = ACP_DISTRIBUTIONS[platform]
   const publishedArch = arch === 'aarch64' ? 'arm64' : 'x86_64'
   return `https://${DOWNLOAD_HOST_WHITELIST}/agy-extensions/releases/${distribution.directory}/agy-acp-server-${version}-${platform}-${publishedArch}.zip`
 }
 
-/** 校验下载 URL：仅 https + 白名单域名，其余一律拒绝。 */
+/** Проверяет URL загрузки: только https + домен из белого списка, остальное отклоняется. */
 export function assertDownloadUrl(url: string): URL {
   let parsed: URL
   try {
     parsed = new URL(url)
   } catch (cause) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, `下载 URL 无法解析: ${url}`, { cause })
+    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, `Не удаётся разобрать URL загрузки: ${url}`, { cause })
   }
   if (parsed.protocol !== 'https:') {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, `仅允许 https 下载，拒绝: ${parsed.protocol}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, `Разрешена только загрузка по https, отклонено: ${parsed.protocol}`)
   }
   if (parsed.hostname !== DOWNLOAD_HOST_WHITELIST) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, `仅允许 ${DOWNLOAD_HOST_WHITELIST} 域，拒绝: ${parsed.hostname}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, `Разрешён только домен ${DOWNLOAD_HOST_WHITELIST}, отклонено: ${parsed.hostname}`)
   }
   return parsed
 }
 
-/** downloadBinary 可注入的最小 HTTP 响应形状（结构化，便于测试伪造）。 */
+/** Минимальная форма HTTP-ответа для downloadBinary (структурная, удобная для подделки в тестах). */
 export interface HttpResponseLike {
   ok: boolean
   status: number
@@ -155,33 +155,33 @@ export type FetchLike = (
   init: { redirect: 'manual'; signal?: AbortSignal },
 ) => Promise<HttpResponseLike>
 
-/** 执行下载请求并校验安全策略（白名单域名、https、拒绝 3xx 重定向、2xx 状态）。 */
+/** Выполняет запрос загрузки и проверяет политику безопасности (домен из белого списка, https, отказ от 3xx, статус 2xx). */
 async function fetchDownloadResponse(
   url: string,
   options: { fetchImpl?: FetchLike; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<HttpResponseLike> {
   assertDownloadUrl(url)
   const doFetch: FetchLike = options.fetchImpl ?? ((url2, init) => fetch(url2, init))
-  // 整体超时：无超时的 fetch 在网络挂住时会让首轮对话永远等下去（连同 single-flight
-  // 汇聚的所有并发回合）。调用方的 signal（卸载取消）与超时任一触发都中止。
+  // Общий таймаут: fetch без таймаута при зависшей сети заставит первый диалог ждать вечно (вместе со всеми
+  // конкурентными ходами, собранными single-flight). Прерывание происходит при любом из событий: signal вызывающего (отмена при выгрузке) или таймаут.
   const timeout = AbortSignal.timeout(options.timeoutMs ?? DOWNLOAD_TIMEOUT_MS)
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
   const response = await doFetch(url, { redirect: 'manual', signal })
   if (response.status >= 300 && response.status < 400) {
     throw new AgyBinaryError(
       AGY_BINARY_ERROR.REDIRECT_REFUSED,
-      `下载返回重定向 ${response.status}，安全策略拒绝跟随: ${url}`,
+      `Загрузка вернула редирект ${response.status}, политика безопасности запрещает переход: ${url}`,
     )
   }
   if (!response.ok) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.BAD_STATUS, `下载失败，HTTP ${response.status}: ${url}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.BAD_STATUS, `Загрузка не удалась, HTTP ${response.status}: ${url}`)
   }
   return response
 }
 
 /**
- * 下载二进制到内存。redirect 显式设为 'manual'，任何 3xx 都视为错误——
- * 官方分发应直链；重定向意味着 URL 失效或被劫持，不跟随。
+ * Загружает бинарник в память. redirect явно задан как 'manual', любой 3xx считается ошибкой —
+ * официальная поставка должна отдаваться прямой ссылкой; редирект означает недействительный или перехваченный URL, и переход не выполняется.
  */
 export async function downloadBinary(
   url: string,
@@ -192,9 +192,9 @@ export async function downloadBinary(
 }
 
 /**
- * 流式下载二进制并直接写入指定文件路径。
- * 若 response.body 提供可读流则以管道直写，避免将 ~100MB 的 zip 整包载入 V8 堆内存；
- * 若未提供流（如测试用 arrayBuffer 替身）则回退到 arrayBuffer 写入。
+ * Потоково загружает бинарник сразу в указанный файл.
+ * Если response.body даёт читаемый поток, данные пишутся через pipeline, чтобы не грузить zip ~100 МБ целиком в кучу V8;
+ * если потока нет (например, заглушка на arrayBuffer в тестах), выполняется запись из arrayBuffer.
  */
 export async function downloadBinaryToFile(
   url: string,
@@ -208,59 +208,59 @@ export async function downloadBinaryToFile(
       await pipeline(nodeStream, createWriteStream(destPath))
       return
     } catch (error) {
-      // body 已经被流式读取消费，再调 `response.arrayBuffer()` 只会抛
-      // 「Body is unusable」，把断网/超时/写盘失败的真实原因盖掉。直接上报。
+      // body уже вычитано потоком, поэтому повторный `response.arrayBuffer()` только бросит
+      // «Body is unusable» и скроет реальную причину сбоя сети, таймаута или записи. Сообщаем напрямую.
       throw new AgyBinaryError(
         AGY_BINARY_ERROR.TRANSFER_FAILED,
-        `下载中断（${url}）：${error instanceof Error ? error.message : String(error)}`,
+        `Загрузка прервана (${url}): ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       )
     }
   }
-  // 没有可读流（测试替身或探针响应）时才走整包读取。
+  // Чтение целиком выполняется только когда читаемого потока нет (заглушка в тестах или пробный ответ).
   const bytes = new Uint8Array(await response.arrayBuffer())
   await writeFile(destPath, bytes)
 }
 
 /**
- * 校验单个 zip 条目路径，返回规范化的 POSIX 相对路径（目录条目保留尾随 `/`）。
+ * Проверяет путь одной записи zip и возвращает нормализованный относительный POSIX-путь (у записей-каталогов сохраняется завершающий `/`).
  *
- * 拒绝：空路径、反斜杠分隔、绝对路径、Windows 盘符、`.`/`..` 段、中间空段。
- * 放行：以 `/` 结尾的**目录条目**（`dir/`、`dir/sub/`）——它们是合法的 zip
- * 布局（yauzl 的 validateFileName 同样接受），其尾随斜杠只是「这是目录」的
- * 标记，不构成路径穿越或绝对路径；解压时按目录创建。
+ * Отклоняются: пустой путь, разделитель-обратная косая, абсолютный путь, буква диска Windows, сегменты `.` и `..`, пустой сегмент внутри.
+ * Допускаются: **записи-каталоги** с завершающим `/` (`dir/`, `dir/sub/`) — это законная раскладка
+ * zip (её принимает и validateFileName в yauzl), завершающая косая черта лишь помечает «это каталог»
+ * и не образует выхода из каталога или абсолютного пути; при распаковке создаётся каталог.
  */
 export function validateZipEntryPath(entryName: string): string {
   if (entryName.length === 0) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, 'zip 条目路径为空')
+    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, 'Путь записи zip пуст')
   }
   if (entryName.includes('\\')) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `zip 条目含反斜杠分隔符（Windows 路径注入嫌疑）: ${entryName}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `Запись zip содержит разделитель-обратную косую (подозрение на инъекцию пути Windows): ${entryName}`)
   }
   if (entryName.startsWith('/')) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `zip 条目为绝对路径: ${entryName}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `Запись zip содержит абсолютный путь: ${entryName}`)
   }
   if (/^[A-Za-z]:/.test(entryName)) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `zip 条目含 Windows 盘符: ${entryName}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `Запись zip содержит букву диска Windows: ${entryName}`)
   }
   const isDirectory = entryName.endsWith('/')
-  // 目录条目：只在末尾允许一个空段（`dir//` 这类畸形写法仍会在下面的循环里被拒）。
+  // Запись-каталог: пустой сегмент допускается только в конце (`dir//` всё равно отклонится в цикле ниже).
   const segments = isDirectory ? entryName.split('/').slice(0, -1) : entryName.split('/')
   if (segments.length === 0) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `zip 条目含非法段（空/./..）: ${entryName}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `Запись zip содержит недопустимый сегмент (пустой/./..): ${entryName}`)
   }
   for (const segment of segments) {
     if (segment === '' || segment === '.' || segment === '..') {
-      throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `zip 条目含非法段（空/./..）: ${entryName}`)
+      throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `Запись zip содержит недопустимый сегмент (пустой/./..): ${entryName}`)
     }
   }
   return isDirectory ? `${segments.join('/')}/` : segments.join('/')
 }
 
 /**
- * 从已校验的相对条目列表里挑出 ACP server 可执行文件。
- * 优先只接受官方入口名，兼容旧版 hyphen 拼写。挑选必须确定性：取路径深度最小、
- * 同深度取字典序最小。找不到抛 AGY_ARCHIVE_LAYOUT。
+ * Выбирает исполняемый файл ACP server из списка проверенных относительных записей.
+ * Предпочтение отдаётся официальным именам точки входа с поддержкой старого написания через дефис. Выбор детерминирован: минимальная глубина пути,
+ * при равной глубине — лексикографически меньший. Если не найдено, бросается AGY_ARCHIVE_LAYOUT.
  */
 export function pickExecutablePath(entries: readonly string[], flavor: ExecutableFlavor): string {
   const candidates = entries.filter((entry) => {
@@ -272,7 +272,7 @@ export function pickExecutablePath(entries: readonly string[], flavor: Executabl
   if (candidates.length === 0) {
     throw new AgyBinaryError(
       AGY_BINARY_ERROR.ARCHIVE_LAYOUT,
-      `zip 内未找到 ACP server 可执行文件（flavor=${flavor}，条目数=${entries.length}）`,
+      `В zip не найден исполняемый файл ACP server (flavor=${flavor}, число записей=${entries.length})`,
     )
   }
   const depth = (entry: string): number => entry.split('/').length
@@ -282,19 +282,19 @@ export function pickExecutablePath(entries: readonly string[], flavor: Executabl
     .at(0)!
 }
 
-/** 解压目标子目录名（限定在版本缓存目录内）。 */
+/** Имя подкаталога распаковки (внутри каталога кэша версии). */
 export function extractDirName(version: string): string {
   return `extract-${version}`
 }
 
 /**
- * 解析缓存根目录（**只放数据，不放可执行文件**）。优先 $DSH_HOME（宿主注入的
- * 环境变量）；缺失时回退到用户 home 下的 `.dsh`（与 DSH 默认 home 布局一致，
- * 注释性回退而非承诺）；两者都不可用则退到系统临时目录，保证本插件在无
- * DSH_HOME 的开发环境也能运行。
+ * Разрешает корень кэша (**только данные, без исполняемых файлов**). Приоритет у $DSH_HOME (переменная,
+ * которую внедряет хост); если её нет — откат к `.dsh` в home пользователя (совпадает с раскладкой home DSH по умолчанию,
+ * это пояснительный откат, а не обещание); если недоступны оба — системный временный каталог, чтобы плагин работал и в среде разработки
+ * без DSH_HOME.
  *
- * 注意：目录树可能带 Low 强制完整性标签，因此**可执行文件绝不能装在这里**，
- * 见 {@link resolveInstallRoot}。
+ * Внимание: дерево каталогов может нести мандатную метку Low, поэтому **исполняемые файлы сюда ставить нельзя**,
+ * см. {@link resolveInstallRoot}.
  */
 export function resolveCacheDir(
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -312,21 +312,21 @@ export function resolveCacheDir(
 }
 
 /**
- * 解析**可执行文件**安装根目录——刻意不放在 `$DSH_HOME` 之下。
+ * Разрешает корень установки **исполняемых файлов** — намеренно не внутри `$DSH_HOME`.
  *
- * ## 为什么必须离开 DSH home
+ * ## Почему необходимо выйти из DSH home
  *
- * DSH 把 `$DSH_HOME`（默认 `~/.dsh`）整棵树显式标成 **Low 强制完整性**
- * （`icacls` 可见 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`，属沙箱地基），
- * 新建文件一律继承该标签；而 Windows 在创建进程时**会采用映像文件的强制完整性
- * 标签**。于是装在 `~/.dsh` 下的官方 exe 只能以 LOW 运行，受 MIC「禁止向上写」
- * 约束，写不进中等完整性的 `~/.gemini/antigravity-acp/`——官方 server 保存凭据用的
- * `tempfile.NamedTemporaryFile` 会因此在 `PermissionError` 上无限重试，
- * `session/new` 永不返回（2026-10-16 实测定位，详见 `integrity.ts`）。
+ * DSH явно помечает всё дерево `$DSH_HOME` (по умолчанию `~/.dsh`) как **низкий мандатный уровень целостности**
+ * (`icacls` показывает `Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)`, это основа песочницы),
+ * новые файлы наследуют эту метку; а Windows при создании процесса **применяет мандатную метку
+ * целостности файла образа**. Поэтому официальный exe в `~/.dsh` может работать только с LOW, подчиняясь правилу MIC «запись вверх запрещена»,
+ * и не может писать в `~/.gemini/antigravity-acp/` среднего уровня целостности — из-за этого
+ * `tempfile.NamedTemporaryFile`, которым официальный server сохраняет учётные данные, бесконечно повторяет попытку на `PermissionError`,
+ * и `session/new` никогда не возвращает ответ (замерено и локализовано 2026-10-16, подробности в `integrity.ts`).
  *
- * 因此安装根默认取用户级应用数据目录（Windows: `%LOCALAPPDATA%`；
- * POSIX: `$XDG_CACHE_HOME` 或 `~/.cache`），它们不在 Low 标签树内。
- * 可用 `AGY_ACP_HOME` 或配置项 `binaryPath` 覆盖。
+ * Поэтому корень установки по умолчанию берётся из пользовательского каталога данных приложений (Windows: `%LOCALAPPDATA%`;
+ * POSIX: `$XDG_CACHE_HOME` или `~/.cache`), они не входят в дерево с меткой Low.
+ * Переопределяется через `AGY_ACP_HOME` или параметр `binaryPath`.
  */
 export function resolveInstallRoot(
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -351,16 +351,16 @@ export function resolveInstallRoot(
   }
 }
 
-/** 版本缓存目录与其解压子目录。 */
+/** Каталог кэша версии и его подкаталог распаковки. */
 export function versionCachePaths(cacheDir: string, version: string): { versionDir: string; extractDir: string } {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, 'ACP 版本号格式无效')
+    throw new AgyBinaryError(AGY_BINARY_ERROR.BLOCKED_URL, 'Недопустимый формат номера версии ACP')
   }
   const versionDir = join(cacheDir, version)
   return { versionDir, extractDir: join(versionDir, extractDirName(version)) }
 }
 
-/** 运行代码与可执行文件同属用户级安装根，禁止放回 Low 标签的数据缓存树。 */
+/** Рабочий код и исполняемые файлы принадлежат пользовательскому корню установки; возвращать их в дерево кэша данных с меткой Low запрещено. */
 export function resolveRuntimeRoot(
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -376,7 +376,7 @@ export interface RuntimeDirectory { path: string; root: string; ownerId: string 
 export type RuntimeDirectoryLease = RuntimeDirectory
 export type ProcessLiveness = (pid: number) => boolean | undefined | Promise<boolean | undefined>
 
-/** 只把 ESRCH 视为死亡；权限不足、PID 复用或任何未知状态均保留文件。 */
+/** Признаком смерти считается только ESRCH; при нехватке прав, переиспользовании PID или любом неизвестном состоянии файл сохраняется. */
 export function isProcessAlive(pid: number): boolean | undefined {
   try { process.kill(pid, 0); return true } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH' ? false : undefined
@@ -401,7 +401,7 @@ async function readDirectoryOwner(path: string): Promise<DirectoryOwner | undefi
   } catch { return undefined }
 }
 
-/** 创建一次启动独占的目录。调用方需在 spawn 前检查 Windows 完整性标签。 */
+/** Создаёт каталог, выделенный одному запуску. Вызывающий до spawn проверяет метку целостности Windows. */
 export async function createRuntimeDirectory(options: { root?: string; ownerPid?: number } = {}): Promise<RuntimeDirectory> {
   const requestedRoot = resolve(options.root ?? resolveRuntimeRoot())
   await mkdir(requestedRoot, { recursive: true, mode: 0o700 })
@@ -425,17 +425,17 @@ async function isOwnedDirectChild(path: string, root: string, prefix: string): P
   } catch { return false }
 }
 
-/** 仅在关联子进程已确认退出后调用；ownerId 防止清除后来替换的目录。 */
+/** Вызывать только после подтверждённого выхода связанного дочернего процесса; ownerId защищает от удаления позже подменённого каталога. */
 export async function releaseRuntimeDirectory(lease: RuntimeDirectory): Promise<void> {
   if (!(await isOwnedDirectChild(lease.path, lease.root, 'instance-'))) return
   const owner = await readDirectoryOwner(lease.path)
   if (owner?.id !== lease.ownerId) return
-  // 先记下由 waitForExit 证实的退出事实，删除受文件锁阻塞时可在后续启动重试。
+  // Сначала фиксируется подтверждённый waitForExit факт выхода: если удаление заблокировано файлом, повтор выполнится при следующем запуске.
   await writeFile(join(lease.path, OWNER_FILE), JSON.stringify({ ...owner, state: 'exited' }), { encoding: 'utf8', mode: 0o600 })
   await rm(lease.path, { recursive: true, force: true, maxRetries: 2 })
 }
 
-/** 仅重试已经明确记录子进程退出的目录。宿主死亡不代表其所有后代已停止。 */
+/** Повторяет попытку только для каталогов с явно зафиксированным выходом дочернего процесса. Смерть хоста не означает остановку всех его потомков. */
 export async function cleanupStaleRuntimeDirectories(
   root: string = resolveRuntimeRoot(),
 ): Promise<number> {
@@ -453,33 +453,33 @@ export async function cleanupStaleRuntimeDirectories(
   return removed
 }
 
-/** PyInstaller onefile 的解压目录前缀。 */
+/** Префикс каталога распаковки PyInstaller onefile. */
 export const PYI_TEMP_PREFIX = '_MEI'
-/** 旧 API 保留的常量；不再用年龄判断运行目录能否安全删除。 */
+/** Константа, сохранённая ради старого API; возраст больше не определяет безопасность удаления рабочего каталога. */
 export const PYI_TEMP_MAX_AGE_MS = 3_600_000
 
 /**
- * @deprecated 旧版共享 _MEI 无所有权记录，不能安全自动清理。
- * 新运行目录通过 cleanupStaleRuntimeDirectories 清理。
+ * @deprecated у старых общих _MEI нет записи о владельце, безопасная автоочистка невозможна.
+ * Новые рабочие каталоги очищаются через cleanupStaleRuntimeDirectories.
  */
 export async function cleanupStalePyiTempDirs(
   _dir: string,
   _options: { maxAgeMs?: number; now?: () => number } = {},
 ): Promise<number> {
-  // 旧版共享 _MEI 目录没有进程所有权记录；年龄无法证明进程已死，禁止自动删除。
+  // У старых общих каталогов _MEI нет записи о владельце процесса; возраст не доказывает смерть процесса, поэтому автоудаление запрещено.
   return 0
 }
 
-/** 下载解压暂存目录前缀。 */
+/** Префикс временного каталога загрузки и распаковки. */
 export const STAGING_DIR_PREFIX = '.staging-'
-/** 判定暂存目录「陈旧」的默认阈值（1 小时）。 */
+/** Порог по умолчанию, после которого временный каталог считается «устаревшим» (1 час). */
 export const STAGING_MAX_AGE_MS = 3_600_000
 
 /**
- * 清理下载或解压过程中因强杀/异常中断而残留的陈旧 `.staging-*` 目录。
- * 遍历指定目录自身及其直接子目录（如 `<installRoot>/<version>/.staging-*`）。
- * 仅删除有所有权记录、宿主 PID 已确认死亡且 mtime 超过阈值的目录。
- * 旧版未记录 owner 的目录保留，避免干扰仍在执行的安装。
+ * Убирает устаревшие каталоги `.staging-*`, оставшиеся после принудительного завершения или сбоя при загрузке или распаковке.
+ * Обходятся указанный каталог и его непосредственные подкаталоги (например, `<installRoot>/<version>/.staging-*`).
+ * Удаляются только каталоги с записью о владельце, подтверждённо мёртвым PID хоста и mtime старше порога.
+ * Каталоги старого формата без owner сохраняются, чтобы не мешать идущей установке.
  */
 export async function cleanupStaleStagingDirs(
   dir: string,
@@ -502,7 +502,7 @@ export async function cleanupStaleStagingDirs(
           removed += 1
         }
       } catch {
-        // 忽略删除失败
+        // Сбой удаления игнорируется
       }
     } else {
       const subdir = join(dir, entry.name)
@@ -519,7 +519,7 @@ export async function cleanupStaleStagingDirs(
             removed += 1
           }
         } catch {
-          // 忽略删除失败
+          // Сбой удаления игнорируется
         }
       }
     }
@@ -528,9 +528,9 @@ export async function cleanupStaleStagingDirs(
 }
 
 /**
- * Node 的 process.platform / process.arch → 下载坐标映射。
- * 未映射组合抛 AGY_PLATFORM_UNSUPPORTED（用户可用 binaryPath/AGY_ACP_BIN
- * 或 AGY_ACP_URL 覆盖，而不是让我们猜测 URL）。
+ * Отображение process.platform / process.arch Node → координаты загрузки.
+ * Комбинация без отображения бросает AGY_PLATFORM_UNSUPPORTED (пользователь может задать binaryPath или AGY_ACP_BIN
+ * либо AGY_ACP_URL, а не мы будем угадывать URL).
  */
 export function mapNodePlatform(platform: NodeJS.Platform, arch: string): { platform: AcpPlatform; arch: AcpArch } {
   const mappedPlatform: AcpPlatform | undefined =
@@ -539,13 +539,13 @@ export function mapNodePlatform(platform: NodeJS.Platform, arch: string): { plat
   if (!mappedPlatform || !mappedArch) {
     throw new AgyBinaryError(
       AGY_BINARY_ERROR.PLATFORM_UNSUPPORTED,
-      `未知平台组合 ${platform}/${arch}；请用 binaryPath 或 AGY_ACP_BIN 手动指定二进制`,
+      `Неизвестная комбинация платформы ${platform}/${arch}; укажите бинарник вручную через binaryPath или AGY_ACP_BIN`,
     )
   }
   return { platform: mappedPlatform, arch: mappedArch }
 }
 
-/** posix 解压产物补执行位：主程序与同目录的辅助程序（存在且为普通文件时）。 */
+/** Дополняет бит выполнения у продуктов распаковки posix: основной и вспомогательные программы в том же каталоге (если существуют и являются обычными файлами). */
 export async function ensureExecutable(
   file: string,
   flavor: ExecutableFlavor,
@@ -559,26 +559,26 @@ export async function ensureExecutable(
       if (info?.isFile()) await chmodImpl(helper, 0o755)
     }
   } else {
-    // windows 无需额外操作；存在性检查交给调用方。
+    // В Windows дополнительных действий не нужно; проверка существования — на стороне вызывающего.
     await access(file)
   }
 }
 
-/** 解压上限；默认取文件顶部常量，测试可注入小值验证守卫本身。 */
+/** Пределы распаковки; по умолчанию берутся константы из начала файла, в тестах можно внедрить малые значения и проверить сам страж. */
 export interface ExtractLimits {
   maxEntries?: number
   maxTotalBytes?: number
   maxEntryBytes?: number
 }
 
-/** 用 yauzl 把 zip 安全解到 destDir；返回全部已校验的相对条目路径。 */
+/** Безопасно распаковывает zip в destDir через yauzl; возвращает все проверенные относительные пути записей. */
 export async function extractZipSafely(zipPath: string, destDir: string, limits: ExtractLimits = {}): Promise<readonly string[]> {
   const maxEntries = limits.maxEntries ?? MAX_EXTRACT_ENTRIES
   const maxTotalBytes = limits.maxTotalBytes ?? MAX_EXTRACT_BYTES
   const maxEntryBytes = limits.maxEntryBytes ?? MAX_EXTRACT_ENTRY_BYTES
   const zip = await new Promise<yauzl.ZipFile>((resolveOpen, rejectOpen) => {
     yauzl.open(zipPath, { lazyEntries: true, autoClose: true }, (error, file) => {
-      if (error) rejectOpen(new AgyBinaryError(AGY_BINARY_ERROR.ARCHIVE_READ, `无法打开 zip: ${zipPath}`, { cause: error }))
+      if (error) rejectOpen(new AgyBinaryError(AGY_BINARY_ERROR.ARCHIVE_READ, `Не удаётся открыть zip: ${zipPath}`, { cause: error }))
       else resolveOpen(file!)
     })
   })
@@ -588,8 +588,8 @@ export async function extractZipSafely(zipPath: string, destDir: string, limits:
   try {
     for (;;) {
       const entry = await new Promise<yauzl.Entry | null>((resolveNext, rejectNext) => {
-        // 每次读取只挂一条 entry/error/end 监听，settle 后立即摘除：条目很多时
-        // 累积监听器会触发 MaxListenersExceededWarning，并让旧条目的事件重复结算。
+        // На каждое чтение вешается одна пара entry/error/end, снимаемая сразу после settle: при большом числе записей
+        // накопленные слушатели вызвали бы MaxListenersExceededWarning и повторные расчёты по старым записям.
         let settled = false
         const cleanup = (): void => {
           zip.removeListener('entry', onEntry)
@@ -603,16 +603,16 @@ export async function extractZipSafely(zipPath: string, destDir: string, limits:
           run()
         }
         const onEntry = (e: yauzl.Entry): void => settleOnce(() => resolveNext(e))
-        // yauzl 自身也会对恶意 fileName 报 error（absolute path / invalid
-        // relative path / invalid characters in fileName）；统一映射为
-        // UNSAFE_ENTRY，与我们的条目校验共用一个错误码。
+        // Сам yauzl тоже сообщает error на вредоносный fileName (absolute path / invalid
+        // relative path / invalid characters in fileName); всё это отображается в
+        // UNSAFE_ENTRY с общим кодом ошибки для нашей проверки записей.
         const onError = (error: Error): void => settleOnce(() => {
           const message = error instanceof Error ? error.message : String(error)
           const unsafe = /fileName|relative path|absolute path/.test(message)
           rejectNext(
             new AgyBinaryError(
               unsafe ? AGY_BINARY_ERROR.UNSAFE_ENTRY : AGY_BINARY_ERROR.ARCHIVE_READ,
-              `读取 zip 条目失败: ${zipPath}`,
+              `Не удалось прочитать запись zip: ${zipPath}`,
               { cause: error },
             ),
           )
@@ -624,43 +624,43 @@ export async function extractZipSafely(zipPath: string, destDir: string, limits:
         zip.readEntry()
       })
       if (!entry) break
-      // 上限判定先于任何写盘：解压炸弹必须在产生磁盘副作用之前拦住。
+      // Проверка пределов выполняется до любой записи на диск: zip-бомба должна быть остановлена до побочных эффектов.
       entryCount += 1
       if (entryCount > maxEntries) {
         throw new AgyBinaryError(
           AGY_BINARY_ERROR.ARCHIVE_TOO_LARGE,
-          `zip 条目数超过上限 ${maxEntries}：${zipPath}`,
+          `Число записей zip превысило предел ${maxEntries}: ${zipPath}`,
         )
       }
       const declared = entry.uncompressedSize
       if (declared > maxEntryBytes) {
         throw new AgyBinaryError(
           AGY_BINARY_ERROR.ARCHIVE_TOO_LARGE,
-          `zip 条目声明大小超过上限 ${maxEntryBytes} 字节：${entry.fileName}`,
+          `Объявленный размер записи zip превысил предел ${maxEntryBytes} байт: ${entry.fileName}`,
         )
       }
       totalBytes += declared
       if (totalBytes > maxTotalBytes) {
         throw new AgyBinaryError(
           AGY_BINARY_ERROR.ARCHIVE_TOO_LARGE,
-          `zip 解压后总大小超过上限 ${maxTotalBytes} 字节：${zipPath}`,
+          `Общий размер после распаковки zip превысил предел ${maxTotalBytes} байт: ${zipPath}`,
         )
       }
       const safeRelative = validateZipEntryPath(entry.fileName)
-      // 双保险：join 后的绝对路径必须仍限定在 destDir 内。
+      // Двойная страховка: абсолютный путь после join обязан оставаться внутри destDir.
       const target = resolve(destDir, safeRelative)
       if (target !== normalize(destDir) && !target.startsWith(normalize(destDir) + sep)) {
-        throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `zip 条目逃出解压目录: ${entry.fileName}`)
+        throw new AgyBinaryError(AGY_BINARY_ERROR.UNSAFE_ENTRY, `Запись zip выходит за пределы каталога распаковки: ${entry.fileName}`)
       }
       if (entry.fileName.endsWith('/')) {
         await mkdir(target, { recursive: true })
         continue
       }
       await mkdir(dirname(target), { recursive: true })
-      // 中央目录里声明的 uncompressedSize 可以撒谎（zip 允许缺失/伪造）。
-      // 当前 yauzl 默认开启 validateEntrySizes，声明不符会在流内就报错，所以
-      // 正常情况下走不到这里的上限；它守的是「该校验被关掉或换实现」的纵深，
-      // 以及单条目合规但累计超限时必须按实际字节即时中止。
+      // Объявленный в central directory uncompressedSize может лгать (zip допускает отсутствие и подделку).
+      // Сейчас yauzl по умолчанию включает validateEntrySizes, и несовпадение объявления ловится в потоке, поэтому
+      // в норме до предела здесь дело не доходит; он страхует случай «проверку отключили или заменили реализацию»,
+      // а также мгновенную остановку по фактическим байтам, когда одна запись в норме, но суммарный предел превышен.
       let written = 0
       const budget = Math.min(maxEntryBytes, maxTotalBytes - (totalBytes - declared))
       const guard = new Transform({
@@ -669,7 +669,7 @@ export async function extractZipSafely(zipPath: string, destDir: string, limits:
           if (written > budget) {
             callback(new AgyBinaryError(
               AGY_BINARY_ERROR.ARCHIVE_TOO_LARGE,
-              `zip 条目实际大小超过上限 ${budget} 字节：${entry.fileName}`,
+              `Фактический размер записи zip превысил предел ${budget} байт: ${entry.fileName}`,
             ))
             return
           }
@@ -679,18 +679,18 @@ export async function extractZipSafely(zipPath: string, destDir: string, limits:
       await new Promise<void>((resolveWrite, rejectWrite) => {
         zip.openReadStream(entry, (error, stream) => {
           if (error || !stream) {
-            rejectWrite(new AgyBinaryError(AGY_BINARY_ERROR.ARCHIVE_READ, `读取条目内容失败: ${entry.fileName}`, { cause: error }))
+            rejectWrite(new AgyBinaryError(AGY_BINARY_ERROR.ARCHIVE_READ, `Не удалось прочитать содержимое записи: ${entry.fileName}`, { cause: error }))
             return
           }
-          // yauzl 的 openReadStream 产出 node Readable；经 guard 后写盘。
+          // openReadStream у yauzl даёт node Readable; запись на диск идёт через guard.
           pipeline(stream, guard, createWriteStream(target))
-            // 把预检时按「声明值」记的账改成「实际写出值」：声明偏大时不把没写出的
-            // 字节算作已用，避免后续条目被虚假的累计量挤掉。夹到非负，防止异常
-            // 时序下 totalBytes 漂成负数后反过来放宽上限。
+            // Учёт по «объявленному значению» на предварительной проверке заменяется фактически записанным: если объявление завышено,
+            // незаписанные байты не считаются использованными, и следующие записи не вытесняются фиктивным объёмом. Значение ограничивается снизу нулём, чтобы totalBytes
+            // при аномальном порядке не ушёл в минус и не ослабил предел.
             .then(() => { totalBytes = Math.max(0, totalBytes - declared + written); resolveWrite() })
             .catch((cause) => rejectWrite(cause instanceof AgyBinaryError
               ? cause
-              : new AgyBinaryError(AGY_BINARY_ERROR.ARCHIVE_READ, `写出条目失败: ${entry.fileName}`, { cause })))
+              : new AgyBinaryError(AGY_BINARY_ERROR.ARCHIVE_READ, `Не удалось записать запись: ${entry.fileName}`, { cause })))
         })
       })
       extracted.push(safeRelative)
@@ -702,31 +702,31 @@ export async function extractZipSafely(zipPath: string, destDir: string, limits:
 }
 
 export interface AgentBinaryResolution {
-  /** 可直接交给 ctx.subprocess 的可执行文件路径。 */
+  /** Путь исполняемого файла, который можно передать ctx.subprocess. */
   executablePath: string
-  /** 命中来源：手动配置 / 环境变量 / 缓存 / 自动下载。 */
+  /** Источник: ручная настройка, переменная окружения, кэш или автозагрузка. */
   source: 'config' | 'env' | 'cache' | 'download'
-  /** 下载缓存中的版本号（手动路径时为 undefined）。 */
+  /** Номер версии в кэше загрузки (для ручного пути undefined). */
   version?: string
-  /** 官方未提供校验和，这里永远如实为 false，不得伪造为 true。 */
+  /** Официальная сторона не публикует контрольную сумму, поэтому здесь всегда честно false и подделывать true нельзя. */
   checksumVerified: false
 }
 
 export interface AgentBinaryOptions {
-  /** 用户显式配置的二进制路径，最高优先级。 */
+  /** Явно заданный пользователем путь к бинарнику, высший приоритет. */
   binaryPath?: string
-  /** 是否允许自动下载（默认 true）。 */
+  /** Разрешена ли автозагрузка (по умолчанию true). */
   autoDownload?: boolean
-  /** 目标版本（默认 1.5.2）。 */
+  /** Целевая версия (по умолчанию 1.5.2). */
   version?: string
-  /** 下载 URL 覆盖（未验证平台组合的逃生门；仍受域名白名单约束）。 */
+  /** Переопределение URL загрузки (лазейка для непроверенных комбинаций платформ; белый список домена всё равно действует). */
   downloadUrl?: string
   fetchImpl?: FetchLike
   signal?: AbortSignal
   env?: Readonly<Record<string, string | undefined>>
-  /** 安装根目录覆盖；默认 {@link resolveInstallRoot}（**不是** DSH home）。 */
+  /** Переопределение корня установки; по умолчанию {@link resolveInstallRoot} (**не** DSH home). */
   cacheDir?: string
-  /** 平台覆写供离线发行表测试；正常调用使用 process.platform/arch。 */
+  /** Переопределение платформы для тестов офлайн-таблицы поставки; в обычных вызовах используется process.platform/arch. */
   platform?: NodeJS.Platform
   arch?: string
 }
@@ -742,7 +742,7 @@ async function fileExists(path: string): Promise<boolean> {
 
 async function findExtractedExecutable(extractDir: string, flavor: ExecutableFlavor): Promise<string | undefined> {
   if (!(await fileExists(extractDir))) return undefined
-  // 扫描解压目录（浅层递归足够：官方 zip 最多一层目录）。
+  // Обход каталога распаковки (неглубокой рекурсии достаточно: в официальном zip максимум один уровень каталогов).
   const walk = async (dir: string, prefix: string): Promise<string[]> => {
     const items = await readdir(dir, { withFileTypes: true })
     const files: string[] = []
@@ -763,19 +763,19 @@ async function findExtractedExecutable(extractDir: string, flavor: ExecutableFla
 }
 
 /**
- * 完整解析顺序。下载阶段：先落 `<versionDir>/agy-acp-server.zip.tmp`，
- * 成功后原子重命名，失败清理临时残留；解压先在临时目录进行，全部成功
- * 后重命名进 extract 目录，保证缓存状态始终自洽。
+ * Полный порядок разрешения. Загрузка: сначала пишется `<versionDir>/agy-acp-server.zip.tmp`,
+ * при успехе выполняется атомарное переименование, при сбое временный остаток убирается; распаковка идёт сначала во временный каталог, и только после полного успеха
+ * переименовывается в каталог extract, чтобы состояние кэша всегда было согласованным.
  */
 export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promise<AgentBinaryResolution> {
   const env = options.env ?? process.env
   const version = options.version ?? DEFAULT_ACP_SERVER_VERSION
-  // 安装根目录取用户级应用数据目录，**不是** DSH home：后者带 Low 完整性标签，
-  // 会把进程降成 LOW 并导致 session/new 静默挂死（见 resolveInstallRoot 注释）。
+  // Корень установки — пользовательский каталог данных приложений, **не** DSH home: у последнего метка целостности Low,
+  // она понизит процесс до LOW и приведёт к тихому зависанию session/new (см. комментарий у resolveInstallRoot).
   const cacheDir = options.cacheDir ?? resolveInstallRoot(env)
   if (options.binaryPath && options.binaryPath.trim().length > 0) {
     if (!(await fileExists(options.binaryPath))) {
-      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `config.binaryPath 不存在: ${options.binaryPath}`)
+      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `config.binaryPath не существует: ${options.binaryPath}`)
     }
     return { executablePath: resolve(options.binaryPath), source: 'config', checksumVerified: false }
   }
@@ -783,7 +783,7 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
   const envPath = env.AGY_ACP_BIN
   if (envPath && envPath.trim().length > 0) {
     if (!(await fileExists(envPath))) {
-      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `环境变量 AGY_ACP_BIN 指向的文件不存在: ${envPath}`)
+      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `Файл, указанный переменной окружения AGY_ACP_BIN, не существует: ${envPath}`)
     }
     return { executablePath: resolve(envPath), source: 'env', checksumVerified: false }
   }
@@ -802,11 +802,11 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
   if (!autoDownload) {
     throw new AgyBinaryError(
       AGY_BINARY_ERROR.BINARY_MISSING,
-      `未找到 ACP server 二进制（binaryPath 未配置、AGY_ACP_BIN 未设置、缓存无 ${version} 版本）且 autoDownload=false`,
+      `Бинарник ACP server не найден (binaryPath не настроен, AGY_ACP_BIN не задан, в кэше нет версии ${version}), а autoDownload=false`,
     )
   }
 
-  // URL 覆盖仅供未验证平台组合使用；无论来源都过域名白名单。
+  // Переопределение URL предназначено только для непроверенных комбинаций платформ; любой источник проходит белый список домена.
   const url = options.downloadUrl ?? env.AGY_ACP_URL ?? resolveDownloadUrl(platform, arch, version)
   await mkdir(versionDir, { recursive: true })
   const staging = await mkdtemp(join(versionDir, '.staging-'))
@@ -822,14 +822,14 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
     try {
       await rename(stagingExtract, finalExtract)
     } catch (error) {
-      // 另一个宿主可能刚提交了同版本；不得删除它正在使用的完整产物。
+      // Другой хост мог только что зафиксировать ту же версию; удалять его рабочий полный артефакт нельзя.
       const winner = await findExtractedExecutable(finalExtract, flavor)
       if (winner) {
         await ensureExecutable(winner, flavor)
         return { executablePath: winner, source: 'cache', version, checksumVerified: false }
       }
-      // 只有「目标已存在」这一类可自愈的失败才清掉旧目录重试：权限、跨设备
-      // 重命名、路径过长等错误把目录删掉再重试只会吞掉真实原因。
+      // Повтор с очисткой старого каталога допускается только для самоустранимого сбоя «цель уже существует»: при ошибках прав,
+      // переименования между устройствами или слишком длинного пути удаление каталога скроет реальную причину.
       const code = (error as NodeJS.ErrnoException | null)?.code
       if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error
       await rm(finalExtract, { recursive: true, force: true })
@@ -839,7 +839,7 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
     await ensureExecutable(executablePath, flavor)
     return { executablePath, source: 'download', version, checksumVerified: false }
   } finally {
-    // 失败/成功都要清掉暂存残渣（zip 临时文件与可能的半成品）。
+    // Остатки временного каталога (временный zip и возможный брак) убираются и при сбое, и при успехе.
     await rm(staging, { recursive: true, force: true }).catch(() => undefined)
   }
 }

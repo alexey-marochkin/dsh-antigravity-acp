@@ -1,18 +1,18 @@
 /**
- * 让插件自己发出的 HTTPS 请求（二进制下载、OAuth 换发、Cloud Code Assist 额度）
- * 也走插件配置的 `proxyUrl`。
+ * Направляет собственные HTTPS-запросы плагина (загрузка бинарника, обновление OAuth, квота Cloud Code Assist)
+ * через настроенный в плагине `proxyUrl`.
  *
- * 背景：Node 的 `fetch` 不读 `HTTP_PROXY`。宿主（dsh-http-proxy）只按**启动环境**
- * 给全局 undici dispatcher 装代理；插件设置页里填的 `proxyUrl` 此前只传给了子进程，
- * 插件自身的 `fetch` 完全没用上——直连不通 Google 的机器上，下载与换发会一直挂着。
+ * Контекст: `fetch` Node не читает `HTTP_PROXY`. Хост (dsh-http-proxy) ставит прокси глобальному undici dispatcher
+ * только по **окружению запуска**; `proxyUrl` из настроек плагина раньше передавался только дочернему процессу,
+ * а собственный `fetch` плагина его не использовал — на машинах без прямого доступа к Google загрузка и обновление зависали.
  *
- * 显式配置代理时，依赖加载、协议或连接失败均报错，不退回其它出口。
- * 只有未配置代理或目标明确在 bypass 列表时使用宿主 fetch。
+ * При явно настроенном прокси ошибки загрузки зависимости, протокола или соединения сообщаются без отката на другой выход.
+ * Хостовый fetch используется только когда прокси не настроен или цель явно в списке bypass.
  */
 import type { ResolvedProxy } from './proxy-env.js'
 import { ProxyConfigError } from './proxy-env.js'
 
-/** 只描述用到的 undici 面，避免依赖其类型。 */
+/** Описывает только используемую часть API undici, чтобы не зависеть от её типов. */
 export interface UndiciLike {
   ProxyAgent: new (options: { uri: string; token?: string; username?: string; password?: string }) => { close?(): Promise<void>; destroy?(): Promise<void> }
   fetch: (input: string, init?: Record<string, unknown>) => Promise<Response>
@@ -22,9 +22,9 @@ export type ManagedFetch = typeof fetch & { close(): Promise<void> }
 export const PROXY_CLOSE_TIMEOUT_MS = 2_000
 
 export interface ProxiedFetchDeps {
-  /** 加载 undici；失败返回 undefined。测试注入替身。 */
+  /** Загружает undici; при сбое undefined. В тестах подставляется заглушка. */
   loadUndici?: () => Promise<UndiciLike | undefined>
-  /** 直连/宿主路由所用的 fetch；默认全局 fetch。 */
+  /** fetch для прямого или хостового маршрута; по умолчанию глобальный fetch. */
   fallback?: typeof fetch
 }
 
@@ -38,14 +38,14 @@ async function defaultLoadUndici(): Promise<UndiciLike | undefined> {
   }
 }
 
-/** undici 8 支持 SOCKS5，域名由代理解析，因此 socks5h 可映射到 socks5。 */
+/** undici 8 поддерживает SOCKS5, домен разрешает прокси, поэтому socks5h можно сводить к socks5. */
 function isSupportedProxy(url: string): boolean {
   return /^(https?|socks5h?):\/\//i.test(url)
 }
 
 /**
- * 排除列表匹配：精确主机、`*.x` / `.x` 后缀。CIDR 等复杂写法不支持（这里的目标
- * 只有固定的 Google 域名，列表主要用来放行 loopback）。
+ * Сопоставление со списком исключений: точный хост, суффиксы `*.x` / `.x`. Сложные формы вроде CIDR не поддерживаются (здесь цели —
+ * только фиксированные домены Google, список служит в основном для разрешения loopback).
  */
 export function matchesBypass(hostname: string, bypass: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
@@ -53,7 +53,7 @@ export function matchesBypass(hostname: string, bypass: string): boolean {
     let entry = raw.trim().toLowerCase()
     if (!entry) continue
     if (entry === '*') return true
-    // 不把 IPv6 的最后一段误当成端口；有端口的 IPv6 必须带方括号。
+    // Не принимать последний сегмент IPv6 за порт; IPv6 с портом обязан быть в квадратных скобках.
     if (entry.startsWith('[')) entry = /^\[([^\]]+)\](?::\d+)?$/.exec(entry)?.[1] ?? entry
     else if (entry.split(':').length === 2) entry = entry.replace(/:\d+$/, '')
     if (entry === host) return true
@@ -69,13 +69,13 @@ export function createLiveProxiedFetch(readProxy: () => ResolvedProxy | undefine
   const routes = new Map<string, ManagedFetch>()
   let closed = false
   const request: typeof fetch = (input, init) => {
-    if (closed) return Promise.reject(new ProxyConfigError('代理传输已关闭；请求未发送'))
+    if (closed) return Promise.reject(new ProxyConfigError('Передача через прокси закрыта; запрос не отправлен'))
     let proxy: ResolvedProxy | undefined
     try {
       proxy = readProxy()
     } catch (error) {
-      // readProxy 会按当前设置重新解析；地址被改坏时按 fetch 契约返回 rejected
-      // promise 而不是同步抛，避免调用方在 `.catch()` 上拿到 undefined。
+      // readProxy переразбирает текущие настройки; при испорченном адресе по контракту fetch возвращается отклонённый
+      // promise, а не синхронный бросок, чтобы вызывающий не получил undefined в `.catch()`.
       return Promise.reject(error)
     }
     const key = JSON.stringify(proxy ?? null)
@@ -95,17 +95,17 @@ export function createLiveProxiedFetch(readProxy: () => ResolvedProxy | undefine
 export function createProxiedFetch(proxy: ResolvedProxy | undefined, deps: ProxiedFetchDeps = {}): ManagedFetch {
   const fallback = deps.fallback ?? ((input, init) => globalThis.fetch(input, init))
   if (!proxy) return Object.assign(((input, init) => fallback(input, init)) as typeof fetch, { close: async () => undefined })
-  if (!isSupportedProxy(proxy.url)) throw new ProxyConfigError('插件请求支持 HTTP、HTTPS、SOCKS5 代理；不支持 SOCKS4')
+  if (!isSupportedProxy(proxy.url)) throw new ProxyConfigError('Запросы плагина поддерживают прокси HTTP, HTTPS, SOCKS5; SOCKS4 не поддерживается')
   const load = deps.loadUndici ?? defaultLoadUndici
   let closed = false
   let prepared: Promise<{ undici: UndiciLike; agent: { close?(): Promise<void>; destroy?(): Promise<void> } }> | undefined
   const prepare = (): NonNullable<typeof prepared> => {
     prepared ??= load().catch(() => undefined).then((undici) => {
-      if (!undici) throw new ProxyConfigError('无法加载代理传输依赖 undici；请求未发送，请重新安装插件')
+      if (!undici) throw new ProxyConfigError('Не удалось загрузить зависимость передачи через прокси undici; запрос не отправлен, переустановите плагин')
       try {
         const uri = new URL(proxy.url)
         if (uri.protocol === 'socks5h:') uri.protocol = 'socks5:'
-        // SOCKS5 认证由 undici 从 URL 中读取，不使用 HTTP Proxy-Authorization。
+        // Аутентификацию SOCKS5 undici берёт из URL и не использует HTTP Proxy-Authorization.
         if (uri.protocol === 'socks5:') return { undici, agent: new undici.ProxyAgent({
           uri: uri.href, username: decodeURIComponent(uri.username), password: decodeURIComponent(uri.password),
         }) }
@@ -116,23 +116,23 @@ export function createProxiedFetch(proxy: ResolvedProxy | undefined, deps: Proxi
         uri.password = ''
         return { undici, agent: new undici.ProxyAgent({ uri: uri.href, ...(token ? { token } : {}) }) }
       } catch {
-        throw new ProxyConfigError('无法初始化代理传输；请求未发送，请检查代理设置')
+        throw new ProxyConfigError('Не удалось инициализировать передачу через прокси; запрос не отправлен, проверьте настройки прокси')
       }
     })
     return prepared
   }
   const doFetch: typeof fetch = async (input, init) => {
-    if (closed) throw new ProxyConfigError('代理传输已关闭；请求未发送')
+    if (closed) throw new ProxyConfigError('Передача через прокси закрыта; запрос не отправлен')
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     let hostname = ''
     try {
       hostname = new URL(url).hostname
     } catch {
-      throw new ProxyConfigError('请求地址无效；请求未发送')
+      throw new ProxyConfigError('Адрес запроса недопустим; запрос не отправлен')
     }
     if (matchesBypass(hostname, proxy.bypass)) return fallback(input, init)
     const route = await prepare()
-    if (closed) throw new ProxyConfigError('代理传输已关闭；请求未发送')
+    if (closed) throw new ProxyConfigError('Передача через прокси закрыта; запрос не отправлен')
     const requestInit = input instanceof Request ? {
       method: input.method, headers: input.headers, body: input.body,
       signal: input.signal, redirect: input.redirect, credentials: input.credentials,
@@ -148,7 +148,7 @@ export function createProxiedFetch(proxy: ResolvedProxy | undefined, deps: Proxi
       const stop = (async () => {
         const route = await prepared?.catch(() => undefined)
         if (!route) return
-        // close() 等待消费完响应体；错误状态响应通常尚未消费，必须主动销毁连接。
+        // close() ждёт полного вычитывания тела; тело ответа с ошибкой обычно не вычитано, поэтому соединение уничтожается явно.
         await (route.agent.destroy ? route.agent.destroy() : route.agent.close?.())
       })()
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -156,7 +156,7 @@ export function createProxiedFetch(proxy: ResolvedProxy | undefined, deps: Proxi
         await Promise.race([
           stop,
           new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new ProxyConfigError('代理连接回收超时')), PROXY_CLOSE_TIMEOUT_MS)
+            timer = setTimeout(() => reject(new ProxyConfigError('Таймаут освобождения прокси-соединения')), PROXY_CLOSE_TIMEOUT_MS)
           }),
         ])
       } finally {

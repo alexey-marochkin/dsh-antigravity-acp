@@ -1,16 +1,20 @@
 /**
- * 模型目录的用户设置：显示开关、默认思考档位、显示名覆盖与官方模型 ID 映射。
+ * Пользовательские настройки каталога моделей: видимость, уровень рассуждений по умолчанию,
+ * переопределение отображаемого имени и сопоставление с официальным ID модели.
  *
- * 设计边界（与 ACP v1 契约对齐）：
- * - 目录条目只来自会话 `configOptions` 与官方 CLI 的只读清单，用户设置**不新增**
- *   自造模型，只作用于已观测到的条目；映射的 `target` 仍由官方 agent 判定是否
- *   接受，未登记 ID 不会被这里静默改写成别的模型。
- * - 停用是「不列入选择器」，不是删除目录条目：已知模型的显示名、上下文容量与
- *   路由仍保留，避免重新启用时退回裸 ID。
- * - 默认档位只决定**未显式选择**思考强度时的路由结果；DSH 思考强度菜单的选择
- *   始终优先。
+ * Границы решения (в согласии с контрактом ACP v1):
+ * - Записи каталога приходят только из `configOptions` сессии и списка официального CLI,
+ *   доступного только для чтения; пользовательские настройки **не добавляют** собственных
+ *   моделей и действуют только на наблюдаемые записи; принимает ли официальный agent
+ *   `target` сопоставления, решает он сам, а незарегистрированный ID здесь молча не
+ *   подменяется другой моделью.
+ * - Отключение — это «не показывать в селекторе», а не удаление записи каталога: отображаемое
+ *   имя, ёмкость контекста и маршрут известной модели сохраняются, чтобы при повторном
+ *   включении не возвращаться к голому ID.
+ * - Уровень по умолчанию определяет маршрут только при **отсутствии явного выбора** уровня
+ *   рассуждений; выбор в меню уровня рассуждений DSH всегда имеет приоритет.
  *
- * 本模块只有纯函数，无 IO。
+ * Модуль содержит только чистые функции, без IO.
  */
 import type { ModelOverride } from '../settings.js'
 
@@ -20,7 +24,7 @@ export interface ModelCapacity {
   maxOutputTokens?: number
 }
 
-/** 与 runtime/agy-cli.ts 的档位顺序一致（弱 → 强）。 */
+/** Порядок уровней совпадает с runtime/agy-cli.ts (слабый → сильный). */
 export type ModelEffort = 'low' | 'medium' | 'high'
 const EFFORTS: readonly ModelEffort[] = ['low', 'medium', 'high']
 
@@ -40,8 +44,9 @@ export interface ModelSetting {
 }
 
 /**
- * 把配置里的原始记录收敛成可用设置：非法档位、空串与非对象条目一律丢弃，
- * 不让一份手写配置让整个目录失败。
+ * Сводит исходные записи конфигурации к пригодным настройкам: недопустимые уровни, пустые
+ * строки и не-объектные записи отбрасываются, чтобы ручная правка конфигурации не валила
+ * весь каталог.
  */
 export function normalizeModelSettings(input: unknown): Map<string, ModelSetting> {
   const settings = new Map<string, ModelSetting>()
@@ -62,18 +67,19 @@ export function normalizeModelSettings(input: unknown): Map<string, ModelSetting
   return settings
 }
 
-/** 该模型的显示设置；未配置时返回启用且不带覆盖项。 */
+/** Настройки отображения этой модели; без конфигурации возвращается включённая запись без переопределений. */
 export function modelSettingFor(settings: ReadonlyMap<string, ModelSetting>, id: string): ModelSetting {
   return settings.get(id) ?? { enabled: true }
 }
 
-/** 是否列入 DSH 模型选择器。 */
+/** Показывать ли модель в селекторе моделей DSH. */
 export function modelVisible(settings: ReadonlyMap<string, ModelSetting>, id: string): boolean {
   return modelSettingFor(settings, id).enabled
 }
 
 /**
- * 应用显示名覆盖；停用不影响调用，因此本函数只处理名称，不做过滤。
+ * Применяет переопределение отображаемого имени; отключение на вызовы не влияет, поэтому
+ * функция работает только с именем и ничего не фильтрует.
  */
 export function modelDisplayName(settings: ReadonlyMap<string, ModelSetting>, id: string, fallback: string): string {
   const name = modelSettingFor(settings, id).name
@@ -81,18 +87,19 @@ export function modelDisplayName(settings: ReadonlyMap<string, ModelSetting>, id
 }
 
 /**
- * 决定写入 ACP 的官方模型 ID。
+ * Определяет официальный ID модели для записи в ACP.
  *
- * 顺序：显式 `target` 映射 → 家族 + 档位路由（`route` 回调）。
- * 档位取「本次显式选择」优先，其次该模型的默认档位，最后交给路由回调决定默认。
+ * Порядок: явное сопоставление `target` → маршрутизация по семейству и уровню (обратный вызов
+ * `route`). Уровень берётся из явного выбора текущего запроса, затем из уровня модели по
+ * умолчанию, а окончательный вариант по умолчанию определяет обратный вызов маршрута.
  */
 export function resolveModelTarget(options: {
   settings: ReadonlyMap<string, ModelSetting>
-  /** DSH 请求里的路由键（家族 id 或完整档位 id）。 */
+  /** Ключ маршрутизации в запросе DSH (id семейства или полный id уровня). */
   model: string
-  /** 本次显式选择的思考强度；未选择时为 undefined。 */
+  /** Явно выбранный в этом запросе уровень рассуждений; при отсутствии выбора — undefined. */
   effort?: ModelEffort
-  /** 未给出映射与档位时的官方路由结果。 */
+  /** Официальный результат маршрутизации, когда нет ни сопоставления, ни уровня. */
   route(tier: ModelEffort | undefined): string
 }): string {
   const setting = modelSettingFor(options.settings, options.model)
@@ -100,7 +107,7 @@ export function resolveModelTarget(options: {
   return options.route(options.effort ?? setting.effort)
 }
 
-/** 模型条目的原始记录（目录观测或 CLI 清单）；只保留需要的字段。 */
+/** Исходная запись модели (наблюдение каталога или список CLI); сохраняются только нужные поля. */
 export interface CatalogRow {
   id: string
   name: string
@@ -108,9 +115,11 @@ export interface CatalogRow {
 }
 
 /**
- * 折叠后的目录条目套用用户设置：显示名覆盖 + 隐藏停用项。
+ * Применяет пользовательские настройки к свёрнутым записям каталога: переопределение
+ * отображаемого имени и скрытие отключённых записей.
  *
- * 停用的条目仍然参与家族档位折叠（在调用方完成），这里只决定最终列表。
+ * Отключённые записи всё равно участвуют в свёртке уровней семейства (её выполняет
+ * вызывающий код), здесь определяется только итоговый список.
  */
 export function applyModelSettings(
   settings: ReadonlyMap<string, ModelSetting>,

@@ -1,10 +1,10 @@
 /**
- * 代理模式工具 schema 的本地 `$ref` 展开。
+ * Развёртывание локальных `$ref` в schema инструментов режима прокси.
  *
- * DSH 的工具参数会带同一个 schema 内部的本地引用（JSON Pointer 或
- * `$defs` 名字）。上游（Antigravity / Code Assist）不接受引用，而把节点
- * 原样丢过去会让参数结构整个消失；magpie 的直连实现为同一问题写了展开
- * （其 issue #4561）。这里锁住展开、回退与循环引用的边界。
+ * Параметры инструментов DSH несут локальные ссылки внутри одной schema (JSON Pointer или
+ * имена `$defs`). Вышестоящая сторона (Antigravity / Code Assist) ссылки не принимает, а передача узла
+ * как есть приводит к полной потере структуры параметров; в прямой реализации magpie для той же проблемы сделано развёртывание
+ * (их issue #4561). Здесь закрепляются границы развёртывания, откатов и циклических ссылок.
  */
 import { describe, expect, it } from 'vitest'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -20,8 +20,8 @@ function propertiesOf(parameters: Record<string, unknown>): Record<string, Recor
   return parameters.properties as Record<string, Record<string, unknown>>
 }
 
-describe('代理模式工具 schema 的本地 $ref', () => {
-  it('JSON Pointer 引用展开成真实结构，而不是空对象', () => {
+describe('Локальный $ref в schema инструментов режима прокси', () => {
+  it('Ссылка JSON Pointer разворачивается в реальную структуру, а не в пустой объект', () => {
     const parameters = declarations({
       type: 'object',
       properties: {
@@ -35,7 +35,7 @@ describe('代理模式工具 schema 的本地 $ref', () => {
     expect(target.required).toEqual(['path'])
   })
 
-  it('$defs 名字引用同样展开', () => {
+  it('Ссылка по имени из $defs тоже разворачивается', () => {
     const parameters = declarations({
       type: 'object',
       $defs: { Point: { type: 'object', properties: { x: { type: 'number' } } } },
@@ -44,18 +44,18 @@ describe('代理模式工具 schema 的本地 $ref', () => {
     expect(Object.keys(propertiesOf(propertiesOf(parameters).origin!))).toEqual(['x'])
   })
 
-  it('引用节点的 description 覆盖被引用节点', () => {
+  it('description ссылающегося узла перекрывает описание целевого', () => {
     const parameters = declarations({
       type: 'object',
       properties: {
-        a: { $ref: '#/properties/b', description: '调用方说明' },
-        b: { type: 'string', description: '定义处说明' },
+        a: { $ref: '#/properties/b', description: 'Описание вызывающей стороны' },
+        b: { type: 'string', description: 'Описание в определении' },
       },
     })
-    expect(propertiesOf(parameters).a!.description).toBe('调用方说明')
+    expect(propertiesOf(parameters).a!.description).toBe('Описание вызывающей стороны')
   })
 
-  it('循环引用不会无限展开（形状说不清时按 string）', () => {
+  it('Циклическая ссылка не разворачивается бесконечно (при неясной форме — string)', () => {
     const parameters = declarations({
       type: 'object',
       properties: { node: { $ref: '#/properties/node' } },
@@ -63,7 +63,7 @@ describe('代理模式工具 schema 的本地 $ref', () => {
     expect(propertiesOf(parameters).node!.type).toBe('string')
   })
 
-  it('解析不到的引用不抛错，退化成 string', () => {
+  it('Неразрешимая ссылка не даёт ошибку и деградирует до string', () => {
     const parameters = declarations({
       type: 'object',
       properties: { missing: { $ref: '#/properties/nope' } },
@@ -71,7 +71,7 @@ describe('代理模式工具 schema 的本地 $ref', () => {
     expect(propertiesOf(parameters).missing).toMatchObject({ type: 'string' })
   })
 
-  it('$ref 别名链一路解到真实结构', () => {
+  it('Цепочка псевдонимов $ref разворачивается до реальной структуры', () => {
     const parameters = declarations({
       type: 'object',
       $defs: { A: { $ref: '#/$defs/B' }, B: { type: 'object', properties: { path: { type: 'string' } } } },
@@ -80,7 +80,7 @@ describe('代理模式工具 schema 的本地 $ref', () => {
     expect(Object.keys(propertiesOf(propertiesOf(parameters).target!))).toEqual(['path'])
   })
 
-  it('$ref 的兄弟键（nullable）不丢', () => {
+  it('Соседние ключи $ref (nullable) не теряются', () => {
     const parameters = declarations({
       type: 'object',
       $defs: { P: { type: 'object', properties: { x: { type: 'number' } } } },
@@ -89,15 +89,15 @@ describe('代理模式工具 schema 的本地 $ref', () => {
     expect(propertiesOf(parameters).point).toMatchObject({ type: 'object', nullable: true })
   })
 
-  it('空 enum 不会出现在发出的 schema 里', () => {
+  it('Пустой enum не попадает в отправляемую schema', () => {
     const parameters = declarations({ type: 'string', enum: [] })
     expect(parameters.enum).toBeUndefined()
     expect(parameters.type).toBe('string')
   })
 })
 
-describe('对象节点带兄弟 union', () => {
-  it('主 Schema 的字段优先，同时补充只在分支定义的字段', () => {
+describe('Узел объекта с соседним union', () => {
+  it('Поля основной Schema приоритетны, а поля, определённые только в ветвях, дополняются', () => {
     const schema = declarations({
       type: 'object', properties: { count: { type: 'integer' }, forbidden: false },
       oneOf: [{ properties: { count: { type: 'string' }, forbidden: { type: 'string' }, label: { type: 'string' } } }],
@@ -105,8 +105,8 @@ describe('对象节点带兄弟 union', () => {
     expect(propertiesOf(schema)).toEqual({ count: { type: 'integer' }, label: { type: 'string' } })
   })
 
-  it('保留 object 与 properties，丢弃只表达字段互斥的 oneOf', () => {
-    // magpie issue #4046 的复现形态：oneOf 的两个分支都只有 required/not。
+  it('object и properties сохраняются, а oneOf, выражающий лишь взаимоисключение полей, отбрасывается', () => {
+    // Форма воспроизведения issue #4046 в magpie: обе ветви oneOf содержат только required/not.
     const parameters = declarations({
       type: 'object',
       properties: { pattern: { type: 'string' }, cursor: { type: 'string' } },
@@ -120,16 +120,16 @@ describe('对象节点带兄弟 union', () => {
     expect(parameters.anyOf).toBeUndefined()
   })
 
-  it('纯类型联合会按形状回退到 string（不向上游发 anyOf）', () => {
+  it('Объединение чистых типов по форме откатывается к string (anyOf вышестоящей стороне не отправляется)', () => {
     const parameters = declarations({ anyOf: [{ type: 'string' }, { type: 'number' }] })
     expect(parameters.anyOf).toBeUndefined()
-    // 工具参数的根按参考实现一定是 object（isRoot → object）。
+    // Корень параметров инструмента по эталонной реализации всегда object (isRoot → object).
     expect(parameters.type).toBe('object')
   })
 })
 
-describe('节点类型推断（items / properties 优先）', () => {
-  it('未类型化但带 items 的数组是 array，不是从 enum 推出的 string', () => {
+describe('Определение типа узла (приоритет items / properties)', () => {
+  it('Массив без типа, но с items — это array, а не string, выведенная из enum', () => {
     const parameters = declarations({
       type: 'object',
       properties: {
@@ -145,7 +145,7 @@ describe('节点类型推断（items / properties 优先）', () => {
     expect(props.plain!.type).toBe('string')
   })
 
-  it('显式 type 也向 items / properties 让位', () => {
+  it('Явный type тоже уступает items / properties', () => {
     const parameters = declarations({
       type: 'object',
       properties: {
@@ -159,7 +159,7 @@ describe('节点类型推断（items / properties 优先）', () => {
     expect(props.word!.properties).toMatchObject({ q: { type: 'string' } })
   })
 
-  it('空数组元素类型被补成 string，且 description 不丢', () => {
+  it('Тип элемента пустого массива дополняется до string, description не теряется', () => {
     const parameters = declarations({
       type: 'object',
       properties: { batch: { type: 'array' }, items: { type: 'array', description: 'topics' } },
@@ -170,7 +170,7 @@ describe('节点类型推断（items / properties 优先）', () => {
     expect(props.items!.description).toBe('topics')
   })
 
-  it('空串与纯空白不算有效枚举值，数字 0 仍保留', () => {
+  it('Пустая строка и одни пробелы не считаются допустимыми значениями enum, число 0 сохраняется', () => {
     const blank = declarations({ type: 'string', enum: ['', ' '] })
     expect(blank.enum).toBeUndefined()
     const mixed = declarations({ type: 'string', enum: ['ok', '', ' '] })
@@ -181,8 +181,8 @@ describe('节点类型推断（items / properties 优先）', () => {
   })
 })
 
-describe('union 折叠（foldUnion 语义）', () => {
-  it('null 分支给 nullable，所有分支共同要求的字段才 required，分支字段并入对象', () => {
+describe('Свёртка union (семантика foldUnion)', () => {
+  it('Ветвь null даёт nullable; required только поля, общие для всех ветвей; поля ветвей входят в объект', () => {
     const parameters = declarations({
       type: 'object',
       properties: { a: { type: 'integer' } },
@@ -193,7 +193,7 @@ describe('union 折叠（foldUnion 语义）', () => {
     expect(parameters.required).toEqual(['a'])
   })
 
-  it('分支声明的字段并进对象（第一个声明它的分支决定形状）', () => {
+  it('Поля, объявленные в ветвях, входят в объект (форму определяет первая объявившая их ветвь)', () => {
     const parameters = declarations({
       type: 'object',
       properties: { keep: { type: 'string' } },
@@ -205,15 +205,15 @@ describe('union 折叠（foldUnion 语义）', () => {
     expect(parameters.oneOf).toBeUndefined()
   })
 
-  it('显式标量 type 遇注解 union 时保留 type，不产生空 object 分支', () => {
+  it('При явном скалярном type и union с аннотациями type сохраняется, пустая ветвь object не создаётся', () => {
     const parameters = declarations({ type: 'string', description: 'd', anyOf: [{ format: 'date' }, { format: 'uuid' }] })
     expect(parameters.type).toBe('string')
     expect(parameters.anyOf).toBeUndefined()
   })
 })
 
-describe('布尔 schema', () => {
-  it('false 属性被删除，true items 按形状推断', () => {
+describe('Булева schema', () => {
+  it('Свойство false удаляется, items: true выводится по форме', () => {
     const parameters = declarations({
       type: 'object',
       properties: { gone: false, kept: { type: 'string' } },
@@ -224,7 +224,7 @@ describe('布尔 schema', () => {
     expect(parameters.required).toEqual(['kept'])
   })
 
-  it('items: false 仍补回一个合法 items', () => {
+  it('items: false всё равно заменяется допустимым items', () => {
     const parameters = declarations({ type: 'array', items: false })
     expect(parameters.type).toBe('array')
     expect(parameters.items).toMatchObject({ type: 'string' })

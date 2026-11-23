@@ -81,7 +81,7 @@ class FakeWorker implements AcpWorker {
   })
 }
 
-// The getter has to be attached to the structural adapter object rather than a fake base class.
+// Геттер должен быть привязан к структурному объекту adapter, а не к поддельному базовому классу.
 const owners = new WeakMap<AcpWorker['adapter'], FakeWorker>()
 function owner(adapter: AcpWorker['adapter']): FakeWorker { return owners.get(adapter)! }
 const pools: PooledAcpAdapter[] = []
@@ -116,7 +116,7 @@ afterEach(async () => {
   vi.useRealTimers()
 })
 
-describe('会话粘性（ACP 会话复用需要同一 worker）', () => {
+describe('Привязка сессии (переиспользование ACP требует того же worker)', () => {
   it('a later round of the same session returns to its worker, new sessions take other workers', async () => {
     const { pool, workers } = setup({ capacity: 2 })
     const a1 = run(pool, request('s1'))
@@ -124,14 +124,14 @@ describe('会话粘性（ACP 会话复用需要同一 worker）', () => {
     workers[0]!.calls[0]!.complete('finish')
     await a1
 
-    // 新对话不抢 s1 的 worker。
+    // Новый диалог не захватывает worker из s1.
     const b1 = run(pool, request('s2'))
     await flush()
     expect(workers[1]!.calls.map(call => call.options.sessionId)).toEqual(['s2'])
     workers[1]!.calls[0]!.complete('finish')
     await b1
 
-    // s1 的下一轮回到 worker0（否则它会丢掉 ACP 会话复用记录）。
+    // Следующий раунд s1 возвращается на worker0 (иначе он потеряет запись переиспользования ACP-сессии).
     const a2 = run(pool, request('s1'))
     await flush()
     expect(workers[0]!.calls.map(call => call.options.sessionId)).toEqual(['s1', 's1'])
@@ -150,12 +150,12 @@ describe('会话粘性（ACP 会话复用需要同一 worker）', () => {
     workers[1]!.calls[0]!.complete('finish')
     await c1
 
-    // s2 借用 s1 原来的 worker0（容量已满、两者都空闲）。
+    // s2 занимает прежний worker0 из s1 (ёмкость заполнена, оба свободны).
     const b1 = run(pool, request('s2'))
     await flush()
     expect(workers[0]!.calls.length).toBe(2)
 
-    // s1 回来时只死等自己的 worker 会卡住；应改落到空闲的 worker1。
+    // Если s1 при возврате ждёт только свой worker, он застрянет; нужно перейти на свободный worker1.
     const a2 = run(pool, request('s1'))
     await flush()
     expect(pool.read().queue?.waiting).toBe(0)
@@ -175,15 +175,15 @@ describe('会话粘性（ACP 会话复用需要同一 worker）', () => {
 
     const title = run(pool, request('title', { purpose: 'session-title' }))
     await flush()
-    // 标题请求按普通调度走，不建立/占用会话绑定。
+    // Запрос заголовка идёт обычным планированием и не создаёт/не занимает привязку сессии.
     const worker = workers.find(w => w.calls.some(call => call.options.sessionId === 'title'))!
     worker.calls.find(call => call.options.sessionId === 'title')!.complete('finish')
     await title
 
     const a2 = run(pool, request('s1'))
     await flush()
-    // 标题请求可能落在同一个 worker（它不接管桥，所以不影响复用）；关键是
-    // s1 的下一轮仍然回到自己的 worker。
+    // Запрос заголовка может попасть на тот же worker (он не забирает мост, поэтому переиспользование не страдает); важно, что
+    // следующий раунд s1 всё равно возвращается на свой worker.
     expect(workers[0]!.calls.at(-1)!.options.sessionId).toBe('s1')
     workers[0]!.calls.at(-1)!.complete('finish')
     await a2
@@ -296,7 +296,7 @@ describe('PooledAcpAdapter scheduling with independent fake workers', () => {
     const active = run(pool, request('active'))
     const already = new AbortController()
     already.abort()
-    // 对外契约钉字面量：不能因为实现与测试引用同一常量，就把码字改坏也测不出来。
+    // Внешний контракт фиксируется литералом: если реализация и тест ссылаются на одну константу, испорченный код остаётся незамеченным.
     expect(await outcome(run(pool, request('already', { signal: already.signal })))).toMatchObject({ ok: false, error: { code: 'AGY_ABORTED' } })
     const controller = new AbortController()
     const waiting = outcome(run(pool, request('waiting', { signal: controller.signal })))
@@ -361,7 +361,7 @@ describe('PooledAcpAdapter scheduling with independent fake workers', () => {
     await Promise.all([a, b])
   })
 
-  it('图片请求只准备实际承载的 worker，文本请求不新增握手', async () => {
+  it('Запрос изображения готовит только фактически обслуживающий worker, текстовый запрос не добавляет рукопожатий', async () => {
     const ensureImages = vi.fn(async () => undefined)
     const { pool, workers } = setup({ capacity: 2, ensureImages })
     const a = run(pool, request('a'))
@@ -376,7 +376,7 @@ describe('PooledAcpAdapter scheduling with independent fake workers', () => {
     await Promise.all([a, image])
   })
 
-  it('图片准备失败后归还 worker，下一次文本请求仍可调度', async () => {
+  it('После сбоя подготовки изображения worker возвращается, следующий текстовый запрос по-прежнему планируется', async () => {
     const failure = new Error('capability handshake failed')
     const ensureImages = vi.fn(async () => { throw failure })
     const { pool, workers } = setup({ capacity: 1, ensureImages })
@@ -390,7 +390,7 @@ describe('PooledAcpAdapter scheduling with independent fake workers', () => {
     expect(await next).toContainEqual({ type: 'text-delta', index: 0, text: 'worker-0' })
   })
 
-  it('聊天结束后的预热、目录读取及能力准备复用空闲 worker，不因粘性扩容', async () => {
+  it('Прогрев после чата, чтение каталога и подготовка возможностей переиспользуют свободный worker и не расширяют пул из-за привязки', async () => {
     const { pool, workers } = setup()
     const chat = run(pool, request('chat'))
     await flush()

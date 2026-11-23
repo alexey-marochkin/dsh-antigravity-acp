@@ -1,29 +1,29 @@
 /**
- * 模型目录的磁盘缓存（只存模型 id/name/description/contextWindow，不含任何凭据）。
+ * Дисковый кэш каталога моделей (только id/name/description/contextWindow, без каких-либо учётных данных).
  *
- * 为什么需要：ACP v1 没有「不建会话、不认证」的只读目录方法，真实目录只能从
- * `session/new` 之后观测到。插件或官方进程一旦重启，内存目录归零，模型选择器
- * 就退回到占位项 `server-default` —— 用户登录前选的 id 登录后不再出现在列表里。
+ * Зачем нужен: в ACP v1 нет метода только для чтения каталога «без создания сессии и аутентификации», поэтому реальный каталог доступен лишь
+ * после наблюдения `session/new`. Как только плагин или официальный процесс перезапускается, каталог в памяти обнуляется, и селектор моделей
+ * откатывается к заглушке `server-default` — выбранный до входа id после входа больше не появляется в списке.
  *
- * 缓存语义（刻意保守）：
- * - **只缓存**观测到的目录，不预置任何「猜测的模型清单」；
- * - 键含 ACP server 版本与插件 major/minor，官方换版或目录形状变化即失效；
- * - 读取失败、JSON 损坏、字段不符一律静默降级为「没有缓存」，绝不抛错影响
- *   `listModels`；
- * - 落盘内容是纯模型元数据，绝不写入 stderr、授权 URL 或任何凭据片段。
+ * Семантика кэша (намеренно консервативная):
+ * - **кэшируется только** наблюдённый каталог, никакой «угаданный список моделей» не предзаполняется;
+ * - ключ содержит версию ACP server и major/minor плагина, поэтому смена официальной версии или формы каталога аннулирует кэш;
+ * - сбой чтения, повреждённый JSON и несоответствие полей молча деградируют до «кэша нет» и никогда не дают исключения, влияющего на
+ *   `listModels`;
+ * - на диск попадают только метаданные моделей, никогда stderr, URL авторизации или фрагменты учётных данных.
  */
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 
-/** 缓存文件的形状；额外字段一律忽略。 */
+/** Форма файла кэша; дополнительные поля игнорируются. */
 interface CatalogCacheFile {
   acpVersion: string
   format: number
   models: CachedModelRow[]
 }
 
-/** 单条缓存记录；contextWindow 来自实测（usage_update.size），可缺省。 */
+/** Одна запись кэша; contextWindow берётся из измерения (`usage_update.size`) и может отсутствовать. */
 interface CachedModelRow {
   id: string
   name: string
@@ -31,14 +31,14 @@ interface CachedModelRow {
   contextWindow?: number
 }
 
-/** 缓存格式版本：字段语义变化时 +1，旧文件自然作废。 */
+/** Версия формата кэша: +1 при изменении семантики полей, старый файл становится недействительным. */
 const CACHE_FORMAT = 1
 
-/** 读取观测过的模型目录；任何异常都返回 undefined（调用方降级为占位模型）。 */
+/** Читает наблюдённый каталог моделей; любое исключение даёт undefined (вызывающий откатывается к модели-заглушке). */
 export async function readCachedCatalog(options: {
   cacheDir: string
   acpVersion: string
-  /** 缓存文件名（默认 catalog.json）；CLI 清单另存一份时用它区分。 */
+  /** Имя файла кэша (по умолчанию catalog.json); позволяет отделить отдельно хранимый список от CLI. */
   fileName?: string
 }): Promise<CachedModelRow[] | undefined> {
   const file = join(options.cacheDir, options.fileName ?? 'catalog.json')
@@ -63,14 +63,14 @@ export async function readCachedCatalog(options: {
 }
 
 /**
- * 写入观测到的模型目录。写入失败（只读缓存目录、磁盘满、文件被占用）静默忽略：
- * 缓存是优化，不是功能，失败不得影响本轮对话。
+ * Записывает наблюдённый каталог моделей. Сбой записи (каталог только для чтения, диск заполнен, файл занят) молча игнорируется:
+ * кэш — оптимизация, а не функциональность, сбой не должен влиять на текущий диалог.
  */
 export async function writeCachedCatalog(options: {
   cacheDir: string
   acpVersion: string
   models: readonly CachedModelRow[]
-  /** 缓存文件名（默认 catalog.json）。 */
+  /** Имя файла кэша (по умолчанию catalog.json). */
   fileName?: string
 }): Promise<void> {
   if (options.models.length === 0) return
@@ -101,7 +101,7 @@ export async function writeCachedCatalog(options: {
     await rename(temporary, file)
     ownsTemporary = false
   } catch {
-    // 缓存写不进去不影响功能。
+    // Неудачная запись кэша не влияет на работу.
   } finally {
     if (ownsTemporary) await unlink(temporary).catch(() => undefined)
   }

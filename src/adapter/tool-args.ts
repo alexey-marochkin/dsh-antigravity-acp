@@ -1,22 +1,28 @@
 /**
- * 工具参数签名渲染与参数预检（原创实现）。
+ * Отрисовка сигнатур параметров инструментов и предварительная проверка аргументов
+ * (собственная реализация).
  *
- * 背景：官方 agy 只把 MCP 工具 schema 写成磁盘文件，模型调用时常常没读，凭原生
- * 工具的习惯猜参数名（`path` 而非 `file_path`）或漏掉看起来只给 UI 用的必填项
- * （`description`）。这里提供签名、保守别名修正和桥内预检：
- * 1. `renderToolSignatures`：把当前目录渲染成紧凑的类 TypeScript 签名，进入 prompt；
- * 2. `inspectToolArguments`：只对照 schema 的 `properties` / `required` 做**保守**
- *    检查（不校验类型），供桥提前给模型可操作的错误、供日志诊断。
+ * Предыстория: официальный agy записывает схему инструментов MCP только в файл на диске,
+ * модель при вызове его часто не читает и по привычке нативных инструментов угадывает имена
+ * параметров (`path` вместо `file_path`) либо пропускает обязательные пункты, которые
+ * выглядят нужными только интерфейсу (`description`). Здесь есть сигнатуры, осторожное
+ * исправление псевдонимов и предварительная проверка внутри моста:
+ * 1. `renderToolSignatures`: отрисовывает текущий каталог в компактные сигнатуры в стиле
+ *    TypeScript и помещает их в prompt;
+ * 2. `inspectToolArguments`: сверяет только `properties` / `required` схемы — **осторожная**
+ *    проверка (типы не проверяются); мост заранее выдаёт модели исправимую ошибку и данные
+ *    для диагностики в журнале.
  *
- * DSH 工具管线的最终校验仍然是权威；这里的检查绝不能比它更严格。
+ * Итоговая проверка конвейера инструментов DSH остаётся главной; здешняя проверка ни в коем
+ * случае не должна быть строже неё.
  */
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 
-/** 参数预检结果。 */
+/** Результат предварительной проверки аргументов. */
 export interface ToolArgumentIssues {
-  /** schema `required` 里声明、但调用里缺失的键；null 是否合法由 DSH 校验。 */
+  /** Ключи, объявленные в `required` схемы, но отсутствующие в вызове; допустимость null проверяет DSH. */
   missing: string[]
-  /** 调用里出现、但 schema `properties` 未声明的键（仅在 schema 声明了 properties 时判定）。 */
+  /** Ключи, присутствующие в вызове, но не объявленные в `properties` схемы (проверяется, только если properties объявлены). */
   unknown: string[]
 }
 
@@ -34,7 +40,7 @@ function requiredKeys(parameters: unknown): string[] {
   return Array.isArray(required) ? required.filter((key): key is string => typeof key === 'string') : []
 }
 
-/** 把一个属性 schema 渲染成短类型串；无法识别时退化为 `any`。 */
+/** Отрисовывает схему свойства в короткую строку типа; при нераспознавании возвращает `any`. */
 function renderType(schema: unknown, depth = 0): string {
   const node = record(schema)
   if (!node) return 'any'
@@ -56,13 +62,13 @@ function renderType(schema: unknown, depth = 0): string {
   return 'any'
 }
 
-/** `read(file_path: string, offset?: number, limit?: number)`；必填在前，可选带 `?`。 */
+/** `read(file_path: string, offset?: number, limit?: number)`; обязательные впереди, необязательные с `?`. */
 export function renderToolSignature(tool: ToolSchema): string {
   const parameters = record(tool.parameters)
   const properties = record(parameters?.properties) ?? {}
   const required = new Set(requiredKeys(parameters))
   const names = Object.keys(properties)
-  // 必填项按 `required` 声明顺序在前（DSH 工具常要求特定的参数出现顺序），可选项按声明顺序在后。
+  // Обязательные пункты идут в порядке объявления в `required` (инструменты DSH часто требуют определённого порядка параметров), необязательные — следом в порядке объявления.
   const ordered = [
     ...requiredKeys(parameters).filter((name, index, all) => all.indexOf(name) === index),
     ...names.filter((name) => !required.has(name)),
@@ -71,21 +77,22 @@ export function renderToolSignature(tool: ToolSchema): string {
   return `${tool.name}(${parts.join(', ')})`
 }
 
-/** 整个目录的签名块正文；空目录返回 undefined（不产生块）。 */
+/** Текст блока сигнатур всего каталога; для пустого каталога возвращается undefined (блок не создаётся). */
 export function renderToolSignatures(tools: readonly ToolSchema[]): string | undefined {
   if (tools.length === 0) return undefined
   return [
-    '随会话工具的参数签名（调用时参数名必须与此逐字一致）：',
-    '- 不带 ? 的参数是必填项，不得省略；带 ? 的是可选项。',
-    '- 不要沿用 agy 原生工具的参数名（如 path / AbsolutePath / CommandLine），也不要自造别名。',
-    '- 调用前先对照签名补齐全部必填参数；说明类必填参数（如 description）也必须提供。',
+    'Сигнатуры параметров инструментов этой сессии (при вызове имена параметров должны совпадать дословно):',
+    '- Параметр без ? обязателен и не может быть опущен; параметр с ? необязателен.',
+    '- Не используйте имена параметров нативных инструментов agy (например path / AbsolutePath / CommandLine) и не придумывайте свои псевдонимы.',
+    '- Перед вызовом дополните все обязательные параметры по сигнатуре; описательные обязательные параметры (например description) тоже нужно передавать.',
     ...tools.map((tool) => `- ${renderToolSignature(tool)}`),
   ].join('\n')
 }
 
 /**
- * 对照 schema 检查一次调用的参数键。只看 `required` 与 `properties`，不检查类型、
- * 取值或 `additionalProperties`，因此不会拒绝 DSH 自己会接受的调用。
+ * Проверяет ключи аргументов одного вызова по схеме. Смотрит только `required` и `properties`,
+ * не проверяет типы, значения или `additionalProperties`, поэтому не отклоняет вызовы,
+ * которые примет сам DSH.
  */
 export function inspectToolArguments(tool: Pick<ToolSchema, 'parameters'>, args: unknown): ToolArgumentIssues {
   const input = record(args) ?? {}
@@ -97,7 +104,7 @@ export function inspectToolArguments(tool: Pick<ToolSchema, 'parameters'>, args:
   return { missing: [...new Set(missing)], unknown }
 }
 
-// 不换算单位、不猜测字段内容；例如 timeout 和 timeoutMs 绝不能按别名处理。
+// Без пересчёта единиц и без догадок о содержимом полей; например timeout и timeoutMs ни в коем случае не считаются псевдонимами.
 const ARGUMENT_ALIASES = [
   ['file_path', 'path', 'absolute_path', 'AbsolutePath', 'target_file', 'TargetFile'],
   ['command', 'command_line', 'CommandLine'],
@@ -105,7 +112,7 @@ const ARGUMENT_ALIASES = [
   ['description', 'Description'],
 ] as const
 
-/** 仅当 schema 中目标唯一、输入中来源唯一且目标缺失时，修正常见的字符串参数名。 */
+/** Исправляет частые имена строковых параметров, только когда в схеме цель единственная, в вводе источник единственный, а цель отсутствует. */
 export function normalizeToolArguments(
   tool: Pick<ToolSchema, 'parameters'>,
   args: unknown,
@@ -121,7 +128,7 @@ export function normalizeToolArguments(
     const sources = group.filter((key) => !Object.hasOwn(properties, key) && Object.hasOwn(input, key))
     if (sources.length !== 1) continue
     const source = sources[0]!
-    // 这些别名只对字符串字段有确定含义，其他 schema 形状交给原校验路径。
+    // Эти псевдонимы однозначны только для строковых полей; для остальных форм схемы работает прежний путь проверки.
     if (record(properties[target])?.type !== 'string' || typeof input[source] !== 'string') continue
     input[target] = input[source]
     delete input[source]
@@ -130,7 +137,7 @@ export function normalizeToolArguments(
   return { arguments: input, renamed }
 }
 
-/** 键名只有形如标识符且不过长时才可进日志/错误文案（模型可控字符串不原样回显）。 */
+/** Имена ключей попадают в журнал и текст ошибки, только если похожи на идентификатор и не слишком длинны (управляемые моделью строки не выводятся как есть). */
 export function safeKeyNames(keys: readonly string[], limit = 8): string[] {
   return keys.filter((key) => /^[A-Za-z_][\w.-]{0,39}$/.test(key)).slice(0, limit)
 }

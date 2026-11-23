@@ -15,7 +15,7 @@ vi.mock('node:tls', async original => {
 
 const url = 'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse'
 
-/** A local in-memory TLS peer; no certificates, credentials, or remote I/O. */
+/** Локальный TLS-узел в памяти; без сертификатов, учётных данных и удалённого ввода-вывода. */
 function syntheticPeer(onRequest: (socket: Duplex) => void): Duplex {
   const socket = new Duplex({
     read() {},
@@ -34,8 +34,8 @@ async function sseData(response: Response, maxFrameBytes?: number): Promise<stri
   return data
 }
 
-describe('代理模式的 HTTP 与 HTTPS 代理连接', () => {
-  it('插件地址留空时，原生 TLS 请求实际向环境代理发送 CONNECT', async () => {
+describe('Подключение HTTP и HTTPS через прокси в режиме прокси', () => {
+  it('При пустом адресе плагина нативный TLS-запрос реально отправляет CONNECT прокси из окружения', async () => {
     const controller = new AbortController()
     let packet = ''
     const server = createServer(socket => {
@@ -55,12 +55,12 @@ describe('代理模式的 HTTP 与 HTTPS 代理连接', () => {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
-  it('目标命中排除列表时不连接出网代理', async () => {
+  it('При попадании цели в список исключений внешний прокси не используется', async () => {
     syntheticPeer(peer => { peer.push(Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')); peer.push(null) })
     const response = await createProxyTransport({ resolveProxy: () => ({ url: 'http://unreachable.invalid:7890', bypass: '*.googleapis.com' }) }).request({ url, body: '{}' })
     expect(await readProxyText(response)).toBe('{}')
   })
-  it.each(['http', 'https'])('%s 代理先使用对应的握手协议', async protocol => {
+  it.each(['http', 'https'])('Прокси %s сначала использует соответствующий протокол рукопожатия', async protocol => {
     const controller = new AbortController()
     let firstPacket = Buffer.alloc(0)
     const server = createServer(socket => {
@@ -91,25 +91,25 @@ describe('代理模式的 HTTP 与 HTTPS 代理连接', () => {
   })
 })
 
-describe('代理模式完整 HTTP 响应', () => {
-  it('响应头前正常 EOF 立即报 offline，不等待头超时', async () => {
+describe('Полный HTTP-ответ режима прокси', () => {
+  it('Обычный EOF до заголовков ответа сразу даёт offline, без ожидания тайм-аута заголовков', async () => {
     syntheticPeer(socket => socket.push(null))
     await expect(createProxyTransport({ responseHeaderTimeoutMs: 1000 }).request({ url, accessToken: 'synthetic', body: '{}' })).rejects.toMatchObject({ code: 'offline', accepted: true })
   })
 
-  it('chunked + gzip 支持拆包、扩展与合法 trailer', async () => {
-    const encoded = gzipSync(Buffer.from('data: {"text":"你好"}\n\ndata: [DONE]\n\n'))
+  it('chunked + gzip поддерживают разборку, расширения и корректный trailer', async () => {
+    const encoded = gzipSync(Buffer.from('data: {"text":"привет"}\n\ndata: [DONE]\n\n'))
     const body = Buffer.concat([Buffer.from(`${encoded.length.toString(16)};synthetic=yes\r\n`), encoded, Buffer.from('\r\n0\r\nX-Synthetic: ok\r\n\r\n')])
     const socket = syntheticPeer(peer => {
       peer.push(Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n'))
       for (let index = 0; index < body.length; index += 3) peer.push(body.subarray(index, index + 3))
     })
     const response = await createProxyTransport().request({ url, accessToken: 'synthetic', body: '{}' })
-    expect(await sseData(response)).toEqual(['{"text":"你好"}', '[DONE]'])
+    expect(await sseData(response)).toEqual(['{"text":"привет"}', '[DONE]'])
     expect(socket.destroyed).toBe(true)
   })
 
-  it('未结束的大 HTTP chunk 也会增量输出 SSE', async () => {
+  it('Незавершённый большой HTTP chunk тоже постепенно выдаёт SSE', async () => {
     const socket = syntheticPeer(peer => {
       peer.push(Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100000\r\ndata: {"text":"early"}\n\n'))
     })
@@ -120,7 +120,7 @@ describe('代理模式完整 HTTP 响应', () => {
     expect(socket.destroyed).toBe(true)
   })
 
-  it('超大且未结束的 HTTP chunk 受响应字节预算约束', async () => {
+  it('Слишком большой и незавершённый HTTP chunk ограничен бюджетом байтов ответа', async () => {
     syntheticPeer(peer => {
       peer.push(Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na00000\r\n'))
       peer.push(Buffer.alloc(9 * 1024 * 1024))
@@ -129,7 +129,7 @@ describe('代理模式完整 HTTP 响应', () => {
     await expect(iterateProxySse(response, { idleTimeoutMs: 1000 }).next()).rejects.toMatchObject({ code: 'response-too-large', message: expect.stringContaining('8 MiB') })
   })
 
-  it('成功生成的多帧流能超过旧 8 MiB 总量且正常完成', async () => {
+  it('Многокадровый поток успешной генерации может превышать прежние 8 MiB и корректно завершаться', async () => {
     const frame = Buffer.from(`data: ${JSON.stringify({ text: 'x'.repeat(128 * 1024) })}\n\n`)
     const count = Math.floor(PROXY_RESPONSE_BYTES / frame.length) + 2
     const end = Buffer.from('data: [DONE]\n\n')
@@ -150,7 +150,7 @@ describe('代理模式完整 HTTP 响应', () => {
     expect(endSeen).toBe(true)
   })
 
-  it('生成响应仍有 64 MiB 解压后总量上限', async () => {
+  it('Ответ генерации по-прежнему ограничен 64 MiB после распаковки', async () => {
     const frame = Buffer.from(`data: ${'x'.repeat(256 * 1024)}\n\n`)
     const allowed = Math.floor(PROXY_STREAM_RESPONSE_BYTES / frame.length)
     let sent = 0
@@ -162,7 +162,7 @@ describe('代理模式完整 HTTP 响应', () => {
     await expect(consume()).rejects.toMatchObject({ code: 'response-too-large', message: expect.stringContaining('64 MiB') })
   })
 
-  it('非成功生成响应仍在传输层受 8 MiB 限制', async () => {
+  it('Неуспешный ответ генерации по-прежнему ограничен 8 MiB на транспортном уровне', async () => {
     syntheticPeer(peer => {
       peer.push(Buffer.from('HTTP/1.1 503 Unavailable\r\nContent-Encoding: gzip\r\n\r\n'))
       peer.push(Buffer.alloc(PROXY_RESPONSE_BYTES + 1))
@@ -171,7 +171,7 @@ describe('代理模式完整 HTTP 响应', () => {
     await expect(readProxyText(response)).rejects.toMatchObject({ code: 'response-too-large', message: expect.stringContaining('8 MiB') })
   })
 
-  it('Content-Length 截断与 chunked 截断都报告 offline', async () => {
+  it('Обрезка Content-Length и обрезка chunked обе дают offline', async () => {
     for (const raw of [
       'HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort',
       'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nshort',
@@ -182,7 +182,7 @@ describe('代理模式完整 HTTP 响应', () => {
     }
   })
 
-  it('响应体取消即时关闭底层连接', async () => {
+  it('Отмена тела ответа сразу закрывает нижележащее соединение', async () => {
     const controller = new AbortController()
     const socket = syntheticPeer(peer => peer.push(Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n')))
     const response = await createProxyTransport().request({ url, body: '{}', signal: controller.signal })
@@ -192,13 +192,13 @@ describe('代理模式完整 HTTP 响应', () => {
     expect(socket.destroyed).toBe(true)
   })
 
-  it('SSE 接受 CR 换行及分片 UTF-8，未换行的超长帧也及时失败', async () => {
-    const data = new TextEncoder().encode('data: 你好\r\rdata: [DONE]\r\r')
+  it('SSE принимает CR-переводы и фрагментированный UTF-8; сверхдлинный кадр без перевода строки тоже своевременно даёт сбой', async () => {
+    const data = new TextEncoder().encode('data: привет\r\rdata: [DONE]\r\r')
     const response = new Response(new ReadableStream({ start(controller) {
       for (let index = 0; index < data.length; index++) controller.enqueue(data.subarray(index, index + 1))
       controller.close()
     } }))
-    expect(await sseData(response)).toEqual(['你好', '[DONE]'])
+    expect(await sseData(response)).toEqual(['привет', '[DONE]'])
     await expect(sseData(new Response('data: ' + 'x'.repeat(100)), 16)).rejects.toMatchObject({ code: 'frame-too-large' })
   })
 })

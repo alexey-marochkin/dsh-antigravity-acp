@@ -1,9 +1,9 @@
 /**
- * 私有 loopback MCP 桥的多会话回归测试（原创）。
+ * Регрессионные тесты многосессионности приватного loopback-моста MCP (оригинальные).
  *
- * 覆盖 B2：每个 ACP `session/new` 都会让 agent 新建一条 MCP 连接，因此桥必须
- * 能同时服务多个 MCP 会话，而不是只认第一个 initialize。全部用真实
- * 127.0.0.1 HTTP 端点 + SDK 官方 Client/Transport，不起任何子进程。
+ * Покрывает B2: каждый ACP `session/new` заставляет агента создавать новое соединение MCP, поэтому мост должен
+ * обслуживать несколько сессий MCP одновременно, а не только первый initialize. Везде настоящая
+ * HTTP-точка 127.0.0.1 + официальные Client/Transport из SDK, без единого дочернего процесса.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -22,7 +22,7 @@ import {
 const TOOLS: ToolSchema[] = [
   {
     name: 'read_file',
-    description: '读取宿主上的一个文件',
+    description: 'Прочитай один файл на хосте',
     parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   },
 ]
@@ -32,7 +32,7 @@ interface Endpoint {
   headers: Record<string, string>
 }
 
-/** ACP session/new 注册的 http 型 MCP server 的形状（按 SDK 运行期数据窄化）。 */
+/** Форма MCP server типа http, регистрируемого ACP session/new (сужается по данным SDK в рантайме). */
 interface HttpMcpRegistration {
   type: string
   url: string
@@ -54,17 +54,17 @@ function makeBridge(): McpToolBridge {
   return bridge
 }
 
-/** 取桥的 loopback 端点与鉴权头（等价于 ACP session/new 注册给 agent 的内容）。 */
+/** Достаёт loopback-точку моста и заголовок аутентификации (то же, что ACP session/new регистрирует для агента). */
 function endpointOf(bridge: McpToolBridge): Endpoint {
   const registration = bridge.acpRegistration()[0] as HttpMcpRegistration | undefined
-  if (!registration || registration.type !== 'http') throw new Error('桥未注册 http 型 MCP server')
+  if (!registration || registration.type !== 'http') throw new Error('Мост не зарегистрировал MCP server типа http')
   return {
     url: registration.url,
     headers: Object.fromEntries(registration.headers.map((header) => [header.name, header.value])),
   }
 }
 
-/** 以 agent 的身份连上桥端点（每个 Client 代表一条独立 MCP 会话）。 */
+/** Подключается к точке моста от имени агента (каждый Client — отдельная сессия MCP). */
 async function connectClient(endpoint: Endpoint, name: string): Promise<Client> {
   const client = new Client({ name, version: '0.0.0' })
   await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), {
@@ -74,20 +74,20 @@ async function connectClient(endpoint: Endpoint, name: string): Promise<Client> 
   return client
 }
 
-/** 取 MCP tool 结果的文本（callTool 的返回类型是联合体，测试里按需窄化）。 */
+/** Извлекает текст результата MCP tool (тип возврата callTool — объединение, в тестах сужается по месту). */
 function textOf(result: unknown): string | undefined {
   const content = (result as { content?: Array<{ text?: string }> }).content
   return content?.[0]?.text
 }
 
-describe('MCP 桥多会话隔离', () => {
-  it('未知或已撤销的工具调用立即拒绝，不产生 park', async () => {
+describe('Изоляция сессий в мосте MCP', () => {
+  it('Неизвестный или отозванный вызов инструмента сразу отклоняется без park', async () => {
     const bridge = makeBridge()
     await bridge.start()
     const client = await connectClient(endpointOf(bridge), 'catalog-check')
     const parked = vi.fn()
     bridge.onParked(parked)
-    // 超时仅用来让缺失白名单校验的旧实现快速失败，不作为成功条件。
+    // Тайм-аут нужен лишь для быстрого сбоя старой реализации без проверки белого списка и не является условием успеха.
     const unknown = await client.callTool({ name: 'not_published', arguments: {} }, undefined, { timeout: 150 })
     expect(unknown.isError).toBe(true)
     expect(textOf(unknown)).toContain(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
@@ -98,7 +98,7 @@ describe('MCP 桥多会话隔离', () => {
     expect(bridge.pendingCallIds()).toEqual([])
   })
 
-  it('切换回合后旧通道不能向新回合投递调用，且凭证轮换', async () => {
+  it('После смены хода старый канал не может доставить вызов в новый ход, и учётные данные ротируются', async () => {
     const bridge = makeBridge()
     const [serverSide, clientSide] = InMemoryTransport.createLinkedPair()
     await bridge.attach(serverSide)
@@ -115,19 +115,19 @@ describe('MCP 桥多会话隔离', () => {
     expect(bridge.pendingCallIds()).toEqual([])
   })
 
-  it('两个独立 MCP Client 都能 connect/initialize 到同一桥端点，回喂互不串扰', async () => {
+  it('Два независимых MCP Client подключаются и инициализируются на одной точке моста, обратные передачи не пересекаются', async () => {
     const bridge = makeBridge()
     await bridge.start()
     const endpoint = endpointOf(bridge)
 
     const first = await connectClient(endpoint, 'agent-session-1')
-    // 旧实现：第二个 Client 的 initialize 撞上单一有状态 transport，被回
-    // 400 "Server already initialized"，这里必须成功。
+    // Старая реализация: initialize второго Client упирался в единственный stateful transport и получал
+    // 400 "Server already initialized", а здесь это должно проходить.
     const second = await connectClient(endpoint, 'agent-session-2')
 
     expect((await first.listTools()).tools.map((tool) => tool.name)).toEqual(['read_file'])
     expect((await second.listTools()).tools.map((tool) => tool.name)).toEqual(['read_file'])
-    // 两条连接各自完成握手，服务端名字都来自同一个桥。
+    // Оба соединения проходят рукопожатие, и имя сервера у них из одного моста.
     expect(first.getServerVersion()?.name).toBe(BRIDGE_MCP_SERVER_NAME)
     expect(second.getServerVersion()?.name).toBe(BRIDGE_MCP_SERVER_NAME)
 
@@ -143,18 +143,18 @@ describe('MCP 桥多会话隔离', () => {
     const [firstId, secondId] = bridge.pendingCallIds() as [string, string]
     expect(firstId).not.toBe(secondId)
 
-    await bridge.deliverResults([{ callId: firstId, text: '第一个会话的结果', isError: false }])
-    await vi.waitFor(() => expect(firstSettled).toBe('第一个会话的结果'))
-    // 回喂只结算它自己那条会话的调用，另一个会话仍在 park。
+    await bridge.deliverResults([{ callId: firstId, text: 'Результат первой сессии', isError: false }])
+    await vi.waitFor(() => expect(firstSettled).toBe('Результат первой сессии'))
+    // Обратная передача рассчитывает только вызов своей сессии, другая остаётся в park.
     expect(secondSettled).toBeUndefined()
     expect(bridge.pendingCallIds()).toEqual([secondId])
 
-    await bridge.deliverResults([{ callId: secondId, text: '第二个会话的结果', isError: false }])
-    await vi.waitFor(() => expect(secondSettled).toBe('第二个会话的结果'))
+    await bridge.deliverResults([{ callId: secondId, text: 'Результат второй сессии', isError: false }])
+    await vi.waitFor(() => expect(secondSettled).toBe('Результат второй сессии'))
     expect(bridge.pendingCallIds()).toEqual([])
   })
 
-  it('第一个会话 DELETE 结束后第二个会话不受影响，旧 session id 被拒', async () => {
+  it('После DELETE первой сессии вторая не страдает, старый session id отклоняется', async () => {
     const bridge = makeBridge()
     await bridge.start()
     const endpoint = endpointOf(bridge)
@@ -165,14 +165,14 @@ describe('MCP 桥多会话隔离', () => {
     const secondSessionId = (second.transport as StreamableHTTPClientTransport).sessionId
     expect(firstSessionId).toBeTruthy()
     expect(secondSessionId).toBeTruthy()
-    // 每个会话一条独立 transport（独立签发的 mcp-session-id）。
+    // У каждой сессии отдельный transport (с собственным mcp-session-id).
     expect(firstSessionId).not.toBe(secondSessionId)
 
     const firstTransport = first.transport as StreamableHTTPClientTransport
     await firstTransport.terminateSession()
     await first.close()
 
-    // 旧会话 id 不再被接受（按 MCP 规范回 404），且清理只影响它自己。
+    // Старый id сессии больше не принимается (по спецификации MCP возвращается 404), а очистка касается только его.
     const stale = await fetch(endpoint.url, {
       method: 'POST',
       headers: {
@@ -186,16 +186,16 @@ describe('MCP 桥多会话隔离', () => {
     expect(stale.status).toBe(404)
     expect(await stale.text()).toContain(AGY_BRIDGE_ERROR.UNKNOWN_SESSION)
 
-    // 第二个会话继续可用：listTools 与 tools/call 全链路正常。
+    // Вторая сессия продолжает работать: listTools и tools/call проходят по всей цепочке.
     expect((await second.listTools()).tools.map((tool) => tool.name)).toEqual(['read_file'])
     const call = second.callTool({ name: 'read_file', arguments: { path: 'still-works.txt' } })
     void call.catch(() => undefined)
     await vi.waitFor(() => expect(bridge.pendingCallIds()).toHaveLength(1))
-    await bridge.deliverResults([{ callId: bridge.pendingCallIds()[0]!, text: '第二个会话仍然可用', isError: false }])
-    expect(textOf(await call)).toBe('第二个会话仍然可用')
+    await bridge.deliverResults([{ callId: bridge.pendingCallIds()[0]!, text: 'Вторая сессия по-прежнему доступна', isError: false }])
+    expect(textOf(await call)).toBe('Вторая сессия по-прежнему доступна')
   })
 
-  it('桥 close() 一并关闭所有会话通道', async () => {
+  it('close() моста закрывает все каналы сессий', async () => {
     const bridge = makeBridge()
     await bridge.start()
     const endpoint = endpointOf(bridge)
@@ -211,7 +211,7 @@ describe('MCP 桥多会话隔离', () => {
     await expect(second.listTools()).rejects.toThrow()
   })
 
-  it('重复 attach 被拒，in-memory 通道照常工作', async () => {
+  it('Повторный attach отклоняется, канал in-memory работает как обычно', async () => {
     const bridge = makeBridge()
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
     await bridge.attach(serverSide)
@@ -225,7 +225,7 @@ describe('MCP 桥多会话隔离', () => {
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['read_file'])
   })
 
-  it('缺少随机 token 时不建立任何会话', async () => {
+  it('Без случайного token сессии не создаются', async () => {
     const bridge = makeBridge()
     await bridge.start()
     const endpoint = endpointOf(bridge)
@@ -236,14 +236,14 @@ describe('MCP 桥多会话隔离', () => {
     })
     expect(unauthorized.status).toBe(401)
     expect(await unauthorized.text()).toContain(AGY_BRIDGE_ERROR.UNAUTHORIZED)
-    // 401 之后仍能正常建立会话（拒绝不会污染桥状态）。
+    // После 401 сессия всё равно создаётся нормально (отказ не портит состояние моста).
     const client = await connectClient(endpoint, 'agent-session-1')
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['read_file'])
     expect(endpointOf(bridge).headers[BRIDGE_AUTH_HEADER]).toBe(`Bearer ${bridge.token}`)
     expect(BRIDGE_MCP_SERVER_NAME).toBe('dsh-tools')
   })
 
-  it('切换回合时关闭上一回合的 MCP 会话通道，旧 session id 被拒', async () => {
+  it('При смене хода канал MCP-сессии предыдущего хода закрывается, старый session id отклоняется', async () => {
     const bridge = makeBridge()
     await bridge.start()
     const old = await connectClient(endpointOf(bridge), 'old-round')
@@ -252,7 +252,7 @@ describe('MCP 桥多会话隔离', () => {
 
     bridge.beginRound(TOOLS)
     const endpoint = endpointOf(bridge)
-    // 修复前：通道只在 transport.onclose 时摘除，旧连接会按回合累积。
+    // До исправления: канал снимался только в transport.onclose, и старые соединения накапливались по ходам.
     const stale = await fetch(endpoint.url, {
       method: 'POST',
       headers: {
@@ -266,12 +266,12 @@ describe('MCP 桥多会话隔离', () => {
     expect(stale.status).toBe(404)
     expect(await stale.text()).toContain(AGY_BRIDGE_ERROR.UNKNOWN_SESSION)
 
-    // 新回合照常握手并可用。
+    // Новый ход проходит рукопожатие и работает как обычно.
     const fresh = await connectClient(endpoint, 'new-round')
     expect((await fresh.listTools()).tools.map((tool) => tool.name)).toEqual(['read_file'])
   })
 
-  it('无 session 头且不是 initialize 的请求失败后不留下会话通道', async () => {
+  it('Запрос без заголовка session и не initialize при сбое не оставляет канал сессии', async () => {
     const bridge = makeBridge()
     await bridge.start()
     const endpoint = endpointOf(bridge)
@@ -282,23 +282,23 @@ describe('MCP 桥多会话隔离', () => {
     })
     expect(malformed.status).toBe(400)
 
-    // 畸形请求不污染桥：随后的正常 initialize 与列工具照常工作。
+    // Повреждённый запрос не портит мост: последующие нормальные initialize и перечисление инструментов работают.
     const client = await connectClient(endpoint, 'after-malformed')
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['read_file'])
-    // 运行期 HTTP 错误没有被静默丢弃（健康时应为 undefined）。
+    // HTTP-ошибка рантайма не отбрасывается молча (при здоровом состоянии должно быть undefined).
     expect(bridge.lastHttpError).toBeUndefined()
   })
 
-  it('Bearer 头按常数时间比较，长度/内容不符与缺失头部一律拒绝', () => {
+  it('Заголовок Bearer сравнивается за постоянное время; несовпадение длины или содержимого и отсутствие заголовка всегда дают отказ', () => {
     const token = 'a'.repeat(64)
     expect(matchesBridgeToken(`Bearer ${token}`, token)).toBe(true)
-    // 缺头、重复头（数组）、前缀正确但值不同、长度不同都要拒绝。
+    // Отсутствие заголовка, дублированный заголовок (массив), верный префикс с иным значением и другая длина — всё отклоняется.
     expect(matchesBridgeToken(undefined, token)).toBe(false)
     expect(matchesBridgeToken([`Bearer ${token}`], token)).toBe(false)
     expect(matchesBridgeToken(`Bearer ${'b'.repeat(64)}`, token)).toBe(false)
     expect(matchesBridgeToken(`Bearer ${'a'.repeat(63)}`, token)).toBe(false)
     expect(matchesBridgeToken(token, token)).toBe(false)
-    // 不能因为前缀相同就放行（旧实现用严格相等，这里防止回归到 startsWith 之类）。
+    // Пропускать только из-за совпадения префикса нельзя (старая реализация использовала строгое равенство; здесь защита от отката к startsWith и подобному).
     expect(matchesBridgeToken(`Bearer ${token}x`, token)).toBe(false)
   })
 })
