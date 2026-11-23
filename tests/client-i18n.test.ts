@@ -22,9 +22,10 @@ function kernel(navigator?: { language: string }, document?: { documentElement: 
   const start = source.indexOf('const EN_UI')
   const end = source.indexOf('function t(')
   const tail = source.indexOf('\n}\n', end) + 3
-  return runInNewContext(`${source.slice(start, tail)}\n({ t, EN_MESSAGES })`, { navigator, document }) as {
+  return runInNewContext(`${source.slice(start, tail)}\n({ t, EN_MESSAGES, RU_MESSAGES })`, { navigator, document }) as {
     t: (source: unknown, params?: Record<string, unknown>) => unknown
     EN_MESSAGES: Record<string, string>
+    RU_MESSAGES: Record<string, string>
   }
 }
 
@@ -39,6 +40,23 @@ describe('client i18n', () => {
 
   it('译文与原文的占位符一致', () => {
     for (const [key, value] of Object.entries(EN_MESSAGES)) expect(placeholders(value), key).toEqual(placeholders(key))
+  })
+
+  it('русский словарь покрывает все ключи двух словарей и сохраняет плейсхолдеры', () => {
+    const { EN_MESSAGES: en, RU_MESSAGES: ru } = kernel()
+    expect(Object.keys(ru).sort()).toEqual(Object.keys(en).sort())
+    for (const [key, value] of Object.entries(ru)) {
+      expect(placeholders(value), key).toEqual(placeholders(key))
+      expect(value.trim(), key).not.toBe('')
+    }
+  })
+
+  it('русская локаль переводит и подставляет параметры, неизвестный текст пропускает', () => {
+    const ru = kernel({ language: 'ru-RU' })
+    expect(ru.t('保存')).toBe('Сохранить')
+    expect(ru.t('{count} 项', { count: 3 })).toBe('3 шт.')
+    expect(ru.t('字典里没有的 Host 文本')).toBe('字典里没有的 Host 文本')
+    expect(kernel({ language: 'ru' }).t('连接')).toBe('Подключение')
   })
 
   it('中文环境与无语言信息时原样输出，英文环境翻译并代入参数，未登记文本透传', () => {
