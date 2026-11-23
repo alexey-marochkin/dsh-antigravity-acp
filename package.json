@@ -15,11 +15,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/KouzakiUmi/dsh-antigravity-acp.git"
+    "url": "git+https://github.com/alexey-marochkin/dsh-antigravity-acp.git"
   },
-  "homepage": "https://github.com/KouzakiUmi/dsh-antigravity-acp#readme",
+  "homepage": "https://github.com/alexey-marochkin/dsh-antigravity-acp#readme",
   "bugs": {
-    "url": "https://github.com/KouzakiUmi/dsh-antigravity-acp/issues"
+    "url": "https://github.com/alexey-marochkin/dsh-antigravity-acp/issues"
   },
   "type": "module",
   "main": "./dist/index.js",

@@ -24,6 +24,8 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     /* @include client-i18n/en-ui.js */
     /* @include client-i18n/en-host.js */
+    /* @include client-i18n/ru-ui.js */
+    /* @include client-i18n/ru-host.js */
     /* @include client-i18n/core.js */
     const PROVIDER = 'antigravity-acp'
     const PROXY_PROVIDER = 'antigravity-proxy'

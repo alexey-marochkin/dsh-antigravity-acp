@@ -1,16 +1,16 @@
-/** 离线预览夹具共享模块：从真实 client 组件生成模拟数据的静态 HTML；无登录/联网/宿主访问。 */
+/** Общий модуль офлайн-превью: статический HTML с имитацией данных из настоящих клиентских компонентов; без входа, сети и доступа к хосту. */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { buildClientSource } from './client-bundle.mjs'
 import { runInNewContext } from 'node:vm'
 const source = buildClientSource()
-const quota = { status: 'ok', updatedAt: '2026-10-22T03:00:00+08:00', plan: '示例套餐', groups: [
+const quota = { status: 'ok', updatedAt: '2026-10-22T03:00:00+08:00', plan: 'Пример тарифа', groups: [
   { name: 'Gemini Models', buckets: [{ window: '5h', remainingPct: 86, resetTime: new Date(Date.now() + 2 * 3600_000).toISOString() }, { window: 'weekly', remainingPct: 72 }] },
   { name: 'Claude and GPT models', buckets: [{ window: '5h', remainingPct: 42 }, { window: 'weekly', remainingPct: 24 }] },
   { name: 'Gemini 4 Argon', buckets: [{ window: '5h', remainingPct: 8 }, { window: 'weekly', remainingPct: 31 }] },
-], credits: { status: 'ok', remainingCredits: 1234, planName: '示例套餐', updatedAt: '2026-10-22T03:00:00+08:00' } }
+], credits: { status: 'ok', remainingCredits: 1234, planName: 'Пример тарифа', updatedAt: '2026-10-22T03:00:00+08:00' } }
 let plugin
-// 客户端样式在浏览器里由 ctx.effect 注入 document.head；离线夹具没有 DOM，
-// 这里给一个最小 document 桩，捕获同一份样式串供静态预览页复用。
+// Клиентские стили в браузере внедряет ctx.effect в document.head; у офлайн-стенда нет DOM,
+// поэтому ниже минимальная заглушка document, перехватывающая ту же строку стилей для статических превью.
 let injectedStyles = ''
 const documentStub = {
   visibilityState: 'visible',
@@ -21,7 +21,7 @@ const documentStub = {
   addEventListener() {},
   removeEventListener() {},
 }
-runInNewContext(source, { window: { __ModuleLoader__: { load(value) { plugin = value } } }, document: documentStub })
+runInNewContext(source, { window: { __ModuleLoader__: { load(value) { plugin = value } } }, document: documentStub, navigator: { language: 'ru-RU', languages: ['ru-RU'] } })
 let index = 0
 let states = {}
 const React = {
@@ -62,23 +62,23 @@ function pill(model, open = false) {
 }
 const models = [{ id: 'gemini-3.8-flash', name: 'Gemini Flash', inputModalities: ['text', 'image'] }, { id: 'claude-sonnet-5-5', name: 'Claude Sonnet', inputModalities: ['text'] }, { id: 'gemini-4-argon', name: 'Gemini 4 Argon', inputModalities: ['text', 'image'] }]
 const settings = render('antigravity-acp', {
-  0: { state: 'connected', message: 'ACP 已预热，连接将保留供聊天复用（模拟）', runtime: {
+  0: { state: 'connected', message: 'ACP прогрет, подключение сохраняется для диалога (симуляция)', runtime: {
     phase: 'ready', phaseElapsedMs: 800, processRunning: true, uptimeMs: 183400,
     starts: 1, reuses: 4, recycles: 0,
     queue: { active: 0, parked: 0, waiting: 0, workers: 1, capacity: 2 },
     startup: { elapsedMs: 7120, timings: { binary: 20, credentials: 2100, spawn: 10, initialize: 4990 } },
     round: { model: 'gemini-3.8-flash-low', elapsedMs: 4800, timings: { connection: 1, session: 1200, model: 10 }, firstChunkMs: 1800, firstToolMs: 2100, continuations: 2, lastContinuationMs: 1200 },
   } }, 1: models,
-  4: { revision: 1 }, 5: true, 6: { autoWarmup: true, reuseSessions: true, proxyUrl: '', agyCliPath: '', cliQuotaEnabled: false, modelOverrides: { 'gemini-4-argon': { effort: 'high' }, 'claude-sonnet-5-5': { name: 'Claude Sonnet（长上下文）' } } }, 8: false, 9: true, 14: 'connection', 15: '', 16: 'all', 17: quota,
+  4: { revision: 1 }, 5: true, 6: { autoWarmup: true, reuseSessions: true, proxyUrl: '', agyCliPath: '', cliQuotaEnabled: false, modelOverrides: { 'gemini-4-argon': { effort: 'high' }, 'claude-sonnet-5-5': { name: 'Claude Sonnet (длинный контекст)' } } }, 8: false, 9: true, 14: 'connection', 15: '', 16: 'all', 17: quota,
 }, { remote: {}, control() {}, readQuota() {} })
 const proxySettings = render('antigravity-acp', {
-  0: { state: 'idle', message: '代理模式已就绪（模拟）', generationMode: { requested: 'proxy', active: 'proxy', proxyRouterReady: true } },
+  0: { state: 'idle', message: 'Режим прокси готов (симуляция)', generationMode: { requested: 'proxy', active: 'proxy', proxyRouterReady: true } },
   1: [...models.map(model => ({ ...model, id: 'antigravity-' + model.id })),
     { id: 'antigravity-gemini-4-neon', name: 'Gemini 4 Neon', inputModalities: ['text', 'image'], contextWindow: 1048576, maxOutputTokens: 262144 }],
   4: { revision: 1 }, 5: true, 6: { proxyMode: true, proxyUrl: '', agyCliPath: '', cliQuotaEnabled: false, modelOverrides: {} },
   8: false, 9: true, 13: true,
   14: 'connection',
-  15: { phase: 'signed-in', message: '代理账户与上游项目已就绪（模拟）', source: 'cli-import', revision: 1 },
+  15: { phase: 'signed-in', message: 'Прокси-аккаунт и проект upstream готовы (симуляция)', source: 'cli-import', revision: 1 },
   16: undefined, 17: '', 18: false, 19: '', 20: 'all', 21: quota,
 }, { remote: {}, control() {}, proxyControl() {}, readQuota() {} })
 const proxyLoginSettings = render('antigravity-acp', {
@@ -86,7 +86,7 @@ const proxyLoginSettings = render('antigravity-acp', {
   1: [], 4: { revision: 1 }, 5: true, 6: { proxyMode: true, proxyUrl: 'http://127.0.0.1:7890', cliQuotaEnabled: false, modelOverrides: {} },
   8: false, 9: true, 11: ['proxyUrl'], 13: true,
   14: 'connection',
-  15: { phase: 'pending-login', connectionStage: 'authorizing', message: '请在浏览器中使用 Google 账户授权（模拟）', revision: 0 },
+  15: { phase: 'pending-login', connectionStage: 'authorizing', message: 'Авторизуйтесь в браузере через аккаунт Google (симуляция)', revision: 0 },
   16: 'https://accounts.google.com/o/oauth2/v2/auth?synthetic=offline-preview',
   17: '', 18: false, 19: '', 20: 'all',
 }, { remote: {}, control() {}, proxyControl() {}, readQuota() {} })
