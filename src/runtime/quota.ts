@@ -453,8 +453,11 @@ async function fetchQuotaSnapshotUncached(deps: QuotaDeps): Promise<QuotaSnapsho
     let state: QuotaTokenState
     try {
       state = parseTokenState(JSON.parse(await readFileImpl(tokenPath)))
-    } catch {
-      return failure(stamp(), 'token-missing', 'Не удаётся прочитать состояние входа официального CLI (antigravity-oauth-token)')
+    } catch (error) {
+      const missing = typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+      return failure(stamp(), 'token-missing', missing
+        ? 'Для квоты нужен отдельный вход в Antigravity CLI (agy). Вход в ACP и прогрев его не заменяют. Войдите в agy под тем же аккаунтом, проверьте /usage и снова нажмите «Запросить квоту».'
+        : 'Не удалось прочитать данные входа Antigravity CLI. Проверьте вход и команду /usage в agy, затем повторите запрос квоты.')
     }
     if (!state.accessToken && !state.refreshToken) {
       return failure(stamp(), 'token-missing', 'В состоянии входа официального CLI нет пригодного token; сначала войдите в Antigravity')

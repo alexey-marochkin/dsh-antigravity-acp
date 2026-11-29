@@ -343,6 +343,13 @@ describe('Цепочка fetchQuotaSnapshot', () => {
     expect(at(calls, 1).authorization).toBe('Bearer fresh-token')
   })
 
+  it('Если вход CLI отсутствует, подсказывает /usage, не отправляя запросов', async () => {
+    const { fetchImpl, calls } = fakeFetch(quotaRoutes())
+    const snapshot = await fetchQuotaSnapshot({}, { fetchImpl, binaryPaths: [], readFileImpl: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }) } })
+    expect(snapshot.error).toMatchObject({ code: 'token-missing', message: expect.stringContaining('/usage') })
+    expect(calls).toHaveLength(0)
+  })
+
   it('Без token сворачивается в читаемую ошибку без обращения к сети', async () => {
     const file = memoryTokenFile({})
     const { fetchImpl, calls } = fakeFetch(quotaRoutes())
