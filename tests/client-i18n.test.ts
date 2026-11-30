@@ -67,7 +67,7 @@ describe('client i18n', () => {
     // и тексты ошибок хоста обязаны быть в host-словарях, иначе UI покажет китайский.
     const hostRu = new Set<string>()
     const dictPath = join(process.cwd(), 'src', 'client-i18n', 'ru-host.js')
-    for (const m of readFileSync(dictPath, 'utf8').matchAll(/^\s*'((?:[^'\\]|\\.)*)'\s*:\s*'/gm)) hostRu.add(m[1])
+    for (const m of readFileSync(dictPath, 'utf8').matchAll(/^\s*'((?:[^'\\]|\\.)*)'\s*:\s*'/gm)) hostRu.add(m[1]!)
     const files: string[] = []
     const walk = (dir: string): void => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {

@@ -131,4 +131,12 @@ describe('共享 SessionMapStore 所有权与串行提交', () => {
     store.unclaim('chat', a)
     expect(store.owns('chat', b)).toBe(true)
   })
+
+  it('显式 delete 会同步从磁盘 sessions.json 移除，同时保留其它写入的键', async () => {
+    const dir = await directory()
+    await writeSessionMap(dir, { gone: entry(1) })
+    await writeSessionMap(dir, { keep: entry(2) })
+    await writeSessionMap(dir, {}, new Set(['gone']))
+    expect(await readSessionMap(dir)).toEqual({ keep: entry(2) })
+  })
 })

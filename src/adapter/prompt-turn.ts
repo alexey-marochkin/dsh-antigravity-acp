@@ -33,6 +33,7 @@ import { describePermissionRequest } from './permission-diagnostic.js'
 import { parsePermissionHandoff } from './permission-handoff.js'
 import type { PermissionDiagnostic } from './permission-diagnostic.js'
 import { inspectToolArguments, normalizeToolArguments, safeKeyNames } from './tool-args.js'
+import { TurnUsageAccounting } from './usage-accounting.js'
 
 /** 本文件使用的原创错误码（AGY_* 体系，与 agent-link / mcp-bridge 同族）。 */
 export const AGY_TURN_ERROR = {
@@ -121,6 +122,11 @@ export class PromptTurn {
   #nativeRefusals = 0
   #onNativeRefusal: PromptTurnOptions['onNativeRefusal']
   readonly #onPermissionDiagnostic: PromptTurnOptions['onPermissionDiagnostic']
+  /**
+   * 本回合的分步用量与上下文水位记账器：单步无工具回合精确直出 `PromptResponse.usage`，
+   * 多步工具回合在中间步上报实测水位、末步做差额对账与防爆环钳制。
+   */
+  readonly #usage = new TurnUsageAccounting()
   #nextIndex = 0
   #open: OpenBlock | undefined
   #producerDone = false
@@ -133,9 +139,8 @@ export class PromptTurn {
   #parkTimer: ReturnType<typeof setTimeout> | undefined
   #abortCleanup: (() => void) | undefined
   #terminated = false
+  /** 本回合是否收到过非空文本或工具调用。 */
   #hasOutput = false
-  /** 本回合最后一次 `usage_update.used`：agent 实测的当前上下文占用。 */
-  #contextUsed: number | undefined
   readonly #permissionIds = new Set<string>()
   readonly #onBridgePermission: PromptTurnOptions['onBridgePermission']
   readonly #onArgumentIssues: PromptTurnOptions['onArgumentIssues']
@@ -181,6 +186,13 @@ export class PromptTurn {
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
+
+  /** 记下 `usage_update` 报的上下文已用量。 */
+  noteUsage(usage: TokenUsage): void {
+    if (this.#terminated || this.#promptSettled) return
+    this.#usage.noteObservedUsed(usage.inputTokens)
+  }
+
 
   /** 把 session/update 交给当前回合（由 adapter 的稳定 handler 转发）。 */
   handleSessionUpdate(notification: SessionNotification): void {
@@ -311,7 +323,7 @@ export class PromptTurn {
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     const timer = setTimeout(() => {
       this.#parkTimer = undefined
-      this.finishRound()
+      this.finishRound(this.#usage.emitIntermediateStep())
     }, this.#parkSettleMs)
     timer.unref?.()
     this.#parkTimer = timer
@@ -418,7 +430,8 @@ export class PromptTurn {
       }, true)
       return
     }
-    this.finishRound(mapUsage(response.usage, this.#contextUsed))
+    // 单步直出真实 usage；多步工具回合按中间步水位与末步差额对账。
+    this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
@@ -501,9 +514,9 @@ export class PromptTurn {
         this.#appendText('reasoning', update.messageId ?? undefined, update.content)
         return
       case 'usage_update': {
-        // 只记录当前占用，供回合结束时校正上下文压力；容量（size）由 adapter 观察。
+        // 记录当前上下文水位，供中间步与末步用量对账。
         const used = update.used
-        if (typeof used === 'number' && Number.isFinite(used) && used > 0) this.#contextUsed = used
+        if (typeof used === 'number' && Number.isFinite(used) && used > 0) this.#usage.noteObservedUsed(used)
         return
       }
       case 'config_option_update': {

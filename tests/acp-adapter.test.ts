@@ -964,7 +964,7 @@ describe('StreamChunk 序列映射', () => {
       { type: 'block-start', index: 1, blockType: 'text' },
       { type: 'text-delta', index: 1, text: '！' },
       { type: 'block-end', index: 1, block: { type: 'text', text: '！' } },
-      { type: 'usage', usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17, reasoningTokens: 2 } },
+      { type: 'usage', usage: { inputTokens: 12, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 17, reasoningTokens: 2 } },
       { type: 'finish', reason: { kind: 'stop' } },
     ])
     expect(chunks.at(-1)?.type).toBe('finish')
