@@ -592,6 +592,7 @@ describe('ACP 编排 planner 会话顺序、隔离、取消、超时与 usage �
           inputTokens: 300,
           outputTokens: 100,
           cacheReadTokens: 20,
+          cacheWriteTokens: 0,
           reasoningTokens: 15,
           totalTokens: 435,
         },

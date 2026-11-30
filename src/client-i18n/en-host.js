@@ -1,5 +1,6 @@
 /** Host 回传的固定状态文本：命中则翻译，动态拼接的文本原样显示。 */
 const EN_HOST = {
+  'ACP 无法完整发送此对话的历史。未发送截断版本，请先在 DSH 中压缩历史后重试。': 'The full chat history does not fit in one ACP request. Nothing was sent. Compact the history in DSH and retry.',
   '尚未验证 ACP 连接': 'ACP connection not verified yet',
   '设置服务已卸载': 'The settings service has been unloaded',
   '正在取消官方连接…': 'Cancelling the official connection…',

@@ -1,5 +1,13 @@
 /**
- * 真机用量、缓存读取与上下文水位端到端回归测试（使用真实账号 + 真实 `agy acp`，零 mock）。
+ * 真机用量、缓存读取与上下文水位端到端回归测试（使用真实账号 + 真实官方 ACP
+ * server，零 mock）。测试不下载二进制、不自动登录。
+ *
+ * 运行前置（「已经准备好的二进制 + 授权」）：
+ *   1) 二进制：设置 `AGY_ACP_BIN` 指向官方 standalone ACP server
+ *      （`agy_acp_server` / `agy_acp_server.par` / `agy_acp_server.exe`），或让它
+ *      命中 production 缓存（`~/.cache/dsh-antigravity-host/<版本>/extract-<版本>/`）；
+ *   2) 授权：先用 DSH 插件的「连接 / 登录 ACP」完成一次授权，使其写入
+ *      `~/.gemini/antigravity-acp/{acp_token.json,settings.json}`。
  *
  * 运行方式：
  *   AGY_REAL_ACP=1 npx vitest run tests/real-usage-accounting.test.ts
@@ -11,6 +19,7 @@
  *    差额输入，整轮 `cacheReadTokens > 0`、`outputTokens > 0`，末步上下文水位严格锚定在
  *    单步窗口内（不按调用次数膨胀），且每一步样本都通过 DSH 严格校验。
  */
+import { randomUUID } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
   createAssistantMessage,
@@ -69,6 +78,28 @@ async function runStep(
 }
 
 describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用量、缓存与水位对账', () => {
+  it('сохраняет контекст двух реальных запросов без повтора истории', async () => {
+    const real = await createRealAdapter({ promptTimeoutMs: 60_000 })
+    try {
+      const marker = randomUUID()
+      const opts = { provider: 'antigravity-acp', model: 'server-default', sessionId: `smoke-${randomUUID()}` as GenerateOptions['sessionId'] }
+      const question = createUserMessage({ content: [{ type: 'text', text: `Remember this test code: ${marker}. Reply only OK.` }], source: { kind: 'user' } })
+      const first = await runStep(real.adapter, { ...opts, messages: [question] })
+      expect(first.finishKind).toBe('stop')
+      const id = real.links[0]?.sessionId
+      expect(id).toBeTruthy()
+      const second = await runStep(real.adapter, { ...opts, messages: [question,
+        createAssistantMessage({ content: first.blocks, source: { provider: opts.provider, model: opts.model } }),
+        createUserMessage({ content: [{ type: 'text', text: 'What test code did I give you? Reply with the code only.' }], source: { kind: 'user' } }),
+      ] })
+      expect(second.finishKind).toBe('stop')
+      expect(second.blocks.filter(b => b.type === 'text').map(b => b.text).join('')).toContain(marker)
+      expect(real.links).toHaveLength(1)
+      expect(real.links[0]?.sessionId).toBe(id)
+      expect(real.logs.some(line => line.message.includes(`复用 ACP 会话 session=${id}`))).toBe(true)
+    } finally { await real.dispose() }
+  }, 240_000)
+
   it('单步无工具回合：直出真实 PromptResponse.usage，含 outputTokens/reasoningTokens 且通过 DSH 校验', async () => {
     const real = await createRealAdapter()
     try {

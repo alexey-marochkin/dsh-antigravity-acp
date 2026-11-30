@@ -63,7 +63,7 @@ export interface AntigravityHostConfig {
   promptTimeoutMs?: number
   /**
    * 单次 ACP prompt 的 UTF-8 字节预算（默认 176,000）。上游硬上限 192,001 字节，
-   * 超限时从最旧历史整条裁剪；中文等多字节字符按实际字节计。
+   * 普通聊天不发送残缺历史；中文等多字节字符按实际字节计。
    */
   promptByteBudget?: number
   /**
@@ -89,19 +89,19 @@ export interface AntigravityHostConfig {
   proxyBypass?: string
   /**
    * 复用同一个 ACP 会话：同一 DSH 对话的后续回合只发送新增消息，不再每轮
-   * `session/new` 并重放全部历史。历史被压缩/回退、模型或工具目录变化时
+   * `session/new` 并重放全部历史。历史被压缩/回退或编辑时
    * 仍会受控重建。关闭后回到「每轮新会话 + 全量重放」的旧行为。
    */
   reuseSessions?: boolean
   /**
    * 跨进程恢复 ACP 会话：插件/宿主重启后，若上次留下会话映射，尝试用
-   * `session/load` 恢复该对话而不是从零重建。依赖 agent 的 `loadSession`
-   * 能力；agent 侧历史可能与 DSH 当前历史不一致，失败时自动回退重建。
+   * `session/resume` 或 `session/load` 恢复该对话。临时故障保留游标；
+   * 历史已改写则不能直接续接。
    */
   resumeSessions?: boolean
   /**
-   * 用户取消（停止按钮）后是否保留官方进程：默认关闭（立即回收，下一轮冷启动）。
-   * 开启后先等 `cancelGraceMs` 让 agent 确认停止；确认了就只丢弃会话、保留进程。
+   * 用户取消（停止按钮）后是否保留官方进程：默认开启，显式关闭则立即回收。
+   * 开启后先等 `cancelGraceMs` 让 agent 确认停止；确认后保留可复用会话和进程。
    */
   keepProcessAfterCancel?: boolean
   /** 取消后的确认宽限（毫秒）；0 表示不等待、立即回收。 */
@@ -268,7 +268,7 @@ export const Config = Schema.object({
   handshakeTimeoutMs: Schema.natural().min(1000).default(120_000).description('initialize 握手等待上限（毫秒）；官方进程冷启动（解压、杀软扫描）可能超过 1 分钟'),
   authTimeoutMs: Schema.natural().default(300_000).description('authenticate（需人工在浏览器完成 OAuth 授权）的等待上限（毫秒）'),
   promptTimeoutMs: Schema.natural().default(1_800_000).description('单轮 session/prompt 的等待上限（毫秒）'),
-  promptByteBudget: Schema.natural().min(16_000).max(191_000).default(176_000).description('单次 ACP prompt 的 UTF-8 字节预算（16000–191000）；超限时先裁剪最旧历史并在药丸提示。上游硬上限 192001 字节，中文等多字节字符按实际字节计'),
+  promptByteBudget: Schema.natural().min(16_000).max(191_000).default(176_000).description('单次 ACP prompt 的 UTF-8 字节预算（16000–191000）；普通聊天冷启动超限时需先在 DSH 中压缩历史。上游硬上限 192001 字节，中文等多字节字符按实际字节计'),
   toolCatalogByteBudget: Schema.natural().max(60_000).default(55_000).description('MCP 工具目录 JSON 字节预算（0–60000，默认 55000）；官方 agent 对超约 60KB 的目录会丢弃工具，超预算时从最长描述裁剪以保全部工具可见，名称与参数不变。0 禁用裁剪'),
   bridgeParkSettleMs: Schema.natural().default(50).description('并发 MCP tools/call 的聚合窗口（毫秒）'),
   modelOverrides: Schema.dict(ModelOverrideSchema).default({}).volatile().description('按模型 ID 的目录与生成设置，只作用于已登记的模型') as Schema<
@@ -278,11 +278,11 @@ export const Config = Schema.object({
   >,
   proxyUrl: Schema.string().volatile().description('官方进程出网代理，如 http://127.0.0.1:7890（缺 scheme 按 http 处理）。留空继承宿主代理，宿主也未配置时才直连'),
   proxyBypass: Schema.string().volatile().description('代理排除列表，逗号分隔，如 example.internal,*.internal；不支持 CIDR。localhost/127.0.0.1/::1 始终自动排除'),
-  reuseSessions: Schema.boolean().default(true).volatile().description('复用同一个 ACP 会话，后续回合只发送新增消息；历史被压缩/回退或模型、工具目录变化时自动重建。关闭则每轮新会话并重放全部历史'),
-  resumeSessions: Schema.boolean().default(false).volatile().description('重启后尝试用 session/load 恢复上次的 ACP 会话；依赖 agent 的 loadSession 能力，恢复失败会自动重建'),
-  keepProcessAfterCancel: Schema.boolean().default(false).volatile().description('用户取消后保留官方进程：宽限内确认 agent 已停止就只丢弃会话，下一轮不必冷启动；默认关闭'),
+  reuseSessions: Schema.boolean().default(true).volatile().description('复用同一个 ACP 会话，后续回合只发送新增消息；历史被压缩、编辑或回退时重建，选模与工具目录可在原会话更新。关闭则每轮新会话并重放全部历史'),
+  resumeSessions: Schema.boolean().default(true).volatile().description('重启后优先 session/resume，旧服务使用 session/load；临时故障保留游标待重试'),
+  keepProcessAfterCancel: Schema.boolean().default(true).volatile().description('用户取消后保留官方进程：宽限内确认 agent 已停止就保留可复用会话，下一轮不必冷启动；默认开启，显式 false 关闭'),
   cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('取消后等待 agent 确认停止的上限（毫秒）；0 表示不等待、立即回收'),
-  idleRecycleMs: Schema.natural().max(3_600_000).default(300_000).volatile().description('保留进程的最长空闲时间（毫秒），超时回收；0 表示不设上限。默认 5 分钟是本插件的资源回收策略，不代表上游缓存 TTL'),
+  idleRecycleMs: Schema.natural().max(3_600_000).default(0).volatile().description('保留进程的最长空闲时间（毫秒），超时回收；0 表示不设上限（默认）。显式正数仍按该空闲时长回收'),
   proxyMode: Schema.boolean().default(false).volatile().description('代理模式（默认关闭）：开启后模型生成改由本 bundle 的代理路由直连上游（自有 OAuth 登录态 + agy 线身份），并停用官方 ACP 路由；关闭恢复 ACP 模式'),
   acpEnabled: Schema.boolean().default(false).volatile().description('官方 ACP 生成链路（默认关闭）：开启且代理模式关闭时注册官方 ACP 路由；两者都关闭时不注册 ACP 与代理路由，只保留 AI Studio / Vertex AI'),
   cliQuotaEnabled: Schema.boolean().default(false).volatile().description('允许额度取数调用本机 agy CLI（默认关闭）。关闭时不启动 agy，套餐额度走内置直连，AI Credits 不查询。开启后 ACP 模式运行 agy -p /usage 与 agy -p /credits；代理模式套餐额度仍用代理账户，仅 AI Credits 调用 agy -p /credits'),

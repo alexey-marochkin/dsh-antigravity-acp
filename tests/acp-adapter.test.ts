@@ -25,7 +25,7 @@ import type { ImageReader } from '../src/adapter/image-content.js'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { SessionMapStore } from '../src/runtime/session-map.js'
 import type { SessionMapEntry } from '../src/runtime/session-map.js'
-import { outputHash, prefixHash, routeFingerprint } from '../src/adapter/session-reuse.js'
+import { outputHash, prefixHash, legacyRouteFingerprint } from '../src/adapter/session-reuse.js'
 import { AGY_TURN_ERROR } from '../src/adapter/prompt-turn.js'
 import { AGY_BRIDGE_ERROR, BRIDGE_MCP_SERVER_NAME } from '../src/bridge/mcp-bridge.js'
 import { AgentLink, AgentLinkError, AGY_LINK_ERROR } from '../src/protocol/agent-link.js'
@@ -211,7 +211,8 @@ function createHarness(
     reuseSessions: options.reuseSessions,
     resumeSessions: options.resumeSessions,
     sessionStore: options.sessionStore,
-    keepProcessAfterCancel: options.keepProcessAfterCancel,
+    // Неподтверждённый cancel тестовый агент не обрабатывает: старый режим проверяем явно.
+    keepProcessAfterCancel: options.keepProcessAfterCancel ?? false,
     cancelGraceMs: options.cancelGraceMs,
     idleRecycleMs: options.idleRecycleMs,
     promptByteBudget: options.promptByteBudget,
@@ -2401,6 +2402,17 @@ describe('审查回归：取消、身份、目录和历史', () => {
 })
 
 describe('prompt 重建与并发防御', () => {
+  it('при утрате сессии не отправляет урезанную историю чата', async () => {
+    const harness = createHarness({ readSettings: () => ({ promptByteBudget: 16_000 }) })
+    const opts = baseOptions({ sessionId: 'cold-chat' as AdapterRequestOptions['sessionId'], messages: [
+      createUserMessage({ content: [{ type: 'text', text: 'first'.repeat(5_000) }], source: { kind: 'user' } }),
+      createAssistantMessage({ content: [{ type: 'text', text: 'reply' }], source: { provider: AGY_PROVIDER_ID, model: 'gemini' } }),
+      ...baseOptions().messages,
+    ] })
+    await expect(collect(harness.adapter.stream(opts))).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED' })
+    expect(harness.agent.requestsFor('session/prompt')).toHaveLength(0)
+  })
+
   it('字节预算可配置：超限裁剪最旧历史、触发事件回调并写入提示块（issue #16）', async () => {
     const notices: Array<{ omittedCount: number; omittedBytes: number; totalBytes: number }> = []
     const harness = createHarness({
@@ -2579,8 +2591,8 @@ describe('取消后保留进程（可选）', () => {
     await vi.waitFor(() => expect(harness.recycles()).toBe(1), { timeout: 1_000 })
   })
 
-  it('默认关闭时取消立即回收', async () => {
-    const harness = createHarness()
+  it('явный keepProcessAfterCancel=false немедленно освобождает процесс', async () => {
+    const harness = createHarness({ keepProcessAfterCancel: false })
     const controller = new AbortController()
     const streaming = collect(harness.adapter.stream(baseOptions({ signal: controller.signal })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -2731,7 +2743,7 @@ describe('ACP 会话复用与跨进程恢复', () => {
   it.each([
     { kind: 'target' as const, before: { target: 'gemini-3-pro' }, after: { target: 'gemini-3-flash' }, expected: 'gemini-3-flash' },
     { kind: 'effort' as const, before: { effort: 'low' as const }, after: { effort: 'high' as const }, expected: 'gemini-3-pro-high' },
-  ])('会话复用时 $kind 变化会重建并采用新官方路由', async ({ before, after, expected }) => {
+  ])('изменение $kind переключает настройку в исходной сессии', async ({ before, after, expected }) => {
     let modelOverrides: Record<string, ModelOverride> = { 'gemini-3-pro': before }
     const configOptions = MODEL_CONFIG_OPTIONS.map(option => option.id === 'model' && option.type === 'select'
       ? { ...option, options: [...option.options.flatMap(item => 'value' in item ? [item] : []), { value: 'gemini-3-pro-low', name: 'Pro Low' }, { value: 'gemini-3-pro-high', name: 'Pro High' }] }
@@ -2744,14 +2756,15 @@ describe('ACP 会话复用与跨进程恢复', () => {
 
     modelOverrides = { 'gemini-3-pro': after }
     const second = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
-    await waitForRequest(harness.agent, 'session/new', 2)
+    await waitForRequest(harness.agent, 'session/prompt', 2)
     await replyWithText(harness, '第二轮回答', 1)
     await second
-    expect(harness.agent.requestsFor('session/new')).toHaveLength(2)
-    expect(harness.agent.requestsFor('session/set_config_option').at(-1)?.params.value).toBe(expected)
+    expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
+    expect(promptTexts(harness, 1)).not.toContain('第一轮回答')
+    expect(harness.agent.requestsFor('session/set_config_option').at(-1)?.params).toMatchObject({ sessionId: SESSION_1, value: expected })
   })
 
-  it('同一对话换模型时重建，不复用旧会话', async () => {
+  it('при смене модели отправляет дельту в ту же сессию', async () => {
     const harness = createHarness()
     const first = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION })))
     await waitForRequest(harness.agent, 'session/prompt')
@@ -2762,13 +2775,13 @@ describe('ACP 会话复用与跨进程恢复', () => {
     const second = collect(harness.adapter.stream(baseOptions({
       sessionId: DSH_SESSION, model: 'gemini-3-flash', messages: secondRoundMessages(),
     })))
-    await waitForRequest(harness.agent, 'session/new', 2)
-    await replyWithText(harness, '重建回答', 1)
-    expect(visibleText(await second)).toBe('重建回答')
-    // 重建走全量重放：prompt 里仍有工具策略与完整历史。
-    const rebuilt = promptTexts(harness, 1)
-    expect(rebuilt).toContain('<dsh-tool-policy>')
-    expect(rebuilt).toContain('你好')
+    await waitForRequest(harness.agent, 'session/prompt', 2)
+    expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
+    expect(harness.agent.requestsFor('session/set_config_option').at(-1)?.params).toMatchObject({ sessionId: SESSION_1, value: 'gemini-3-flash' })
+    expect(promptTexts(harness, 1)).not.toContain('你好')
+    expect(promptTexts(harness, 1)).toContain('第二个问题')
+    await replyWithText(harness, 'Ответ новой модели', 1)
+    expect(visibleText(await second)).toBe('Ответ новой модели')
   })
 
   it('历史被压缩或改写后重建', async () => {
@@ -3054,12 +3067,12 @@ describe('ACP 会话复用与跨进程恢复', () => {
   }
 
   function savedEntry(options = baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })): SessionMapEntry {
-    return { sessionId: 'saved-acp', cwd: process.cwd(), sentCount: 1, sentHash: prefixHash(options.messages, 1), outputHash: outputHash([{ type: 'text', text: '第一轮回答' }]), route: routeFingerprint(options, undefined, options.tools?.length ? BRIDGE_MCP_SERVER_NAME : undefined), updatedAt: Date.now() }
+    return { sessionId: 'saved-acp', cwd: process.cwd(), sentCount: 1, sentHash: prefixHash(options.messages, 1), outputHash: outputHash([{ type: 'text', text: '第一轮回答' }]), route: legacyRouteFingerprint(options, undefined, options.tools?.length ? BRIDGE_MCP_SERVER_NAME : undefined), updatedAt: Date.now() }
   }
 
   it('升级后旧的带工具会话不用 session/load，保留 DSH 历史并按短桥名重建', async () => {
     const request = baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages(), tools: TOOLS })
-    const entry = { ...savedEntry(request), route: routeFingerprint(request) }
+    const entry = { ...savedEntry(request), route: legacyRouteFingerprint(request) }
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: entry }), saveSessionMap: () => undefined })
     const running = collect(harness.adapter.stream(request))
@@ -3117,9 +3130,11 @@ describe('ACP 会话复用与跨进程恢复', () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     const original = harness.agent
-    original.on('session/load', () => { throw new Error('session removed') })
+    original.on('session/load', () => NO_REPLY)
     const running = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
     await waitForRequest(original, 'session/load')
+    const missing = { code: -32002, message: 'Resource not found', data: { uri: 'saved-acp' } }
+    await original.replyError('session/load', missing)
     await vi.waitFor(() => expect(harness.recycles()).toBe(1))
     await waitForRequest(harness.agent, 'session/prompt')
     expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
@@ -3142,20 +3157,24 @@ describe('ACP 会话复用与跨进程恢复', () => {
     expect(harness.agent.requestsFor('session/new')).toHaveLength(0)
   })
 
-  it('恢复后选模 RPC 被 agent 拒绝时回收重建', async () => {
+  it('при отказе смены модели не отправляет prompt и сохраняет восстановленную сессию', async () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     const original = harness.agent
     const drifted = MODEL_CONFIG_OPTIONS.map(option => option.id === 'model' && option.type === 'select' ? { ...option, currentValue: 'gemini-3-flash' } : option)
     original.on('session/load', () => ({ configOptions: drifted }))
     original.on('session/set_config_option', () => { throw new Error('model selection rejected') })
-    const running = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
-    await waitForRequest(original, 'session/set_config_option')
-    await vi.waitFor(() => expect(harness.recycles()).toBe(1))
-    await waitForRequest(harness.agent, 'session/prompt')
+    const request = baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })
+    await expect(collect(harness.adapter.stream(request))).rejects.toThrow('model selection rejected')
     expect(original.requestsFor('session/prompt')).toHaveLength(0)
-    expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
-    await replyWithText(harness, 'correct model'); await running
+    expect(harness.recycles()).toBe(0)
+    original.on('session/set_config_option', () => ({ configOptions: MODEL_CONFIG_OPTIONS }))
+    const retry = collect(harness.adapter.stream(request))
+    await waitForRequest(original, 'session/prompt')
+    expect(original.requestsFor('session/prompt')[0]?.params.sessionId).toBe('saved-acp')
+    expect(original.requestsFor('session/load')).toHaveLength(1)
+    expect(original.requestsFor('session/new')).toHaveLength(0)
+    await replyWithText(harness, 'correct model'); await retry
   })
 
   it('恢复会话的工具仍通过新 token 的真实 MCP 桥 park 与回填', async () => {
@@ -3209,17 +3228,20 @@ describe('ACP 会话复用与跨进程恢复', () => {
     await replyWithText(a, '重建回答', 1); await returned
   })
 
-  it('load 超时回收后重建，不复用仍可能发送回放的旧连接', async () => {
+  it('после таймаута не повторяет историю, при новом запросе восстанавливает тот же ID', async () => {
     const harness = createHarness({ resumeSessions: true, loadSessionCapability: true, promptTimeoutMs: 300,
       loadSessionMap: async () => ({ [`${DSH_SESSION}::chat`]: savedEntry() }), saveSessionMap: () => undefined })
     const original = harness.agent
     original.on('session/load', () => NO_REPLY)
-    const running = collect(harness.adapter.stream(baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })))
-    await waitForRequest(original, 'session/load')
-    await vi.waitFor(() => expect(harness.recycles()).toBe(1))
+    const request = baseOptions({ sessionId: DSH_SESSION, messages: secondRoundMessages() })
+    await expect(collect(harness.adapter.stream(request))).rejects.toMatchObject({ code: AGY_LINK_ERROR.REQUEST_TIMEOUT })
+    expect(original.requestsFor('session/prompt')).toHaveLength(0)
+    const retry = collect(harness.adapter.stream(request))
     await waitForRequest(harness.agent, 'session/prompt')
-    await replyWithText(harness, 'timeout fallback'); await running
-    expect(harness.agent.requestsFor('session/new')).toHaveLength(1)
+    expect(harness.agent.requestsFor('session/load')[0]?.params.sessionId).toBe('saved-acp')
+    expect(harness.agent.requestsFor('session/new')).toHaveLength(0)
+    expect(promptTexts(harness, 0)).not.toContain('第一轮回答')
+    await replyWithText(harness, 'timeout retry'); await retry
   })
 
   it('load 期间取消会回收连接，不再发送 prompt', async () => {

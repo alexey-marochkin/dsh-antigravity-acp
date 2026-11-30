@@ -71,9 +71,12 @@ export function messageFingerprint(message: RequestMessage): string {
   return stable(messageValue(message))
 }
 
-export function prefixHash(messages: readonly RequestMessage[], count: number = messages.length): string {
+export function prefixHash(messages: readonly RequestMessage[], count: number = messages.length, legacy = false): string {
   const hash = createHash('sha256')
-  for (const message of messages.slice(0, count)) hash.update(messageFingerprint(message)).update('\0')
+  for (const message of messages.slice(0, count)) {
+    // Обновление содержимого системного слота не является правкой истории диалога.
+    hash.update(!legacy && message.role === 'system' ? 'system' : messageFingerprint(message)).update('\0')
+  }
   return hash.digest('hex')
 }
 
@@ -101,7 +104,18 @@ export function outputMatches(fresh: readonly RequestMessage[], expected: string
   return outputHash(blocks) === expected
 }
 
-export function routeFingerprint(
+// Модель и усилие меняются через ACP; отдельный MCP-каталог не является маршрутом.
+export function routeFingerprint(options: Pick<AdapterRequestOptions, 'provider'>, bridgeServerName?: string): string {
+  return createHash('sha256').update(stable({ provider: options.provider, bridgeServerName })).digest('hex')
+}
+
+export function systemSlotsHash(options: Pick<AdapterRequestOptions, 'system' | 'messages'>, count: number): string {
+  const slots = options.messages.slice(0, count).filter(m => m.role === 'system').map(messageValue)
+  return createHash('sha256').update(stable([options.system ?? '', slots])).digest('hex')
+}
+
+// Проверяем старую карту строго по прежней схеме перед переносом её курсора.
+export function legacyRouteFingerprint(
   options: Pick<AdapterRequestOptions, 'provider' | 'model' | 'reasoningEffort' | 'system' | 'tools'>,
   override?: { target?: string; effort?: string },
   bridgeServerName?: string,

@@ -20,7 +20,7 @@
 | `handshakeTimeoutMs` | `120000` | ACP `initialize` 握手与首个 `session/new` 的上限（毫秒）。官方 PyInstaller 进程冷启动实测约 52 秒、热启动约 10 秒，旧默认 15 秒会使冷启动登录超时；官方 1.5.2 冷启动到 `session/new` 返回实测约 36 秒（#23），超过普通请求默认 30 秒，故首个建会话同用此档。建过会话后 `session/new` 回到 `requestTimeoutMs`；调用方显式 `timeoutMs`（如标题、压缩、planner）始终优先。 |
 | `authTimeoutMs` | `300000` | 交互式 `authenticate` 等待上限（毫秒），独立于普通请求超时。 |
 | `promptTimeoutMs` | `1800000` | 单个 `session/prompt` 上限（毫秒）；工具 park 不表示上游 prompt 已结束。 |
-| `promptByteBudget` | `176000` | 单次 ACP prompt 的 UTF-8 字节预算（16000–191000）。上游硬上限 192001 字节，超限时从最旧历史整条裁剪，保留固定块与最近对话；裁剪事实写入宿主日志并在额度药丸警示（最近 10 分钟）。按字节而非 token 计量，中文等多字节字符占用更多预算。压缩请求同样受此预算约束。 |
+| `promptByteBudget` | `176000` | 单次 ACP prompt 的 UTF-8 字节预算（16000–191000）。上游硬上限 192001 字节，普通聊天冷启动时若历史装不下，不发送残缺历史：先在 DSH 中压缩再重试。无会话 ID 的一次性请求仍可裁剪并提示。按字节而非 token 计量，中文等多字节字符占用更多预算。压缩请求同样受此预算约束。 |
 | `toolCatalogByteBudget` | `55000` | MCP 工具目录 JSON 字节预算（0–60000）。官方 agent 对超约 60KB 的工具目录会丢弃工具（实测 100KB 丢 4 个）；超预算时从最长描述裁剪以保全部工具可见，名称与参数不变，裁剪写入宿主日志。0 禁用裁剪。 |
 | `bridgeParkSettleMs` | `50` | 并发 MCP 工具调用聚合窗口（毫秒）；不是工具执行超时。 |
 | `modelOverrides` | `{}` | 按模型 ID 设置：`enabled` 决定是否出现在选择器，不填则使用所在路由的默认规则；`effort` 是默认思考档位，`name` 覆盖显示名，`target` 指定官方模型 ID。只作用于目录已有条目。旧版与即将下线的模型默认关闭，可显式设为 `true`；已过官方下线日的 Antigravity 家族从设置列表移除，残留键随保存清理。 |
@@ -28,11 +28,11 @@
 | `features` | `{}` | 附属功能模块的逐项开关（即时生效，保存即挂载 / 卸载，无需重载宿主），整份字典字段：键是功能 id，值为是否启用，默认全关。当前登记 `image-gen`（图像生成，仅代理模式兼容）：开启后注册 `agy_image_generate` 工具，模型调用即用代理账户的 Gemini 图像模型生成图片，预览图落到对话、原始文件保留生成格式。设置页「高级」页的「附属功能」区按 `src/features/specs.ts` 的规格表渲染；当前生成模式不在某功能的兼容模式内时，即使开关打开也不挂载。功能模块与核心 ACP / 代理生成链路解耦，经注入的宿主能力面（工具注册、附件写入、代理线传输）通信；规格与实现不一致会在加载期抛错阻断装载。 |
 | `proxyUrl` | 未设置 | 显式出网代理；留空继承 Host 代理环境，Host 也未配置才直连。代理模式支持 HTTP/HTTPS CONNECT；ACP 模式另支持 SOCKS5、SOCKS5H。 |
 | `proxyBypass` | 未设置 | 兼容既有配置的逗号分隔排除列表，支持域名匹配，不支持 CIDR；始终合并 localhost、127.0.0.1、::1。设置页不提供此控制项。 |
-| `reuseSessions` | `true` | 复用同一个 ACP 会话：同一 DSH 对话的后续回合只发送**新增消息**，不再每轮 `session/new` 并重放全部历史。历史被压缩、回退或编辑，模型/思考强度变化，工具目录变化，或 MCP 桥被其他对话接管时自动重建。关闭后回到旧的「每轮新会话 + 全量重放」。 |
-| `resumeSessions` | `false` | 插件或 Host 重启后，尝试用 `session/load` 恢复上次的 ACP 会话。映射写在缓存目录的 `sessions.json`，只存会话 ID、cwd、已发送条数、输入/输出与路由 sha256 和时间戳，不存对话内容、system 提示或工具 schema。恢复失败或前缀不一致时自动回退为新轮重建。 |
-| `keepProcessAfterCancel` | `false` | 用户按停止后是否保留官方进程。关闭时立即回收（下一轮冷启动）；开启后先等 `cancelGraceMs` 确认 agent 已停止，确认了就只丢弃会话、保留进程。 |
+| `reuseSessions` | `true` | 复用同一个 ACP 会话：同一 DSH 对话的后续回合只发送**新增消息**，不再每轮 `session/new` 并重放全部历史。历史被压缩、回退或编辑时重建。模型和思考强度可在原会话切换；已有 MCP 桥更新工具目录，系统提示更新作为增量发送。关闭后回到旧的「每轮新会话 + 全量重放」。 |
+| `resumeSessions` | `true` | 插件或 Host 重启后，优先用 `session/resume`，未声明该能力时使用 `session/load`。映射写在缓存目录的 `sessions.json`，只存会话 ID、cwd、已发送条数、输入/输出与路由 sha256 和时间戳，不存对话内容、system 提示或工具 schema。旧会话明确不存在或前缀不一致时重建；临时通信故障保留游标待重试。设为 `false` 可关闭跨进程恢复（显式值优先于默认值）。 |
+| `keepProcessAfterCancel` | `true` | 用户按停止后是否保留官方进程。开启（默认）时先等 `cancelGraceMs` 确认 agent 已停止，确认后保留可复用会话和进程；显式设为 `false` 关闭（立即回收，下一轮冷启动）。 |
 | `cancelGraceMs` | `30000` | 取消后等待 agent 确认停止的上限（毫秒）；`0` 表示不等待、立即回收进程。热启动约 10 秒，30 秒留出余量。 |
-| `idleRecycleMs` | `300000` | 保留进程的最长空闲时间（毫秒），超时回收释放内存；`0` 表示不设上限。适用于聊天、预热及目录发现结束；等待工具和取消排空不算空闲。5 分钟是插件资源策略，不代表上游缓存寿命。 |
+| `idleRecycleMs` | `0` | 保留进程的最长空闲时间（毫秒），超时回收释放内存；`0` 表示不设上限（默认）。适用于聊天、预热及目录发现结束；等待工具和取消排空不算空闲。显式正数仍按该空闲时长回收，不代表上游缓存寿命。 |
 | `acpEnabled` | `false` | 官方 ACP 生成链路开关（即时生效）。默认关闭：ACP 与代理都关闭时不注册 `antigravity-acp` 与 `antigravity-proxy`，插件只保留 AI Studio / Vertex AI 两条 API 路由。Google 现行政策把消费级账号经第三方客户端调用 Antigravity / agy 列为违规，ACP 与代理模式计划在后续版本移除。 |
 | `proxyMode` | `false` | 代理模式开关（即时生效，保存即切换，无需重载）。开启后生成改由本 bundle 的代理路由 `antigravity-proxy` 直连上游：插件自持登录态（先导入官方 CLI 登录态，缺失时 loopback OAuth），以 agy CLI 线身份请求 Cloud Code Assist；同时注销官方 ACP 路由 `antigravity-acp`。关闭恢复 ACP 模式。两模式互斥；额度药丸跟随当前模式取对应账户。图片输入需宿主附件服务在场：单图 4MP / 1MB 请求版本、整请求 12MB 内联预算，超预算按最旧优先协商 offload；附件服务缺席时报 `UNSUPPORTED_MODALITY`。 |
 | `cliQuotaEnabled` | `false` | 是否允许额度取数调用本机官方 `agy` CLI（即时生效）。默认关闭：任何模式都不 spawn `agy`，套餐额度走内置直连，AI Credits 不查询。开启后 ACP 模式运行 `agy -p /usage` 与 `agy -p /credits`；代理模式套餐额度仍用代理账户，只有 AI Credits 调用 `agy -p /credits`。需要本机已安装并登录官方 CLI。 |
@@ -53,7 +53,7 @@
   "autoDownload": true,
   "acpVersion": "1.5.2",
   "reuseSessions": true,
-  "resumeSessions": false,
+  "resumeSessions": true,
   "proxyUrl": "http://127.0.0.1:7890"
 }
 ```
@@ -85,15 +85,15 @@ ACP 官方 agent 在同一会话内会保留上下文（2026-10-23 真机验证�
 
 ### 取消与进程保留
 
-`session/cancel` 是通知，不代表官方 agent 的执行已经停止；因此默认仍在取消后回收进程（安全优先，代价是下一轮冷启动）。开启 `keepProcessAfterCancel` 后：
+`session/cancel` 是通知，不代表官方 agent 的执行已经停止。默认开启 `keepProcessAfterCancel`，先给 `cancelGraceMs` 让 agent 回应 `cancelled`，确认后保留可复用会话和进程（下一轮免冷启动）；显式关闭则立即回收（安全优先，下一轮冷启动）。流程如下：
 
-- 先给 `cancelGraceMs`（默认 30 秒，热启动约 10 秒）让 agent 回应 `cancelled`；确认了就只丢弃会话、保留进程（下一轮免冷启动）。
+- 先给 `cancelGraceMs`（默认 30 秒，热启动约 10 秒）让 agent 回应 `cancelled`；确认后保留可复用会话和进程（下一轮免冷启动）。
 - 宽限内没有确认、本地超时或通信失败 → 照旧回收；本地 promise 结束不等于 agent 已停止。`cancelGraceMs=0` 表示立即回收。
 - 新轮不能撤销旧回合的取消宽限；需等待确认或完成回收后才使用连接。
-- 保留期间 `idleRecycleMs` 内没有新消息 → 回收，释放常驻内存。
+- 保留期间若设置了正的 `idleRecycleMs`，超过该空闲时长没有新消息 → 回收，释放常驻内存；默认 `idleRecycleMs=0` 不设上限。
 - 保留进程不等于复用会话：被取消的会话一律作废，避免沿用可能仍在执行的 turn。
 
-实测（2026-10-23，官方 1.4.0）：同一会话空闲 60s、120s 后仍能复述上一轮暗号，响应耗时稳定（约 3s）；`usage_update.used` 持续累计（3463 → 3628 → 3745）。官方会话空闲 TTL 未知；ACP 会话上下文、Gemini 显式缓存与模型前缀缓存不是同一个保证。默认 5 分钟仅是本插件在启动延迟与常驻资源之间选取的回收策略，可自行调整或设 0 禁用。
+实测（2026-10-23，官方 1.4.0）：同一会话空闲 60s、120s 后仍能复述上一轮暗号，响应耗时稳定（约 3s）；`usage_update.used` 持续累计（3463 → 3628 → 3745）。官方会话空闲 TTL 未知；ACP 会话上下文、Gemini 显式缓存与模型前缀缓存不是同一个保证。默认 `idleRecycleMs=0` 不回收常驻进程；如需回收可显式设置正数空闲时长。
 
 ### 编排模式（planner → executor）
 

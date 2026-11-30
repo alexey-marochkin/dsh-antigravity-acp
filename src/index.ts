@@ -628,7 +628,7 @@ export function apply(ctx: Context, input: AntigravityPluginConfig): void {
       modelOverrides: config.modelOverrides,
       readSettings: () => ({ ...config, sessionStore: config.resumeSessions ? sessionStore : undefined }),
       onHistoryNotice: (info) => historyNotices.push(info),
-      // ACP 会话复用：同一条 DSH 对话的后续回合只发增量；重启恢复默认关闭。
+      // ACP 会话复用：同一条 DSH 对话的后续回合只发增量；重启后优先恢复同一会话。
       reuseSessions: config.reuseSessions,
       resumeSessions: config.resumeSessions,
       keepProcessAfterCancel: config.keepProcessAfterCancel,

@@ -129,6 +129,8 @@ interface BridgeChannel {
 /** HTTP 会话通道：transport 是 Streamable HTTP 实现，需要按请求分发。 */
 interface HttpChannel extends BridgeChannel {
   transport: StreamableHTTPServerTransport
+  inFlightPosts: number
+  retired?: boolean
 }
 
 /** 单个对话在桥内的隔离作用域。 */
@@ -216,6 +218,13 @@ export class McpToolBridge {
     return this.#activeOwner === DEFAULT_SCOPE_OWNER ? undefined : this.#activeOwner
   }
 
+  /** Отключает выдачу инструментов на время запроса без MCP, не отзывая токены других чатов. */
+  deactivateRound(): void {
+    this.resetPending('已切换 ACP 回合')
+    this.#activeOwner = DEFAULT_SCOPE_OWNER
+    this.#activeScope().tools = []
+  }
+
   /** 指定对话的作用域是否仍有效（token 未失效，原有 MCP 通道可直接复用）。 */
   hasScope(owner: string): boolean {
     return this.#scopes.get(owner)?.valid === true
@@ -301,8 +310,9 @@ export class McpToolBridge {
   #closeScopeChannels(scope: BridgeScope): void {
     for (const [sessionId, channel] of scope.sessions) {
       scope.sessions.delete(sessionId)
-      void channel.transport.close().catch(() => undefined)
-      void channel.server.close().catch(() => undefined)
+      channel.retired = true
+      // Сначала доставляем результат уже начатого tools/call, затем закрываем SSE.
+      if (!channel.inFlightPosts) void channel.transport.close().catch(() => undefined)
     }
   }
 
@@ -535,6 +545,18 @@ export class McpToolBridge {
       // 为它在该作用域下开一条独立通道，使每个 ACP 会话的 MCP Client 都能连上桥。
       channel = await this.#createHttpChannel(scope)
     }
+    if (req.method === 'POST') {
+      const current = channel
+      current.inFlightPosts++
+      // handleRequest может завершиться до ответа JSON-RPC: ждём завершения самой HTTP-записи.
+      const finished = (): void => {
+        res.off('finish', finished)
+        res.off('close', finished)
+        if (--current.inFlightPosts === 0 && current.retired) void current.transport.close().catch(() => undefined)
+      }
+      res.once('finish', finished)
+      res.once('close', finished)
+    }
     try {
       await channel.transport.handleRequest(req, res)
     } catch {
@@ -563,7 +585,7 @@ export class McpToolBridge {
         if (channel) scope.sessions.set(sessionId, channel)
       },
     })
-    channel = { server, transport }
+    channel = { server, transport, inFlightPosts: 0 }
     // Protocol.connect 会把已有的 onclose 链到自己的处理器上，因此必须在
     // connect 之前挂好清理：会话关闭时从路由表摘除并关掉它自己的 server。
     transport.onclose = () => {

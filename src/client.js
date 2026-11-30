@@ -50,10 +50,10 @@ window.__ModuleLoader__.load({
       { key: 'reuseSessions', group: 'general', checkbox: true, defaultChecked: true, acpOnly: true, label: msg('复用 ACP 会话'), hint: msg('只发送新增消息；上下文不一致时自动重建。') },
       { key: 'proxyUrl', group: 'network', label: msg('出网代理'), placeholder: 'http://127.0.0.1:7890', hint: msg('留空继承宿主代理环境。') },
       { key: 'agyCliPath', group: 'network', label: msg('官方 CLI 路径'), placeholder: msg('留空自动查找 agy'), hint: msg('仅用于模型目录和可选的 CLI 额度查询。') },
-      { key: 'resumeSessions', group: 'advanced', checkbox: true, acpOnly: true, label: msg('重启后恢复 ACP 会话'), hint: msg('需开启会话复用；恢复失败时自动重建。') },
-      { key: 'keepProcessAfterCancel', group: 'advanced', checkbox: true, acpOnly: true, label: msg('取消后保留进程'), hint: msg('仅在官方进程确认停止后保留。') },
+      { key: 'resumeSessions', group: 'advanced', checkbox: true, defaultChecked: true, acpOnly: true, label: msg('重启后恢复 ACP 会话'), hint: msg('需开启会话复用；恢复失败时自动重建。') },
+      { key: 'keepProcessAfterCancel', group: 'advanced', checkbox: true, defaultChecked: true, acpOnly: true, label: msg('取消后保留进程'), hint: msg('仅在官方进程确认停止后保留。') },
       { key: 'cancelGraceMs', group: 'advanced', numeric: true, defaultValue: 30000, min: 0, max: 60000, acpOnly: true, label: msg('取消确认宽限（毫秒）'), hint: msg('0 表示立即回收。') },
-      { key: 'idleRecycleMs', group: 'advanced', numeric: true, defaultValue: 300000, min: 0, max: 3600000, acpOnly: true, label: msg('进程空闲回收（毫秒）'), hint: msg('默认 5 分钟；0 表示禁用。') },
+      { key: 'idleRecycleMs', group: 'advanced', numeric: true, defaultValue: 0, min: 0, max: 3600000, acpOnly: true, label: msg('进程空闲回收（毫秒）'), hint: msg('0 表示不回收（默认）；填正数则空闲超时后回收。') },
     ]
 
     /**

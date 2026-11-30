@@ -24,7 +24,7 @@ import type {
 import type { AcpRequestOptions, AdapterPreparedCall, AdapterRequestOptions, AdapterRequestOwner } from './request-options.js'
 import { isNonChatModel } from './model-catalog-policy.js'
 import type { AnyRequest, McpServer as AcpMcpServer, PromptResponse, SessionConfigOption, SessionNotification, Usage } from '@agentclientprotocol/sdk'
-import { AgentLinkError } from '../protocol/agent-link.js'
+import { AgentLinkError, AGY_LINK_ERROR } from '../protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { BRIDGE_MCP_SERVER_NAME, McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
@@ -51,7 +51,7 @@ import type { HistoryTruncationInfo } from '../runtime/history-notices.js'
 import { AGY_TURN_ERROR, mapUsage, PromptTurn } from './prompt-turn.js'
 import type { AcpLifecycle } from '../runtime/lifecycle.js'
 import { ContinuationState } from './continuation-state.js'
-import { incrementalMessages, outputHash, outputMatches, prefixHash, prefixMatches, reusableSessionKey, routeFingerprint } from './session-reuse.js'
+import { incrementalMessages, legacyRouteFingerprint, outputHash, outputMatches, prefixHash, prefixMatches, reusableSessionKey, routeFingerprint, systemSlotsHash } from './session-reuse.js'
 import { SessionMapStore } from '../runtime/session-map.js'
 import type { SessionMapEntry } from '../runtime/session-map.js'
 import type { ModelOverride, OrchestratorConfig } from '../settings.js'
@@ -227,6 +227,7 @@ interface ReusedSession {
   sentCount: number
   sentHash: string
   route: string
+  systemHash: string
   /** 上一步实际交付输出的指纹；尚未完成的回合不能恢复。 */
   outputHash?: string
   /** 该会话是否注册过 MCP 工具；只有这类会话依赖桥的 token 归属。 */
@@ -394,12 +395,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
    * agent 默认模型上。短路只认本会话自己确认过的值。
    */
   #sessionModelValues = new Map<string, string>()
-  /**
-   * 建立时**自己声明过** model 选择器的会话。只有这种会话才能用
-   * `#modelSelector.currentValue` 短路：会话省略 configOptions 时选择器仍留着
-   * 上一个会话的值，拿它短路会让新会话跑在 agent 默认模型上。
-   */
-  #sessionModelDeclared = new Set<string>()
+  /** Только селектор этой сессии может подтвердить текущую модель без запроса. */
+  #sessionModelSelectors = new Map<string, ModelSelector>()
   /** 模型目录的观察来源，用于列表页在真实会话之前就能给出缓存目录。 */
   #catalogObserved = false
   /** 目录缓存的惰性读取结果（只读一次）。 */
@@ -1106,14 +1103,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /* ── ACP 会话复用 ─────────────────────────────────────────────────── */
 
   /** 只把真正影响官方路由的覆盖项纳入指纹，改名和显示开关不触发无谓重建。 */
-  #sessionRouteFingerprint(options: AdapterRequestOptions): string {
+  #legacyRouteFingerprint(options: AdapterRequestOptions): string {
     const setting = modelSettingFor(this.#modelSettingsSnapshot(), options.model)
     const override = setting.target !== undefined
       ? { target: setting.target }
       : options.reasoningEffort === undefined && setting.effort !== undefined
         ? { effort: setting.effort }
         : undefined
-    return routeFingerprint(options, override, options.tools?.length ? BRIDGE_MCP_SERVER_NAME : undefined)
+    return legacyRouteFingerprint(options, override, options.tools?.length ? BRIDGE_MCP_SERVER_NAME : undefined)
   }
 
   /**
@@ -1128,9 +1125,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       return undefined
     }
     if (entry.cwd !== this.#cwd) return discard('会话工作目录与当前不一致')
-    if (entry.route !== this.#sessionRouteFingerprint(options)) return discard('模型、系统提示、工具目录或 MCP 桥已变化')
+    const route = routeFingerprint(options, BRIDGE_MCP_SERVER_NAME)
+    const legacy = entry.systemHash === undefined
+    if (entry.route !== (legacy ? this.#legacyRouteFingerprint(options) : route)) return discard('路由或 MCP 桥已变化')
     if (options.messages.length <= entry.sentCount) return discard('没有新增消息')
-    if (!prefixMatches(options.messages, entry.sentCount, entry.sentHash)) return discard('历史不是已发送前缀的追加')
+    if (prefixHash(options.messages, entry.sentCount, legacy) !== entry.sentHash) return discard('历史不是已发送前缀的追加')
     if (entry.cancelled !== true && !outputMatches(options.messages.slice(entry.sentCount), entry.outputHash)) return discard('上一轮输出已变化或来自其他会话')
     if (entry.cancelled !== true && options.messages.slice(entry.sentCount).some((message) => message.role === 'tool')) return discard('新增消息包含工具结果')
     if (incrementalMessages(options.messages, entry.sentCount, { skipToolResults: entry.cancelled === true }).length === 0) return discard('没有可发送的增量，按完整历史重建')
@@ -1153,24 +1152,28 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     this.#suppressUpdates += 1
     try {
-      const response = await link.loadSession({
+      const response = await link.restoreSession({
         sessionId: entry.sessionId,
         cwd: this.#cwd,
         mcpServers,
         _meta: { antigravity: { enabledTools: [], eagerMcpServers: tools.length > 0 ? [BRIDGE_MCP_SERVER_NAME] : [] } },
       }, { signal: options.signal, timeoutMs: Math.min(this.#promptTimeoutMs, 120_000) })
       this.observeSessionConfigOptions(response.configOptions, entry.sessionId)
-      if (findModelSelector(response.configOptions)) this.#rememberSessionModelSelector(entry.sessionId)
-      await this.#applyModelSelection(link, entry.sessionId, options.model, options.reasoningEffort, options.signal)
       throwIfAborted(options.signal)
     } catch (error) {
-      this.#log?.warn(`antigravity-acp: session/load 恢复失败，按新轮重建 session=${entry.sessionId}`, error)
-      // 恢复失败可能仍有迟到回放；重建前回收连接。
+      this.#log?.warn(`antigravity-acp: не удалось восстановить сессию ${entry.sessionId}`, error)
       this.#bridge.invalidateRound('恢复失败', key)
-      this.#scheduleRecycle(link)
+      this.#scheduleRecycle(link, true)
       await this.#settleRecycle()
       throwIfAborted(options.signal)
-      return discard('session/load 失败')
+      // Сетевой таймаут не доказывает удаление сессии. Не заменяем её по тексту ошибки.
+      const rpc = error instanceof AgentLinkError ? error.jsonRpc : undefined
+      const missing = rpc?.code === -32002 && (rpc.data as { uri?: unknown } | undefined)?.uri === entry.sessionId
+      if (missing || (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)) {
+        return discard('Сервер не может восстановить сессию')
+      }
+      this.#sessionStore?.unclaim(key, this.#sessionOwner)
+      throw error
     } finally {
       this.#suppressUpdates -= 1
     }
@@ -1179,9 +1182,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       sessionId: entry.sessionId,
       link,
       sentCount: entry.sentCount,
-      sentHash: entry.sentHash,
+      sentHash: legacy ? prefixHash(options.messages, entry.sentCount) : entry.sentHash,
       outputHash: entry.outputHash,
-      route: entry.route,
+      route,
+      systemHash: entry.systemHash ?? systemSlotsHash(options, entry.sentCount),
       usesTools: tools.length > 0,
       ...(entry.cancelled === true ? { cancelled: true } : {}),
     }
@@ -1208,7 +1212,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#sessions.delete(record.key)
     this.#bridge.releaseScope(record.key)
     this.#sessionModelValues.delete(record.sessionId)
-    this.#sessionModelDeclared.delete(record.sessionId)
+    this.#sessionModelSelectors.delete(record.sessionId)
     this.#sessionThoughtSelectors.delete(record.sessionId)
     this.#log?.info(`antigravity-acp: ${reason}`)
     if (closeRemote) this.#closeSession(record.link, record.sessionId)
@@ -1231,8 +1235,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#evictMemorySession(record, 'MCP 桥作用域已失效，保留恢复映射', true)
       return undefined
     }
-    if (record.route !== this.#sessionRouteFingerprint(options)) {
-      this.#dropSession(record, '模型、系统提示或工具目录已变化')
+    if (!record.usesTools && options.tools?.length && this.#resumeSessions && this.#sessionStore) {
+      this.#evictMemorySession(record, 'Подключаем MCP при восстановлении этой сессии', false)
+      return undefined
+    }
+    if (record.route !== routeFingerprint(options, BRIDGE_MCP_SERVER_NAME) || (!record.usesTools && options.tools?.length)) {
+      this.#dropSession(record, 'Изменился маршрут, системная настройка или требуется впервые подключить MCP')
       return undefined
     }
     if (options.messages.length <= record.sentCount) {
@@ -1268,7 +1276,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       link,
       sentCount: options.messages.length,
       sentHash: prefixHash(options.messages),
-      route: this.#sessionRouteFingerprint(options),
+      route: routeFingerprint(options, BRIDGE_MCP_SERVER_NAME),
+      systemHash: systemSlotsHash(options, options.messages.length),
       usesTools: (options.tools?.length ?? 0) > 0,
     }
     this.#sessions.set(key, record)
@@ -1294,6 +1303,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       sentHash: record.sentHash,
       outputHash: record.outputHash ?? outputHash([]),
       route: record.route,
+      systemHash: record.systemHash,
       updatedAt: Date.now(),
       ...(record.cancelled === true ? { cancelled: true } : {}),
     })
@@ -1309,6 +1319,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   ): void {
     if (this.#sessions.get(record.key) !== record) return
     record.sentCount = options.messages.length
+    record.systemHash = systemSlotsHash(options, record.sentCount)
     record.sentHash = prefixHash(options.messages)
     record.outputHash = outputHash(blocks)
     // 取消标记只豁免一轮输出指纹校验：仅在非取消的完整交付后清除。
@@ -1334,21 +1345,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  /**
-   * 记录「本会话自己声明过 model 选择器」。与会话复用表同一上限，超出时淘汰
-   * 最早的一条并连带清掉它的模型值记录。
-   */
-  #rememberSessionModelSelector(sessionId: string): void {
-    this.#sessionModelDeclared.delete(sessionId)
-    this.#sessionModelDeclared.add(sessionId)
-    while (this.#sessionModelDeclared.size > 64) {
-      const oldest = this.#sessionModelDeclared.values().next().value
-      if (oldest === undefined) break
-      this.#sessionModelDeclared.delete(oldest)
-      this.#sessionModelValues.delete(oldest)
-    }
-  }
-
   /** 丢弃会话记录并关闭对端会话；失败忽略——记录本来就已经不可信。 */
   #dropSession(record: ReusedSession, reason: string): void {
     if (this.#sessions.get(record.key) !== record) return
@@ -1356,7 +1352,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#bridge.releaseScope(record.key)
     this.#sessionStore?.delete(record.key, this.#sessionOwner)
     this.#sessionModelValues.delete(record.sessionId)
-    this.#sessionModelDeclared.delete(record.sessionId)
+    this.#sessionModelSelectors.delete(record.sessionId)
     this.#sessionThoughtSelectors.delete(record.sessionId)
     this.#log?.info(`antigravity-acp: 放弃 ACP 会话复用（${reason}）`)
     this.#closeSession(record.link, record.sessionId)
@@ -1394,7 +1390,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#sessions.delete(record.key)
       this.#bridge.releaseScope(record.key)
       this.#sessionModelValues.delete(record.sessionId)
-      this.#sessionModelDeclared.delete(record.sessionId)
+      this.#sessionModelSelectors.delete(record.sessionId)
       this.#log?.info(`antigravity-acp: 关闭 ACP 会话（${reason}）`)
       this.#closeSession(record.link, record.sessionId)
     }
@@ -1945,6 +1941,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 复用会话时无工具的一次性请求（标题、压缩）不接管桥：轮换 token 会让同一
       // worker 上仍在复用的 ACP 会话失去工具连接。关闭复用时恢复旧的每轮清桥。
       if (tools.length > 0 || !this.#reuseSessions) this.#bridge.beginRound(this.#fitTools(tools), owner)
+      else this.#bridge.deactivateRound()
       if (tools.length > 0) {
         if (!this.#bridge.listening) await this.#bridge.start()
         check()
@@ -1960,7 +1957,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }, { signal: options.signal })
       check()
       this.observeSessionConfigOptions(session.configOptions, session.sessionId)
-      if (findModelSelector(session.configOptions)) this.#rememberSessionModelSelector(session.sessionId)
       this.#lifecycle?.roundPhase('model')
       await this.#applyModelSelection(link, session.sessionId, options.model, options.reasoningEffort, options.signal)
       check()
@@ -2013,10 +2009,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let sessionId: string
     if (reused) {
       // 复用：同一 ACP 会话已有原生历史，只发本轮新增消息；同时把 MCP 桥活跃作用域切回本对话。
-      if (tools.length > 0 && key !== undefined) this.#bridge.activateRound(this.#fitTools(tools), key)
-      else this.#bridge.resetPending('已切换 ACP 回合')
+      if (reused.usesTools) this.#bridge.activateRound(this.#fitTools(tools), reused.key)
+      else this.#bridge.deactivateRound()
       link = reused.link
       sessionId = reused.sessionId
+      await this.#applyModelSelection(link, sessionId, options.model, options.reasoningEffort, options.signal)
       this.#log?.info(
         `antigravity-acp: 复用 ACP 会话 session=${sessionId} 已发送消息=${reused.sentCount}` +
           ` 本轮新增=${options.messages.length - reused.sentCount}`,
@@ -2107,7 +2104,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           `antigravity-acp: 转交的工具调用参数与 schema 不符 tool=${info.tool}` +
             `（缺少必填=[${info.missing.join(',')}] 未声明键=${info.unknownCount}个[${info.unknown.join(',')}]；仅键名，入桥后修正别名并预检）`,
         ),
-      onConfigOptions: (observed) => this.observeSessionConfigOptions(observed),
+      onConfigOptions: (observed) => this.observeSessionConfigOptions(observed, sessionId),
       onPermissionDiagnostic: (diagnostic) =>
         this.#log?.warn(`antigravity-acp: 权限请求结构（仅诊断，不代表授权） ${JSON.stringify(diagnostic)}`),
       onNativeRefusal: (info) =>
@@ -2134,8 +2131,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         ? await buildPromptDeltaWithImages(
             incrementalMessages(options.messages, reused.sentCount, { skipToolResults: reused.cancelled === true }),
             this.#imageOptions(options.signal),
+            reused.systemHash !== systemSlotsHash(options, reused.sentCount)
+              ? { system: options.system, slots: options.messages.slice(0, reused.sentCount).filter(m => m.role === 'system') }
+              : undefined,
           )
-        : await buildPromptWithImages(options.system, options.messages, tools, this.#imageOptions(options.signal))
+        : await buildPromptWithImages(options.system, options.messages, tools, {
+            ...this.#imageOptions(options.signal), throwOnHistoryOverflow: key !== undefined,
+          })
       options.admissionSignal?.throwIfAborted()
       if (record === undefined && key !== undefined && this.#reuseSessions) record = this.#rememberSession(options, key, link, sessionId)
       // 新 prompt 尚未开始，旧恢复游标不能再用于并发恢复。
@@ -2147,7 +2149,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     } catch (error) {
       // prompt 还没发出去就失败（图片不可用 / 被取消 / 内容不支持）：刚建立的
       // ACP 会话与磁盘 claim 必须当场回收，不能只靠空闲回收兜底。
-      this.#bridge.invalidateRound('prompt 构造失败', key)
+      if (!reused) this.#bridge.invalidateRound('prompt 构造失败', key)
       this.#releaseTurnSubscription(turn)
       if (this.#turn === turn) this.#turn = undefined
       const ephemeral = this.#ephemeral.get(turn)
@@ -2155,7 +2157,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#ephemeral.delete(turn)
         this.#closeSession(ephemeral, turn.sessionId)
       }
-      if (record) this.#dropSession(record, 'prompt 构造失败')
+      if (reused) this.#persistSession(reused) // Ни один байт prompt не отправлен; курсор остаётся действительным.
+      else if (record) this.#dropSession(record, 'prompt 构造失败')
       else if (key !== undefined) this.#sessionStore?.unclaim(key, this.#sessionOwner)
       this.#lifecycle?.failed(error)
       throw error
@@ -2382,6 +2385,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     // session/new 与 session/load 允许省略 configOptions。一次不完整观测
     // 不能抹掉已知目录或选择器，否则后续会话会无故失去模型路由能力。
     if (selector) {
+      if (sessionId) {
+        this.#sessionModelSelectors.delete(sessionId)
+        this.#sessionModelSelectors.set(sessionId, selector)
+        if (this.#sessionModelSelectors.size > 64) this.#sessionModelSelectors.delete(this.#sessionModelSelectors.keys().next().value!)
+        this.#sessionModelValues.delete(sessionId)
+      }
       this.#modelSelector = selector
       this.#catalog = toModelCatalog(AGY_PROVIDER_ID, selector)
       this.#catalogSource = 'acp'
@@ -2490,7 +2499,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       },
     })
     assertChatModel(model, requested)
-    const selector = this.#modelSelector
+    const ownSelector = this.#sessionModelSelectors.get(sessionId)
+    const selector = ownSelector ?? this.#modelSelector
     if (!selector) {
       throw llmError(
         'Antigravity ACP 会话未声明任何 model 类配置选项（select + category/name 匹配 model），无法为该 provider 选择模型',
@@ -2499,8 +2509,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     // 两种短路都只认本会话自己的证据：已确认写入过的值，或本会话建立时自己
     // 声明的选择器当前值。连接级选择器可能来自别的会话，不能用。
-    const modelAlreadySet = this.#sessionModelValues.get(sessionId) === requested
-      || (this.#sessionModelDeclared.has(sessionId) && selector.currentValue === requested)
+    const modelAlreadySet = (this.#sessionModelValues.get(sessionId) ?? ownSelector?.currentValue) === requested
     if (!modelAlreadySet) {
       // 自诊断：把路由结果落进宿主日志（模型选择出问题时，这是唯一能看到「DSH
       // 给的 id → 我们发出去的 configId/value」的地方）。
@@ -2523,8 +2532,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
       // RPC 成功即接受选模；服务端可归一化模型 ID，不再额外要求回显逐字一致。
       // 缺少模型配置时保留现有目录，后续 config_option_update 仍可更新它。
-      this.#rememberSessionModelValue(sessionId, requested)
       if (response.configOptions) this.observeSessionConfigOptions(response.configOptions, sessionId)
+      this.#rememberSessionModelValue(sessionId, requested)
     }
 
     // 切换 model 后重新读取该会话的 thought_level：若目标带有明确档位且未同步，显式写入 thought_level

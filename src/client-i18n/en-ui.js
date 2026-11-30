@@ -136,7 +136,7 @@ const EN_UI = {
   '取消确认宽限（毫秒）': 'Cancel confirmation grace (ms)',
   '0 表示立即回收。': '0 recycles immediately.',
   '进程空闲回收（毫秒）': 'Idle process recycle (ms)',
-  '默认 5 分钟；0 表示禁用。': 'Defaults to 5 minutes; 0 disables it.',
+  '0 表示不回收（默认）；填正数则空闲超时后回收。': 'By default (0), the process stays running. Enter a positive idle timeout in milliseconds to stop it automatically.',
   '最大 ACP 连接数（maxConcurrentSessions）': 'Max ACP connections (maxConcurrentSessions)',
   '连接排队超时（queueTimeoutMs）': 'Connection queue timeout (queueTimeoutMs)',
   '普通请求超时（requestTimeoutMs）': 'Request timeout (requestTimeoutMs)',

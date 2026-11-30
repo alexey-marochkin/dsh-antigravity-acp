@@ -27,7 +27,13 @@ describe('continuation request integrity', () => {
     state.emitted(call)
     expect(state.accepts(continuation(base), 1)).toBe(true)
   })
-  it.each(['model', 'reasoning', 'system', 'history', 'inserted-system', 'schema', 'assistant'] as const)('rejects changed %s', (kind) => {
+  it('accepts the same tool result after the host updates its tool catalog', () => {
+    const base = initial()
+    const state = new ContinuationState(base)
+    state.emitted(call)
+    expect(state.accepts({ ...continuation(base), tools: [] }, 1)).toBe(true)
+  })
+  it.each(['model', 'reasoning', 'system', 'history', 'inserted-system', 'assistant'] as const)('rejects changed %s', (kind) => {
     const base = initial()
     const state = new ContinuationState(base)
     state.emitted(call)
@@ -37,7 +43,6 @@ describe('continuation request integrity', () => {
     if (kind === 'system') next.system = 'new policy'
     if (kind === 'history') next.messages[0] = createUserMessage({ content: [{ type: 'text', text: 'changed' }], source: { kind: 'user' } })
     if (kind === 'inserted-system') next.messages.splice(1, 0, createSystemMessage('new policy'))
-    if (kind === 'schema') next.tools = [{ ...next.tools![0]!, parameters: { type: 'object' } }]
     if (kind === 'assistant') next.messages[1] = createAssistantMessage({ content: [{ ...call, arguments: '{"path":"other"}' }], source: { provider: base.provider, model: base.model } })
     expect(state.accepts(next, 1)).toBe(false)
   })

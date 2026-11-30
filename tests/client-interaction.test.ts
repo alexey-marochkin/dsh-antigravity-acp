@@ -692,7 +692,7 @@ describe('settings card with real React state and effects', () => {
     await act(async () => {
       for (const input of inputs) input.props.onChange({ target: input.props.type === 'checkbox'
         ? { checked: !input.props.checked }
-        : { value: input.props.type === 'number' ? String(input.props.min ?? 0) : 'test-value' } })
+        : { value: input.props.type === 'number' ? String(Number(input.props.min ?? 0) + 1) : 'test-value' } })
       modelControl(renderer, 'enabled', 'gemini-3-pro').props.onChange({ target: { checked: false } })
       modelControl(renderer, 'effort', 'claude-sonnet-5-5').props.onChange({ target: { value: 'high' } })
     })
@@ -1677,12 +1677,18 @@ describe('settings card with real React state and effects', () => {
     expect(modelControl(renderer, 'enabled', 'new-model')).toBeDefined()
   })
 
-  it('shows session switches and submits timers as numbers, preserving zero', async () => {
+  it('shows session defaults: reuse, resume and keepProcessAfterCancel on, idle recycle 0', async () => {
     const service = transport()
     const { renderer } = await mount(service.remote)
     expect(renderer.root.findByProps({ name: 'reuseSessions' }).props.checked).toBe(true)
-    expect(renderer.root.findByProps({ name: 'resumeSessions' }).props.checked).toBe(false)
-    expect(renderer.root.findByProps({ name: 'keepProcessAfterCancel' }).props.checked).toBe(false)
+    expect(renderer.root.findByProps({ name: 'resumeSessions' }).props.checked).toBe(true)
+    expect(renderer.root.findByProps({ name: 'keepProcessAfterCancel' }).props.checked).toBe(true)
+    expect(renderer.root.findByProps({ name: 'idleRecycleMs' }).props.value).toBe(0)
+  })
+
+  it('shows session switches and submits timers as numbers, preserving zero', async () => {
+    const service = transport(document({ keepProcessAfterCancel: false, idleRecycleMs: 300000 }))
+    const { renderer } = await mount(service.remote)
     expect(renderer.root.findByProps({ name: 'cancelGraceMs' }).props.value).toBe(30000)
     expect(renderer.root.findByProps({ name: 'idleRecycleMs' }).props.value).toBe(300000)
     await act(async () => {

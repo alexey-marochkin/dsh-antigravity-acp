@@ -26,11 +26,11 @@ describe('live settings schema and runtime references', () => {
   })
 
   it('启动、并发等普通配置仍保持普通类型，默认开关和零值正确', () => {
-    const config = liveHostConfig(Config({ cancelGraceMs: 0, idleRecycleMs: 0 }))
+    const config = liveHostConfig(Config({ cancelGraceMs: 0 }))
     expect(config.autoWarmup).toBe(true)
     expect(config.reuseSessions).toBe(true)
-    expect(config.resumeSessions).toBe(false)
-    expect(config.keepProcessAfterCancel).toBe(false)
+    expect(config.resumeSessions).toBe(true)
+    expect(config.keepProcessAfterCancel).toBe(true)
     expect(config.cliQuotaEnabled).toBe(false)
     expect(config.proxyMode).toBe(false)
     expect(config.cancelGraceMs).toBe(0)
@@ -39,6 +39,14 @@ describe('live settings schema and runtime references', () => {
     expect(config.handshakeTimeoutMs).toBe(120000)
     expect(config.extraArgs).toEqual([])
     expect(config.modelOverrides).toEqual({})
+  })
+
+  it('显式 resumeSessions=false、keepProcessAfterCancel=false 与正数 idleRecycleMs 保持生效，不被默认值覆盖', () => {
+    const config = liveHostConfig(Config({ resumeSessions: false, keepProcessAfterCancel: false, idleRecycleMs: 300_000 }))
+    expect(config.resumeSessions).toBe(false)
+    expect(config.keepProcessAfterCancel).toBe(false)
+    expect(config.idleRecycleMs).toBe(300_000)
+    expect(liveHostConfig(Config({ idleRecycleMs: 60_000 })).idleRecycleMs).toBe(60_000)
   })
 
   it('Vertex 默认关闭并通过即时引用更新项目、区域和模型列表', () => {

@@ -35,6 +35,8 @@ import type {
   PromptResponse,
   RequestPermissionRequest,
   RequestPermissionResponse,
+  ResumeSessionRequest,
+  ResumeSessionResponse,
   SessionNotification,
   SetSessionConfigOptionRequest,
   SetSessionConfigOptionResponse,
@@ -604,6 +606,41 @@ export class AgentLink {
     const response = await this.request<LoadSessionResponse>('session/load', request, options)
     this.#boundSessionId = request.sessionId
     return response
+  }
+
+  /**
+   * `sessionCapabilities.resume` 是否已声明：支持 `session/resume`（轻量恢复，
+   * 不重放历史）。与 `session/load` 的顶层 `loadSession` 能力是两套独立声明。
+   */
+  supportsResumeSession(): boolean {
+    const caps = this.#initializeResponse?.agentCapabilities as
+      { sessionCapabilities?: { resume?: unknown }; session_capabilities?: { resume?: unknown } } | null | undefined
+    const resume = caps?.sessionCapabilities?.resume ?? caps?.session_capabilities?.resume
+    return resume !== undefined && resume !== null
+  }
+
+  /** 轻量恢复已有会话（仅当 agent 声明 `sessionCapabilities.resume` 时可用）。 */
+  async resumeSession(request: ResumeSessionRequest, options?: AgentLinkRequestOptions): Promise<ResumeSessionResponse> {
+    this.#requireInitialized('session/resume')
+    if (!this.supportsResumeSession()) {
+      throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端未声明 session/resume，无法轻量恢复会话')
+    }
+    const response = await this.request<ResumeSessionResponse>('session/resume', request, options)
+    this.#boundSessionId = request.sessionId
+    return response
+  }
+
+  /**
+   * 恢复已有会话的统一入口：优先 `session/resume`（不重放历史），agent 未声明
+   * 该能力时退回 `session/load`。两条路径各自校验声明能力；resume 一旦失败原样
+   * 抛出，不回退 load——结果不明时不重复尝试另一方法。
+   */
+  async restoreSession(request: LoadSessionRequest, options?: AgentLinkRequestOptions): Promise<LoadSessionResponse | ResumeSessionResponse> {
+    this.#requireInitialized('session/restore')
+    if (this.supportsResumeSession()) {
+      return this.resumeSession(request, options)
+    }
+    return this.loadSession(request, options)
   }
 
   /** 关闭一个会话，释放 agent 侧状态；失败原样抛给调用方决定是否忽略。 */

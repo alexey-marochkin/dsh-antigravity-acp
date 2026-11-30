@@ -20,7 +20,7 @@ function configuration(options: AdapterRequestOptions): string {
   return stable({
     provider: options.provider, model: options.model, effort: options.reasoningEffort?.toString(),
     system: options.system ?? '',
-    tools: [...(options.tools ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+    // Актуальные инструменты проверяет MCP-мост при вызове, не курсор истории.
   })
 }
 

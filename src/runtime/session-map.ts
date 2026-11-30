@@ -28,6 +28,8 @@ export interface SessionMapEntry {
   outputHash: string
   /** 路由指纹：模型、思考强度、系统提示与工具目录。 */
   route: string
+  /** Присутствует в новой схеме курсора; текст системных инструкций не сохраняется. */
+  systemHash?: string
   /** 最近一次成功发送的时间（毫秒）。 */
   updatedAt: number
   /** 上一轮被用户取消并已由 agent 确认停止：允许下一轮跳过输出指纹与中断工具结果校验。 */
@@ -74,6 +76,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         sentHash: row.sentHash,
         outputHash: row.outputHash,
         route: row.route,
+        ...(isHash(row.systemHash) ? { systemHash: row.systemHash as string } : {}),
         updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
         ...(row.cancelled === true ? { cancelled: true } : {}),
       }

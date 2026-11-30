@@ -157,7 +157,7 @@ describe('会话粘性（ACP 会话复用需要同一 worker）', () => {
     await a2
   })
 
-  it('falls back to another worker instead of queueing behind an unrelated conversation', async () => {
+  it('не переносит живой чат на другой процесс, если прежний worker временно занят', async () => {
     const { pool, workers } = setup({ capacity: 2 })
     const a1 = run(pool, request('s1'))
     await flush()
@@ -173,15 +173,16 @@ describe('会话粘性（ACP 会话复用需要同一 worker）', () => {
     await flush()
     expect(workers[0]!.calls.length).toBe(2)
 
-    // s1 回来时只死等自己的 worker 会卡住；应改落到空闲的 worker1。
     const a2 = run(pool, request('s1'))
     await flush()
-    expect(pool.read().queue?.waiting).toBe(0)
-    expect(workers[1]!.calls.length).toBe(2)
-    workers[1]!.calls[1]!.complete('finish')
-    await a2
+    expect(pool.read().queue?.waiting).toBe(1)
+    expect(workers[1]!.calls).toHaveLength(1)
     workers[0]!.calls[1]!.complete('finish')
     await b1
+    await flush()
+    expect(workers[0]!.calls[2]!.options.sessionId).toBe('s1')
+    workers[0]!.calls[2]!.complete('finish')
+    await a2
   })
 
   it('title requests do not claim affinity', async () => {

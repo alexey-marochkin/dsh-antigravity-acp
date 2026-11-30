@@ -359,6 +359,201 @@ describe('AgentLink v1 能力协商', () => {
   })
 })
 
+describe('AgentLink 会话恢复（session/resume 优先，回退 session/load）', () => {
+  it('supportsResumeSession 仅当声明 sessionCapabilities.resume 时为真', async () => {
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } })
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    expect(link.supportsResumeSession()).toBe(true)
+    await link.close()
+  })
+
+  it('supportsResumeSession 未声明 resume 时为假', async () => {
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: {} } })
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    expect(link.supportsResumeSession()).toBe(false)
+    await link.close()
+  })
+
+  it('supportsResumeSession resume 为 null 时为假', async () => {
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: null } } } })
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    expect(link.supportsResumeSession()).toBe(false)
+    await link.close()
+  })
+
+  it('supportsResumeSession 兼容 snake_case session_capabilities.resume 声明', async () => {
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { session_capabilities: { resume: {} } } } })
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    expect(link.supportsResumeSession()).toBe(true)
+    await link.close()
+  })
+
+  it('resumeSession 发送 session/resume 并保存会话 id', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    let seenParams: unknown
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } })
+      } else if (message.method === 'session/resume') {
+        seenParams = message.params
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { configOptions: [] } })
+      }
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    const response = await link.resumeSession({ sessionId: 's-resume', cwd: '/tmp' })
+    expect(response).toEqual({ configOptions: [] })
+    expect(seenParams).toMatchObject({ sessionId: 's-resume', cwd: '/tmp' })
+    expect(link.sessionId).toBe('s-resume')
+    expect(methods).toEqual(['initialize', 'session/resume'])
+    await link.close()
+  })
+
+  it('未声明 resume 时 resumeSession 抛 UNSUPPORTED_CAPABILITY 且不发请求', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: {} } })
+      }
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    await expect(link.resumeSession({ sessionId: 's', cwd: '/tmp' })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    expect(methods).toEqual(['initialize'])
+    await link.close()
+  })
+
+  it('restoreSession 声明 resume 时优先走 session/resume，不重放历史', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    let resumeParams: unknown
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } })
+      } else if (message.method === 'session/resume') {
+        resumeParams = message.params
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { configOptions: [] } })
+      } else if (message.method === 'session/load') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { configOptions: [] } })
+      }
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    const response = await link.restoreSession({ sessionId: 's-pref', cwd: '/tmp', mcpServers: [] })
+    expect(response).toEqual({ configOptions: [] })
+    expect(link.sessionId).toBe('s-pref')
+    expect(resumeParams).toMatchObject({ sessionId: 's-pref', cwd: '/tmp' })
+    expect(methods).toEqual(['initialize', 'session/resume'])
+    await link.close()
+  })
+
+  it('未声明 resume 但声明 loadSession 时 restoreSession 回退 session/load', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+      } else if (message.method === 'session/load') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { configOptions: [] } })
+      }
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    const response = await link.restoreSession({ sessionId: 's-load', cwd: '/tmp', mcpServers: [] })
+    expect(response).toEqual({ configOptions: [] })
+    expect(link.sessionId).toBe('s-load')
+    expect(methods).toEqual(['initialize', 'session/load'])
+    await link.close()
+  })
+
+  it('resume 声明但 session/resume 失败时不回退 session/load，错误原样抛出', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } })
+      } else if (message.method === 'session/resume') {
+        await reply({ jsonrpc: '2.0', id: message.id!, error: { code: -32000, message: 'session removed' } })
+      } else if (message.method === 'session/load') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { configOptions: [] } })
+      }
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    await expect(link.restoreSession({ sessionId: 's', cwd: '/tmp', mcpServers: [] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.AGENT_REFUSED })
+    expect(methods).toEqual(['initialize', 'session/resume'])
+    await link.close()
+  })
+
+  it('既无 resume 也无 loadSession 时 restoreSession 抛 UNSUPPORTED_CAPABILITY', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: {} } })
+      }
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    await expect(link.restoreSession({ sessionId: 's', cwd: '/tmp', mcpServers: [] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    expect(methods).toEqual(['initialize'])
+    await link.close()
+  })
+
+  it('restoreSession 保留调用方 timeoutMs（resume 路径按显式超时计时）', async () => {
+    vi.useFakeTimers()
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } })
+      }
+      // session/resume 装聋：靠超时时刻判定实际生效的档位。
+    })
+    const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 5_000 })
+    link.start()
+    await link.initialize()
+    const pending = link.restoreSession({ sessionId: 's', cwd: '/tmp', mcpServers: [] }, { timeoutMs: 500 })
+    const rejected = expect(pending).rejects.toMatchObject({ code: AGY_LINK_ERROR.REQUEST_TIMEOUT })
+    await vi.advanceTimersByTimeAsync(500)
+    await rejected
+    await link.close()
+  })
+})
+
 describe('AgentLink 事件与会话', () => {
   it('session/update 通知分发到注册回调', async () => {
     const pair = fakePair()

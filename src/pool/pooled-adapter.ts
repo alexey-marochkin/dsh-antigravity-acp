@@ -266,10 +266,8 @@ export class PooledAcpAdapter extends LlmAdapter {
     const affinityKey = this.affinityKey(options)
     if (affinityKey !== undefined) {
       const pinned = this.slots[this.affinity.get(affinityKey) ?? -1]
-      // 空闲就用自己的 worker（保住 ACP 会话复用）；被别的对话占用时不硬等——
-      // 宁可这一轮换 worker 重建会话，也不让用户看着「没反应」。同一对话自己的
-      // 并发请求由上面的 owner 分支负责排队，不会走到这里。
-      if (pinned && !pinned.leased && !pinned.worker.adapter.busy) return pinned
+      // Ждём свой процесс в отменяемой очереди с queueTimeoutMs, не теряя живой ACP-чат.
+      if (pinned) return !pinned.leased && !pinned.worker.adapter.busy ? pinned : undefined
     }
     const free = this.slots.filter(s => !s.leased && !s.worker.adapter.busy)
     if (free.length > 0) {

@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { AnyMessage, Stream } from '@agentclientprotocol/sdk'
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { AgentLink } from '../src/protocol/agent-link.js'
 import { AntigravityAcpAdapter } from '../src/adapter/antigravity-adapter.js'
@@ -37,6 +37,7 @@ function assistant(text: string) {
 interface RecordedAgent {
   stream: Stream
   methods: string[]
+  prompts: string[]
   closedSessions: string[]
   resumedSessions: string[]
 }
@@ -47,6 +48,7 @@ function createFakeAgent(): RecordedAgent {
   const reader = clientToAgent.readable.getReader()
   const writer = agentToClient.writable.getWriter()
   const methods: string[] = []
+  const prompts: string[] = []
   const closedSessions: string[] = []
   const resumedSessions: string[] = []
   let seq = 0
@@ -83,6 +85,7 @@ function createFakeAgent(): RecordedAgent {
         closedSessions.push(String(msg.params?.sessionId ?? ''))
         await writer.write({ jsonrpc: '2.0', id: msg.id!, result: {} })
       } else if (msg.method === 'session/prompt') {
+        prompts.push(JSON.stringify(msg.params?.prompt))
         const sessionId = String(msg.params?.sessionId ?? '')
         await writer.write({
           jsonrpc: '2.0',
@@ -100,6 +103,7 @@ function createFakeAgent(): RecordedAgent {
   return {
     stream: { writable: clientToAgent.writable, readable: agentToClient.readable },
     methods,
+    prompts,
     closedSessions,
     resumedSessions,
   }
@@ -222,31 +226,26 @@ describe('多会话共享 Worker 与软/硬失效分离', () => {
     }
   })
 
-  it('系统提示变化时按完整历史安全重建，不误报恢复映射错误', async () => {
+  it('обновляет инструкции и инструменты без повторной отправки истории', async () => {
     const agent = createFakeAgent()
     const { adapter, teardown } = makeAdapter(agent)
     try {
-      const q1 = user('Q1')
-      const r1 = await collect(adapter.stream({
-        sessionId: 'session-hard' as GenerateOptions['sessionId'],
-        provider: 'antigravity-acp',
-        model: 'gemini-4-neon',
-        system: 'sys-v1',
-        tools: TOOLS,
-        messages: [q1],
-      }))
-      expect(r1).toBe('reply:acp-session-1')
-
-      const r2 = await collect(adapter.stream({
-        sessionId: 'session-hard' as GenerateOptions['sessionId'],
-        provider: 'antigravity-acp',
-        model: 'gemini-4-neon',
-        system: 'sys-v2',
-        tools: TOOLS,
-        messages: [q1, assistant(r1), user('Q2')],
-      }))
-      expect(r2).toBe('reply:acp-session-2')
-      expect(agent.methods.filter((m) => m === 'session/new')).toHaveLength(2)
+      const opts = { sessionId: 'refresh' as GenerateOptions['sessionId'], provider: 'antigravity-acp', model: 'gemini-4-neon' }
+      const q1 = user('old-question-marker')
+      const r1 = await collect(adapter.stream({ ...opts, system: 'sys-v1', tools: TOOLS, messages: [createSystemMessage('slot-v1'), q1] }))
+      const prefix = [createSystemMessage('slot-v2'), q1, assistant(r1), user('second-question')]
+      const r2 = await collect(adapter.stream({ ...opts, system: 'sys-v2', tools: [{ ...TOOLS[0]!, name: 'new_tool' }], messages: prefix }))
+      expect(r2).toBe('reply:acp-session-1')
+      expect(agent.prompts[1]).toContain('sys-v2')
+      expect(agent.prompts[1]).toContain('slot-v2')
+      expect(agent.prompts[1]).not.toContain('old-question-marker')
+      expect(agent.prompts[1]).not.toContain(r1)
+      expect(adapter.bridge.toolNames()).toEqual(['new_tool'])
+      await collect(adapter.stream({ ...opts, system: 'sys-v2', tools: [], messages: [...prefix, assistant(r2), user('third-question')] }))
+      expect(adapter.bridge.toolNames()).toEqual([])
+      expect(agent.prompts[2]).not.toContain('slot-v2')
+      expect(agent.prompts[2]).not.toContain('sys-v2')
+      expect(agent.methods.filter(m => m === 'session/new')).toHaveLength(1)
     } finally {
       await teardown()
     }

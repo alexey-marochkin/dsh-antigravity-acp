@@ -89,7 +89,7 @@ export async function buildPromptWithImages(
       throw llmError('单次 ACP prompt 超出字节预算：请精简当前输入或新建对话', 'AGY_PROMPT_TOO_LARGE')
     }
     throw llmError(
-      `ACP 全量重放的历史超出单次 prompt 字节预算（历史约 ${Math.ceil(fitted.omittedBytes / 1024)} KB 装不下），需要先压缩历史后重试`,
+      'ACP 无法完整发送此对话的历史。未发送截断版本，请先在 DSH 中压缩历史后重试。',
       'CONTEXT_WINDOW_EXCEEDED',
     )
   }
@@ -119,8 +119,14 @@ export async function buildPromptWithImages(
  */
 export async function buildPromptDeltaWithImages(
   messages: readonly RequestMessage[], options: ImageContentOptions,
+  refreshedSystem?: { system?: string; slots: readonly RequestMessage[] },
 ): Promise<ContentBlock[]> {
   const content: ContentBlock[] = []
+  if (refreshedSystem) {
+    content.push({ type: 'text', text: 'DSH has replaced the previous host instructions with the following current snapshot.' })
+    content.push({ type: 'text', text: `<dsh-system>${refreshedSystem.system ?? ''}</dsh-system>` })
+    await appendMessageContent(content, refreshedSystem.slots, options)
+  }
   await appendMessageContent(content, messages, options)
   assertPromptWithinBudget(content, options.maxPromptBytes)
   return content
