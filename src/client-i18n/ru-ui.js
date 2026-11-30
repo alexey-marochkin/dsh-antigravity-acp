@@ -400,4 +400,11 @@ const RU_UI = {
   '在对话中显示计划': 'Show plan in conversation',
   '开启后在对话中以文本块展示规划结果。': 'Emits the generated plan as a text block in the conversation.',
   '先由 Planner 生成计划，再由 Executor 按步骤执行；ACP 模式下 Planner 在工作区运行内置只读命令，不经过 DSH 审批。': 'Planner produces a step-by-step plan before Executor runs it; in ACP mode, Planner runs built-in read-only commands in the workspace without DSH approval.',
+
+  // 0.1.50+ 附属功能（features）界面文案
+  '实验性功能：行为与可用性可能随上游变化。': 'Экспериментальная функция: поведение и доступность могут меняться вслед за upstream.',
+  '图像生成': 'Генерация изображений',
+  '注册 agy_image_generate 工具：模型调用后用代理账户的 Gemini 图像模型生成图片，预览图落到对话、原始文件保留生成格式。仅代理模式生效，需登录代理账户。': 'Регистрирует инструмент agy_image_generate: после вызова модели генерирует изображения через Gemini-модель изображений прокси-аккаунта; превью появляется в чате, оригинальный файл сохраняет формат генерации. Работает только в режиме прокси и требует входа в прокси-аккаунт.',
+  '附属功能': 'Дополнительные функции',
+  'Google One / Google AI Pro 附属能力。逐项开启后，在兼容模式下即时生效。': 'Возможности Google One / Google AI Pro. После включения по пунктам действуют сразу в совместимом режиме.',
 }

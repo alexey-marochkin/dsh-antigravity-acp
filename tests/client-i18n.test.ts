@@ -5,12 +5,12 @@ import { buildClientSource } from '../scripts/client-bundle.mjs'
 const source = buildClientSource()
 const CJK = /[\u4e00-\u9fff]/
 
-/** 抽出非注释行里含中文的单引号字面量：它们都是要翻译的界面文案。 */
+/** 抽出非注释行里 `t('…')` / `msg('…')` 的中文字面量：它们都是要翻译的界面文案。 */
 function literals(text: string): string[] {
   const found = new Set<string>()
   for (const line of text.split('\n')) {
     if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue
-    for (const match of line.replace(/\/\*.*?\*\//g, '').matchAll(/'((?:[^'\\]|\\.)*)'/g)) {
+    for (const match of line.replace(/\/\*.*?\*\//g, '').matchAll(/\b(?:t|msg)\(\s*'((?:[^'\\]|\\.)*)'/g)) {
       if (CJK.test(match[1]!)) found.add(match[1]!)
     }
   }
@@ -34,7 +34,8 @@ describe('client i18n', () => {
   const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]!).sort()
 
   it('每条中文界面文案都有英文翻译（console 日志除外）', () => {
-    const missing = literals(source.slice(source.indexOf('/* @include'))).filter((text) => !(text in EN_MESSAGES) && !text.startsWith('[dsh-bundle'))
+    // 直接扫描 t()/msg() 调用点；不再依赖被 buildClientSource 内联掉的 /* @include */ 标记。
+    const missing = literals(source).filter((text) => !(text in EN_MESSAGES) && !text.startsWith('[dsh-bundle'))
     expect(missing).toEqual([])
   })
 
