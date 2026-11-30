@@ -266,6 +266,16 @@ describe('家族折叠与思考强度路由', () => {
     expect([...(tiers.get('claude-opus-5-5') ?? [])]).toEqual(['low', 'medium', 'high'])
   })
 
+  it('ACP 目录只给家族 id 时，carbon/neon 用登记的真实档位补齐', () => {
+    // 真实 ACP configOptions 目录形态：只有家族 id，没有 -low/-high 后缀。
+    const acpOnly = foldAgyModelFamilies([
+      { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    ])
+    expect([...(acpOnly.tiers.get('gemini-4-carbon') ?? [])]).toEqual(['low', 'medium', 'high'])
+    expect([...(acpOnly.tiers.get('gemini-4-neon') ?? [])]).toEqual(['low', 'medium', 'high', 'xhigh'])
+  })
+
   it('路由：家族 + 思考强度 → 对应档位模型', () => {
     expect(routeTieredModelId('claude-opus-5-5', 'high')).toBe('claude-opus-5-5-high')
     expect(routeTieredModelId('gemini-4-argon', 'low')).toBe('gemini-4-argon-low')

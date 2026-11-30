@@ -634,12 +634,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#onMetadataChanged?.(this.exportMetadata())
   }
 
-  #imageOptions(signal?: AbortSignal) {
+  #imageOptions(signal?: AbortSignal, throwOnHistoryOverflow = false) {
     return {
       readImage: this.#readImage,
       supported: this.#imageSupported === true && (this.#canReadImages?.() ?? true),
       signal,
       maxPromptBytes: this.#promptByteBudget,
+      // 全量重放装不下时先让宿主压缩历史（compact-basic 会压缩后重试），
+      // 不再静默裁剪最早的对话；增量路径保持原行为（体积问题属于当前请求）。
+      ...(throwOnHistoryOverflow ? { throwOnHistoryOverflow: true } : {}),
       onHistoryTruncated: (info: { omittedCount: number; omittedBytes: number; totalBytes: number }) => {
         this.#log?.warn(
           `antigravity-acp: 全量重放超出单次 prompt 字节预算，已自动裁剪最早的 ${info.omittedCount} 条历史消息（约 ${Math.ceil(info.omittedBytes / 1024)} KB），保留最近上下文与当前请求（最终 ${info.totalBytes} 字节）`,
@@ -2062,7 +2065,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       content = reused
         ? await buildPromptDeltaWithImages(incrementalMessages(options.messages, reused.sentCount), this.#imageOptions(options.signal))
-        : await buildPromptWithImages(options.system, options.messages, tools, this.#imageOptions(options.signal))
+        : await buildPromptWithImages(options.system, options.messages, tools, this.#imageOptions(options.signal, true))
       options.admissionSignal?.throwIfAborted()
       if (record === undefined && key !== undefined && this.#reuseSessions) record = this.#rememberSession(options, key, link, sessionId)
       // 新 prompt 尚未开始，旧恢复游标不能再用于并发恢复。

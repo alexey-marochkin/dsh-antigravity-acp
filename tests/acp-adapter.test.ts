@@ -2401,7 +2401,7 @@ describe('审查回归：取消、身份、目录和历史', () => {
 })
 
 describe('prompt 重建与并发防御', () => {
-  it('字节预算可配置：超限裁剪最旧历史、触发事件回调并写入提示块（issue #16）', async () => {
+  it('全量重放超出字节预算时抛 CONTEXT_WINDOW_EXCEEDED，交给宿主先压缩历史（不再静默裁剪）', async () => {
     const notices: Array<{ omittedCount: number; omittedBytes: number; totalBytes: number }> = []
     const harness = createHarness({
       readSettings: () => ({ promptByteBudget: 16_000 }),
@@ -2413,23 +2413,23 @@ describe('prompt 重建与并发防御', () => {
       createAssistantMessage({ content: [{ type: 'text', text: big }], source: { provider: AGY_PROVIDER_ID, model: 'gemini-3-pro' } }),
       createUserMessage({ content: [{ type: 'text', text: '当前请求' }], source: { kind: 'user' } }),
     ]
-    const streaming = collect(harness.adapter.stream(baseOptions({ messages })))
-    await waitForRequest(harness.agent, 'session/prompt')
-    await harness.agent.notify('session/update', {
-      sessionId: SESSION_1,
-      update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '收到' } },
+    await expect(collect(harness.adapter.stream(baseOptions({ messages })))).rejects.toMatchObject({
+      code: 'CONTEXT_WINDOW_EXCEEDED',
     })
-    await harness.agent.reply('session/prompt', { stopReason: 'end_turn' })
-    expect((await streaming).at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
-    expect(notices).toHaveLength(1)
-    expect(notices[0]!.omittedCount).toBe(2)
-    expect(notices[0]!.totalBytes).toBeLessThanOrEqual(16_000)
-    const prompt = harness.agent.requestsFor('session/prompt').at(-1)!.params.prompt as ContentBlock[]
-    const text = prompt.filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text').map(block => block.text).join('\n')
-    expect(text).toContain('<dsh-history-truncated>')
-    expect(text).toContain('当前请求')
-    expect(text).not.toContain(big)
-    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(16_000)
+    // 不再裁剪：没有“已裁剪”回调，也没有把 prompt 发出去；压缩由宿主 compact-basic 完成。
+    expect(notices).toHaveLength(0)
+    expect(harness.agent.requestsFor('session/prompt')).toHaveLength(0)
+  })
+
+  it('当前请求本身超出预算（压缩历史救不了）时抛 AGY_PROMPT_TOO_LARGE', async () => {
+    const harness = createHarness({ readSettings: () => ({ promptByteBudget: 4_000 }) })
+    const huge = '当前这条请求本身就超预算'.repeat(1_500)
+    const messages: RequestMessage[] = [
+      createUserMessage({ content: [{ type: 'text', text: huge }], source: { kind: 'user' } }),
+    ]
+    await expect(collect(harness.adapter.stream(baseOptions({ messages })))).rejects.toMatchObject({
+      code: 'AGY_PROMPT_TOO_LARGE',
+    })
   })
 
   it('完整 messages + system 被重建进同一条 ACP prompt，且可逆还原', async () => {

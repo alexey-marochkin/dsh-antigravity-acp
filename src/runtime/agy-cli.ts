@@ -120,6 +120,20 @@ export const AGY_REASONING_EFFORT_NAMES: Record<AgyReasoningEffort, string> = {
  */
 export const DEFAULT_AGY_REASONING_EFFORT: AgyReasoningEffort = 'medium'
 
+/**
+ * 已知家族的真实档位集合（2026-11-30 真实账户 fetchAvailableModels 观测）。
+ *
+ * ACP 的 configOptions 目录里 Gemini 4 家族只给家族 id（无 -low/-high 后缀），
+ * 而 CLI 目录只覆盖 hydrogen/flash；两者合并后 carbon/neon/argon 的 tiers 为空，
+ * 于是 #reasoningInfo 省略 reasoning，选择器里就没有思考强度菜单。
+ * 这里按上游目录的真实观测值补齐，仅用于「目录没给档位」的家族。
+ */
+const REGISTERED_FAMILY_TIERS: Readonly<Record<string, readonly AgyModelTier[]>> = {
+  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-carbon': ['low', 'medium', 'high'],
+  'gemini-4-argon': ['low', 'medium', 'high'],
+}
+
 /** 识别 id 的思考强度后缀；识别不出返回 undefined。 */
 export function tierForModelId(id: string): AgyModelTier | undefined {
   const match = /-(low|medium|high|xhigh)$/.exec(id)
@@ -167,6 +181,12 @@ export function foldAgyModelFamilies(
   const tiers = new Map<string, ReadonlySet<AgyModelTier>>()
   const models: Array<{ id: string; name: string; description?: string }> = []
   for (const entry of families.values()) {
+    // 目录没带来该家族的档位时，用上游实测的已知档位补齐，否则选择器里
+    // 该模型会没有思考强度菜单（carbon/neon/argon 的 ACP 家族条目就是这种情况）。
+    if (entry.tiers.size === 0) {
+      const registered = REGISTERED_FAMILY_TIERS[entry.id]
+      if (registered !== undefined) for (const tier of registered) entry.tiers.add(tier)
+    }
     models.push({
       id: entry.id,
       name: catalogDisplayName(entry.id, entry.name),

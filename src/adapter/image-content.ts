@@ -22,6 +22,12 @@ export interface ImageContentOptions {
   supported: boolean
   signal?: AbortSignal
   maxPromptBytes?: number
+  /**
+   * 历史超出单次 prompt 字节预算时的处理方式：
+   * - false/缺省：静默裁剪最早的历史（旧行为，会丢上下文且不可见）；
+   * - true：抛 `CONTEXT_WINDOW_EXCEEDED`，让宿主 compact-basic 先压缩历史再重试。
+   */
+  throwOnHistoryOverflow?: boolean
   onHistoryTruncated?: (info: { omittedCount: number; omittedBytes: number; totalBytes: number }) => void
 }
 
@@ -75,6 +81,18 @@ export async function buildPromptWithImages(
     ...(current ? [current] : []),
   ])
   const fitted = fitMessagesToPromptBudget(messages, fixedBytes, options.maxPromptBytes)
+  if (fitted.omittedCount > 0 && options.throwOnHistoryOverflow === true) {
+    // 历史装不进单次 prompt：交给宿主先压缩历史，而不是静默丢掉最早的消息。
+    // 若固定块（system/工具/当前请求）本身就超预算，压缩历史也救不了，报明确错误。
+    const limit = options.maxPromptBytes ?? 176_000
+    if (fixedBytes >= limit - 512) {
+      throw llmError('单次 ACP prompt 超出字节预算：请精简当前输入或新建对话', 'AGY_PROMPT_TOO_LARGE')
+    }
+    throw llmError(
+      `ACP 全量重放的历史超出单次 prompt 字节预算（历史约 ${Math.ceil(fitted.omittedBytes / 1024)} KB 装不下），需要先压缩历史后重试`,
+      'CONTEXT_WINDOW_EXCEEDED',
+    )
+  }
   const content: ContentBlock[] = [...head]
   if (anchor) content.push(anchor)
   content.push(historyNotice)

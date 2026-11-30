@@ -22,6 +22,9 @@ import { modelFamilyId } from '../runtime/agy-cli.js'
 const REGISTERED_AUDIT_CONTEXT: Readonly<Record<string, number>> = {
   'gemini-4-neon': 1_048_576,
   'gemini-4-hydrogen': 1_048_576,
+  // 2026-11-30 真实账户 fetchAvailableModels：carbon 各档 maxTokens=1048576。
+  // 缺这条时，切到 carbon 会让 compaction-basic 报「no context capacity」并丢失当前消息。
+  'gemini-4-carbon': 1_048_576,
 }
 
 function buildFamilyContext(): ReadonlyMap<string, number> {
