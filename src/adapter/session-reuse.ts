@@ -19,9 +19,11 @@ export function messageSourceForm(message: RequestMessage): string | undefined {
   return source && typeof source.form === 'string' ? source.form : undefined
 }
 
-/** assistant 只有通过 outputMatches 验证后才可跳过；context form 本身不是丢弃依据。 */
-export function shouldSendIncrement(message: RequestMessage): boolean {
-  return message.role !== 'assistant'
+/** assistant 只有通过 outputMatches 验证后才可跳过；中断后遗留的 tool 结果同样不重发。 */
+export function shouldSendIncrement(message: RequestMessage, skipToolResults = false): boolean {
+  if (message.role === 'assistant') return false
+  if (skipToolResults && message.role === 'tool') return false
+  return true
 }
 
 /** 只对上下文载体去重；真实用户输入、notice、relay 与未知类别每次都保留。 */
@@ -38,7 +40,11 @@ function contextKey(message: RequestMessage): string | undefined {
  * 只省略确实已经发送的相同上下文。快照/目录跟踪最近版本，A→B→A 仍须发送 A；
  * 指令也可能撤回/恢复旧版本，未知文件身份时保守按最近版本判断；仅召回材料按完整内容去重。
  */
-export function incrementalMessages(messages: readonly RequestMessage[], sentCount: number): RequestMessage[] {
+export function incrementalMessages(
+  messages: readonly RequestMessage[],
+  sentCount: number,
+  options?: { skipToolResults?: boolean },
+): RequestMessage[] {
   const latest = new Map<string, string>()
   const seen = new Set<string>()
   const result: RequestMessage[] = []
@@ -52,7 +58,7 @@ export function incrementalMessages(messages: readonly RequestMessage[], sentCou
       latest.set(key, fingerprint)
       seen.add(`${key}\0${fingerprint}`)
     }
-    if (index >= sentCount && shouldSendIncrement(message) && !duplicate) result.push(message)
+    if (index >= sentCount && shouldSendIncrement(message, options?.skipToolResults === true) && !duplicate) result.push(message)
   }
   // 当前用户请求最后强调；其余新增消息的相对顺序保持不变。
   const latestUser = result.findLastIndex(message => message.role === 'user'

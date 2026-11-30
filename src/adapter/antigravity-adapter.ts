@@ -231,6 +231,8 @@ interface ReusedSession {
   outputHash?: string
   /** 该会话是否注册过 MCP 工具；只有这类会话依赖桥的 token 归属。 */
   usesTools: boolean
+  /** 上一轮已由 agent 确认取消；下一轮可跳过不完整输出与残留工具结果。 */
+  cancelled?: boolean
 }
 
 /*
@@ -433,14 +435,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#onMetadataChanged = options.onMetadataChanged
     this.#onHistoryNotice = options.onHistoryNotice
     this.#reuseSessions = options.reuseSessions ?? true
-    this.#resumeSessions = options.resumeSessions ?? false
+    this.#resumeSessions = options.resumeSessions ?? true
     this.#sessionStore = options.sessionStore ?? (options.loadSessionMap && options.saveSessionMap
       ? new SessionMapStore({ load: options.loadSessionMap, save: options.saveSessionMap,
         onError: () => this.#log?.warn('antigravity-acp: 会话映射读写失败，跨进程恢复可能不可用') })
       : undefined)
-    this.#keepProcessAfterCancel = options.keepProcessAfterCancel ?? false
+    this.#keepProcessAfterCancel = options.keepProcessAfterCancel ?? true
     this.#cancelGraceMs = Math.max(0, options.cancelGraceMs ?? 30_000)
-    this.#idleRecycleMs = Math.max(0, options.idleRecycleMs ?? 300_000)
+    this.#idleRecycleMs = Math.max(0, options.idleRecycleMs ?? 0)
     this.#readImage = options.readImage
     this.#canReadImages = options.canReadImages
     this.#bridge = new McpToolBridge({
@@ -564,10 +566,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#modelSettings = normalizeModelSettings(settings.modelOverrides)
     this.#orchestratorConfig = settings.orchestrator
     this.#reuseSessions = settings.reuseSessions ?? true
-    this.#resumeSessions = settings.resumeSessions ?? false
-    this.#keepProcessAfterCancel = settings.keepProcessAfterCancel ?? false
+    this.#resumeSessions = settings.resumeSessions ?? true
+    this.#keepProcessAfterCancel = settings.keepProcessAfterCancel ?? true
     this.#cancelGraceMs = Math.max(0, settings.cancelGraceMs ?? 30_000)
-    this.#idleRecycleMs = Math.max(0, settings.idleRecycleMs ?? 300_000)
+    this.#idleRecycleMs = Math.max(0, settings.idleRecycleMs ?? 0)
     this.#promptByteBudget = settings.promptByteBudget ?? ACP_PROMPT_BYTE_BUDGET
     this.#toolCatalogByteBudget = settings.toolCatalogByteBudget ?? DEFAULT_TOOL_CATALOG_BYTE_BUDGET
     if (this.#sessionStore !== settings.sessionStore) this.#sessionStore?.release(this.#sessionOwner)
@@ -1129,9 +1131,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (entry.route !== this.#sessionRouteFingerprint(options)) return discard('模型、系统提示、工具目录或 MCP 桥已变化')
     if (options.messages.length <= entry.sentCount) return discard('没有新增消息')
     if (!prefixMatches(options.messages, entry.sentCount, entry.sentHash)) return discard('历史不是已发送前缀的追加')
-    if (!outputMatches(options.messages.slice(entry.sentCount), entry.outputHash)) return discard('上一轮输出已变化或来自其他会话')
-    if (options.messages.slice(entry.sentCount).some((message) => message.role === 'tool')) return discard('新增消息包含工具结果')
-    if (incrementalMessages(options.messages, entry.sentCount).length === 0) return discard('没有可发送的增量，按完整历史重建')
+    if (entry.cancelled !== true && !outputMatches(options.messages.slice(entry.sentCount), entry.outputHash)) return discard('上一轮输出已变化或来自其他会话')
+    if (entry.cancelled !== true && options.messages.slice(entry.sentCount).some((message) => message.role === 'tool')) return discard('新增消息包含工具结果')
+    if (incrementalMessages(options.messages, entry.sentCount, { skipToolResults: entry.cancelled === true }).length === 0) return discard('没有可发送的增量，按完整历史重建')
     // 启动失败/取消时不能把 claim 留在本 worker 名下：条目内容本身没被否定
     // （只是这次没能起进程），下一个 worker 仍可以尝试接管它。
     let link: AgentLink
@@ -1181,6 +1183,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       outputHash: entry.outputHash,
       route: entry.route,
       usesTools: tools.length > 0,
+      ...(entry.cancelled === true ? { cancelled: true } : {}),
     }
     this.#sessions.set(key, record)
     this.#evictSessions()
@@ -1240,16 +1243,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#dropSession(record, '历史已不是已发送前缀的追加（压缩、回退或编辑）')
       return undefined
     }
-    if (!outputMatches(options.messages.slice(record.sentCount), record.outputHash)) {
+    if (record.cancelled !== true && !outputMatches(options.messages.slice(record.sentCount), record.outputHash)) {
       this.#dropSession(record, '上一轮输出已变化或来自其他会话')
       return undefined
     }
-    // 新增部分若含工具结果，只能走 MCP 回喂，不能当 prompt 文本重发。
-    if (options.messages.slice(record.sentCount).some((message) => message.role === 'tool')) {
+    // 新增部分若含工具结果，只能走 MCP 回喂，不能当 prompt 文本重发；
+    // 但上一轮被用户取消时，DSH 可能残留被中断工具的 tool 结果，按 agy 语义忽略并续发新用户输入。
+    if (record.cancelled !== true && options.messages.slice(record.sentCount).some((message) => message.role === 'tool')) {
       this.#dropSession(record, '新增消息包含工具结果')
       return undefined
     }
-    if (incrementalMessages(options.messages, record.sentCount).length === 0) {
+    if (incrementalMessages(options.messages, record.sentCount, { skipToolResults: record.cancelled === true }).length === 0) {
       this.#dropSession(record, '没有可发送的增量，按完整历史重建')
       return undefined
     }
@@ -1281,18 +1285,38 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
+  /** 把已 settle 的会话游标写入磁盘映射（含已确认取消的会话）。 */
+  #persistSession(record: ReusedSession): void {
+    this.#sessionStore?.set(record.key, this.#sessionOwner, {
+      sessionId: record.sessionId,
+      cwd: this.#cwd,
+      sentCount: record.sentCount,
+      sentHash: record.sentHash,
+      outputHash: record.outputHash ?? outputHash([]),
+      route: record.route,
+      updatedAt: Date.now(),
+      ...(record.cancelled === true ? { cancelled: true } : {}),
+    })
+  }
+
   /** 在 finish 对外可见之前提交输入与实际交付输出，消费者可立即 return。 */
-  #advanceSession(record: ReusedSession, options: AdapterRequestOptions, blocks: readonly ContentBlock[], settled: boolean): void {
+  #advanceSession(
+    record: ReusedSession,
+    options: AdapterRequestOptions,
+    blocks: readonly ContentBlock[],
+    settled: boolean,
+    aborted = false,
+  ): void {
     if (this.#sessions.get(record.key) !== record) return
     record.sentCount = options.messages.length
     record.sentHash = prefixHash(options.messages)
     record.outputHash = outputHash(blocks)
+    // 取消标记只豁免一轮输出指纹校验：仅在非取消的完整交付后清除。
+    if (aborted) record.cancelled = true
+    else if (settled) record.cancelled = false
     this.#sessions.delete(record.key)
     this.#sessions.set(record.key, record)
-    if (settled) this.#sessionStore?.set(record.key, this.#sessionOwner, {
-      sessionId: record.sessionId, cwd: this.#cwd, sentCount: record.sentCount,
-      sentHash: record.sentHash, outputHash: record.outputHash, route: record.route, updatedAt: Date.now(),
-    })
+    if (settled) this.#persistSession(record)
     else this.#sessionStore?.delete(record.key, this.#sessionOwner)
   }
 
@@ -1510,7 +1534,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
       // 不匹配（或 agent 已经收尾）→ 按 brief 的兜底规则放弃旧回合、回到
       // W4 的「重建新 prompt」路径；历史权威仍是 DSH 的完整 messages。
-      this.#abandonTurn('续轮条件不满足（工具结果、路由、上下文或工具定义已变化，或 ACP prompt 已应答），按新轮重建')
+      // После прерванного инструмента DSH может сразу добавить новую реплику пользователя.
+      const prior = options.messages.slice(0, -1)
+      const interrupted = trailingToolResults(prior)
+      const preserve = !turn.promptSettled && this.ownsRequest(options) && options.messages.at(-1)?.role === 'user'
+        && interrupted.some(m => m.role === 'tool' && m.isError)
+        && matchesParkedCalls(turn, interrupted, this.#bridge)
+        && this.#continuationState?.accepts({ ...options, messages: prior }, interrupted.length) === true
+      this.#abandonTurn('续轮条件不满足（工具结果、路由、上下文或工具定义已变化，或 ACP prompt 已应答），按新轮重建', preserve)
       turn = undefined
     }
     if (turn && !this.#isTurnClosed(turn)) {
@@ -2013,6 +2044,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 标题生成与压缩这类一次性请求的调用方只消费 chunk，不会回喂工具结果。
       oneShot: options.purpose !== undefined,
       onPromptSettled: (settledTurn, response) => {
+        if (response) {
+          // 取消已被 agent 应答：会话在 agent 侧已稳定落盘，补写恢复映射以便后续可 resume。
+          const own = [...this.#sessions.values()].find((item) => item.sessionId === settledTurn.sessionId)
+          if (own?.cancelled === true) this.#persistSession(own)
+        }
         if (this.#cancelGrace?.turn === settledTurn) {
           if (response && ['cancelled', 'end_turn', 'max_tokens', 'max_turn_requests', 'refusal'].includes(response.stopReason)) {
             this.#confirmCancelGrace(settledTurn)
@@ -2028,11 +2064,22 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         this.#lifecycle?.failed(reason)
         this.#releaseTurnSubscription(turn)
-        // 干净失败（refusal / 空回复）不算异常：agent 已应答、状态自洽，桥与会话
-        // 都保留（含带工具的会话），下一次仍可复用。
+        // 用户取消不是异常：保留会话、映射与 MCP 作用域，下一轮直接续发新输入。
+        const cancelled = info?.aborted === true && turn.promptStarted
+        if (cancelled) {
+          const own = [...this.#sessions.values()].find((item) => item.sessionId === turn.sessionId)
+          if (own) {
+            own.cancelled = true
+            if (turn.promptSettled) this.#persistSession(own)
+          }
+        }
         if (info?.clean !== true) {
-          this.#bridge.invalidateRound(reason, key)
-          this.#dropSessionsForLink(link, '回合异常终止')
+          if (cancelled) {
+            this.#bridge.resetPending(reason)
+          } else {
+            this.#bridge.invalidateRound(reason, key)
+            this.#dropSessionsForLink(link, '回合异常终止')
+          }
         }
         if (info?.clean === true) {
           // prompt 已正常应答的干净失败（refusal / 空回复等）：agent 状态自洽，
@@ -2084,7 +2131,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let record = reused
     try {
       content = reused
-        ? await buildPromptDeltaWithImages(incrementalMessages(options.messages, reused.sentCount), this.#imageOptions(options.signal))
+        ? await buildPromptDeltaWithImages(
+            incrementalMessages(options.messages, reused.sentCount, { skipToolResults: reused.cancelled === true }),
+            this.#imageOptions(options.signal),
+          )
         : await buildPromptWithImages(options.system, options.messages, tools, this.#imageOptions(options.signal))
       options.admissionSignal?.throwIfAborted()
       if (record === undefined && key !== undefined && this.#reuseSessions) record = this.#rememberSession(options, key, link, sessionId)
@@ -2130,7 +2180,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           finish = chunk.reason.kind
           if (record) {
             const allEmitted = this.#leadingEmittedBlock ? [this.#leadingEmittedBlock, ...emitted] : emitted
-            this.#advanceSession(record, options, allEmitted, turn.promptSettled)
+            this.#advanceSession(record, options, allEmitted, turn.promptSettled, chunk.reason.kind === 'aborted')
           }
           this.#leadingEmittedBlock = undefined
         }
@@ -2199,7 +2249,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         if (chunk.type === 'finish') {
           const key = reusableSessionKey(options)
           const record = key === undefined ? undefined : this.#sessions.get(key)
-          if (record?.sessionId === turn.sessionId) this.#advanceSession(record, options, emitted, turn.promptSettled)
+          if (record?.sessionId === turn.sessionId) this.#advanceSession(record, options, emitted, turn.promptSettled, chunk.reason.kind === 'aborted')
         }
         if (chunk.type !== 'finish') this.#lifecycle?.firstOutput(chunk.type === 'block-end' && chunk.block.type === 'tool-call')
         else this.#lifecycle?.finish(chunk.reason.kind)
@@ -2207,8 +2257,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
     } finally {
       // 续轮带来的 assistant/tool 消息已经在 ACP 会话里体现过：成功时推进游标，
-      // 让下一次用户轮只发送真正的新消息；回合被终止则作废该会话。
-      if (turn.terminated) this.#dropSessionsForTurn(turn.sessionId, '续轮目标回合已终止')
+      // 让下一次用户轮只发送真正的新消息；仅非取消的异常终止才作废该会话。
+      const current = [...this.#sessions.values()].find((item) => item.sessionId === turn.sessionId)
+      if (turn.terminated && current?.cancelled !== true) {
+        this.#dropSessionsForTurn(turn.sessionId, '续轮目标回合已终止')
+      }
       this.#releaseTurnSubscriptionIfClosed(turn)
     }
   }
@@ -2250,7 +2303,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /** 放弃当前回合：取消 ACP 会话、封口 chunk 队列、清空 bridge 的 park。 */
-  #abandonTurn(reason: string): void {
+  #abandonTurn(reason: string, preserveCancelled = false): void {
     const turn = this.#turn
     this.#turn = undefined
     this.#releaseTurnSubscription(turn)
@@ -2260,7 +2313,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     turn.dispose()
     this.#bridge.resetPending(reason)
     // 续轮条件被放弃说明这个 ACP 会话已不可信，下一次按新轮重建。
-    this.#dropSessionsForTurn(turn.sessionId, reason)
+    if (!preserveCancelled) this.#dropSessionsForTurn(turn.sessionId, reason)
     this.#releaseTurnSubscriptionIfClosed(turn)
   }
 
