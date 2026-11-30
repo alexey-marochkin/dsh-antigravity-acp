@@ -1,4 +1,6 @@
 import { runInNewContext } from 'node:vm'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { buildClientSource } from '../scripts/client-bundle.mjs'
 
@@ -58,6 +60,31 @@ describe('client i18n', () => {
     expect(ru.t('{count} 项', { count: 3 })).toBe('3 шт.')
     expect(ru.t('字典里没有的 Host 文本')).toBe('字典里没有的 Host 文本')
     expect(kernel({ language: 'ru' }).t('连接')).toBe('Подключение')
+  })
+
+  it('все host-строки, видимые пользователю (llmError / статусы подключения), переведены', () => {
+    // Клиент рендерит account.message / runtime.error через t(), поэтому статусы
+    // и тексты ошибок хоста обязаны быть в host-словарях, иначе UI покажет китайский.
+    const hostRu = new Set<string>()
+    const dictPath = join(process.cwd(), 'src', 'client-i18n', 'ru-host.js')
+    for (const m of readFileSync(dictPath, 'utf8').matchAll(/^\s*'((?:[^'\\]|\\.)*)'\s*:\s*'/gm)) hostRu.add(m[1])
+    const files: string[] = []
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, entry.name)
+        if (entry.isDirectory()) { if (entry.name !== 'client-i18n') walk(p) } else if (/\.(ts|js)$/.test(entry.name)) files.push(p)
+      }
+    }
+    walk(join(process.cwd(), 'src'))
+    const missing = new Set<string>()
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      for (const m of text.matchAll(/\bllmError\(\s*'((?:[^'\\]|\\.)*)'/g)) if (CJK.test(m[1]!) && !hostRu.has(m[1]!)) missing.add(m[1]!)
+      for (const m of text.matchAll(/\bthis\.set\([^,)]*,\s*(?:controller\.signal\.aborted\s*\?\s*'[^']*'\s*:\s*)?'((?:[^'\\]|\\.)*)'/g)) {
+        if (CJK.test(m[1]!) && !hostRu.has(m[1]!)) missing.add(m[1]!)
+      }
+    }
+    expect([...missing]).toEqual([])
   })
 
   it('中文环境与无语言信息时原样输出，英文环境翻译并代入参数，未登记文本透传', () => {
